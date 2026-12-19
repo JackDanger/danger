@@ -1,7 +1,41 @@
 # From prototype to a standalone compiler on LLVM
 
 The goal: a `danger` toolchain whose only outside dependency is LLVM (its libraries, `lld` and
-`compiler-rt`). No rustc, no C compiler, no Rattle, at build time or run time.
+`compiler-rt`). No rustc, no C compiler, no Rattle, at build time or run time. Code written in
+Danger itself, such as a debug back end or a linker, does not count against that.
+
+## Where Rattle's compile speed comes from
+
+Rattle's README states its speed as a goal (debug builds 10x faster than rustc, under 100 ms from
+edit to binary in incremental mode) and publishes no benchmark. Its source shows how it means to get
+there:
+
+1. **No LLVM.** Rattle has its own x86-64 back end with three code generators:
+   - `baseline`, one pass per function;
+   - `quick`, for dev builds, with linear-scan register allocation;
+   - `optimizing`, for O3.
+
+   It also has its own assembler, object format and linker. All three generators share one ABI, so
+   their objects mix: the standard library is prebuilt at O3 and linked into dev builds.
+2. **Generic code is compiled once.** Generics use Swift-style witness tables, and monomorphization
+   is only an optimization. Dev builds specialize, inline and fold in a single walk, under a
+   per-function fuel budget, so generic code is not left slow.
+3. **Exports that change rarely.** A crate's export file holds only its generic and inline bodies.
+   Editing any other body leaves the file unchanged, so downstream crates are not rebuilt.
+4. **A query engine with early cutoff.** It uses the red-green algorithm of rustc and Salsa and
+   Skyframe-style restarts. Correctness is defined as agreement with a clean build.
+5. **The executable is patched in place.** `rattle build --unproved --incremental` and `--watch`
+   redo only what an edit reaches and patch the existing binary, with no relink.
+6. **A data-oriented front end.** Flat tables with typed indices, a syntax tree in one array, and
+   keywords found by perfect hash. A first pass reads only each item's outline, skipping bodies.
+7. **A parallel work pool.** It uses guided self-scheduling.
+8. **Proofs off the fast path.** `--unproved` skips them, and dev mode rechecks only what changed.
+9. **One target.** Rattle supports only x86-64 Linux without glibc, so it needs only one back end.
+
+The lesson for Danger: the dev-build speed comes mostly from items 1 and 5, and LLVM provides
+neither. LLVM can make release binaries as fast as Rust's. On its own it cannot make Rattle-class
+debug builds: it is slow even at `-O0`, and `lld` does no incremental linking. Danger therefore
+needs two back ends, one written in Danger and one on LLVM, as Rattle has two of its own.
 
 ## What the prototype borrows from Rust
 
@@ -52,8 +86,17 @@ and atomic types. Name resolution and type inference are bidirectional, with tra
 Generics in debug builds use Swift-style witness tables, so code is not copied per instantiation,
 which is the main compile-speed lever. Release builds monomorphize.
 
-*Gate:* all five examples are rewritten in pure Danger, and `dangerc` type-checks them with no rustc
-involved.
+The compiler's skeleton is built for speed from the first commit, because retrofitting it later is
+the expensive path (rustc's incremental compilation took years):
+- data-oriented tables with typed indices;
+- a query engine with red-green early cutoff;
+- outline-first parsing;
+- export files that carry only generic and inline bodies.
+
+*Gate:*
+- All five examples are rewritten in pure Danger, and `dangerc` type-checks them with no rustc
+  involved.
+- A test confirms that editing a non-generic body leaves the crate's export file unchanged.
 
 ### M2: DIR and the borrow checker
 
@@ -77,8 +120,9 @@ reason.
 - DIR becomes LLVM IR through the LLVM C API: SSA construction, layouts, calls, enum layout with
   niches, and atomics mapped to LLVM orderings (`seq_cst` everywhere at first, as in the prototype).
 - Debug info comes from DIBuilder.
-- `lld` links. Release builds use the standard LLVM pass pipeline. Debug builds use `-O0` with FastISel
-  and split each function into its own codegen unit, compiled in parallel.
+- `lld` links. Release builds use the standard LLVM pass pipeline.
+- Until M3b exists, debug builds also go through LLVM, at `-O0` with FastISel and one codegen unit
+  per function, compiled in parallel.
 - The model lowering moves from Rust text to DIR. The model compiles to native code through the
   same back end and links against the explorer.
 
@@ -86,6 +130,24 @@ reason.
 - **Native and model agree.** For every example and variant, the native binary and the model agree.
   The model's traces replay on the native binary under a deterministic scheduler.
 - **No speed regression.** The MPMC benchmark runs within noise of the hand-written Rust version.
+
+### M3b: a dev back end written in Danger
+
+For x86-64 and AArch64, write a back end in Danger for dev builds, following Rattle's design:
+- **Two code generators.** A one-pass baseline generator, and a quick generator with linear-scan
+  register allocation.
+- **Specialization.** Fuel-bounded specialization and inlining in a single walk over DIR.
+- **Machine code and binaries.** An assembler, an ELF and Mach-O writer, and an executable laid out
+  with slack so that an edit can patch it in place.
+
+**Shared ABI.** It must match the LLVM back end's ABI exactly. Objects from both then link
+together, and the standard library ships prebuilt by LLVM at O3, so dev builds still run fast
+library code. Other targets keep LLVM `-O0` for dev builds: slow builds, but working.
+
+*Gates:*
+- **Same behavior.** Every example and variant behaves the same under both back ends, and so does
+  a differential fuzzer over DIR.
+- **Mixed builds.** Mixed builds (dev code with the O3 standard library) pass `verify.sh`.
 
 ### M4: a runtime and standard library in Danger
 
@@ -147,23 +209,21 @@ then builds itself to a fixed point, then passes `verify.sh`.
 
 ### M7: compile speed comparable to Rattle
 
-Speed is built into M1–M3 through the choices of witness tables, a data-oriented front end and
-per-function codegen units. M7 makes edit-to-binary incremental:
+The skeleton (M1), witness tables (M1) and the dev back end (M3b) supply most of the speed. M7
+closes the edit-to-binary loop:
 
-- **Query-based caching.** Cache each query keyed by a hash of its inputs, and recompile only the
-  functions whose DIR changed.
-- **Object caching and incremental linking.** Keep per-function object files, and relink with
-  `lld`'s incremental mode.
-- **Run checking off the critical path.** `danger check` and the borrow checker's error reporting
-  must never block code generation of unaffected functions.
+- `danger build --watch` recompiles only the functions whose DIR changed, then patches the running
+  binary in place, with no relink.
+- `danger check` never blocks code generation of unaffected functions, nor does the borrow checker's
+  error reporting.
 
 *Gate:* Publish benchmarks (debug clean build and one-function edit-to-binary) on a fixed corpus,
 against rustc and Rattle on equivalent programs.
 
-*Risk:* LLVM at `-O0` may not reach Rattle's target of under 100 ms. If measurement shows LLVM
-codegen dominates, the fallback is a small direct-to-machine-code debug back end for x86-64 and
-AArch64, as Zig did. It stays within the "no Rust, no C" constraint, but it is a second back end to
-maintain, so build it only if the M7 numbers call for it.
+*Risk:* The Polonius-style borrow checker. Location-sensitive analysis has been slow in rustc's
+implementations. Run a location-insensitive pass first, and fall back to the full analysis only for
+functions that pass fails on, the strategy of rustc's Polonius alpha. M2 must also measure borrow
+checking time per function, not only correctness.
 
 ### M8: tooling
 
@@ -178,6 +238,6 @@ maintain, so build it only if the M7 numbers call for it.
 ## Order and the critical path
 
 The critical path runs M1 → M2 → M3: a full type system, DIR and a borrow checker faithful to
-Rust's. M4 and M5 can proceed in parallel once M3 emits code. Self-hosting (M6) comes after those,
+Rust's. M3b, M4 and M5 can proceed in parallel once M3 emits code. Self-hosting (M6) comes after those,
 not before. Writing the compiler in Danger before Danger has a mature borrow checker and standard
 library would mean debugging the language and the compiler at once.
