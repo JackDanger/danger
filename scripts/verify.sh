@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# Checks every example's `expect` declarations with `danger test`, which runs each one in both
-# atomicity modes (agreement between them is the prototype's empirical check of the reduction it
-# relies on) and checks each spec that states properties of its own.
-#
-#   scripts/verify.sh            every expectation
-#   scripts/verify.sh --quick    skips expectations marked #[slow] (the exhaustive Paxos pass)
 set -uo pipefail
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
 quick=()

@@ -420,12 +420,23 @@ not exercise it.
    `#[model(havoc)]` on a location such as a statistics counter, whose loads then return any
    value.
 
-**Load buffering is the assumption.** The view semantics has no promises, so it forbids a thread
-reading a value that depends on its own later store. C++ and LLVM permit that in principle, and no
-mainstream compiler or processor is known to produce it for independent atomics. Danger defines
-`relaxed` without it, as RC11 does, and the LLVM back end must not reorder an atomic load after a
-later atomic store. Every verdict on a program where a relaxed load precedes a relaxed store on
-another location prints this assumption.
+**No load buffering, by construction.** The view semantics has no promises, so it forbids a
+thread reading a value that depends on its own later store. Danger defines `relaxed` that way, as
+RC11 does, and every back end must emit code that keeps it so.
+- **On x86-64 nothing is needed:** TSO never reorders a load after a later store.
+- **On AArch64 it does not hold by itself.** `proofs/src/LoadBuffering.antt` checks the
+  load-buffering test against the ARMv8 axiomatic model (Pulte et al., POPL 2018):
+  - plain loads and stores allow the outcome;
+  - so does a dependency in only one thread;
+  - a dependency in each thread, acquire loads, or release stores each forbid it.
+
+  LLVM lowers a `monotonic` load and store on AArch64 to a plain `ldr` and `str`, so LLVM's
+  `monotonic` is weaker than Danger's `relaxed`.
+- **The LLVM back end therefore emits a Danger `relaxed` load on AArch64 as an LLVM `acquire`
+  load:** `ldapr` where the target has RCpc (ARMv8.3), `ldar` otherwise. Relaxed stores stay
+  `monotonic`. This narrows behavior, which principle 1 allows, and costs little on cores with
+  `ldapr`.
+- **Other weakly ordered targets** (POWER, RISC-V) need the same proof before they are supported.
 
 **Proofs and `relaxed`.** Rattle's program logic reasons about acquire and release. Until it has
 rules for relaxed accesses, a function containing `@relaxed` is outside the proved fragment: it is
@@ -935,12 +946,12 @@ checker has run this text.
 
 Ranked by what they would cost in three years.
 
-1. **`relaxed` without load buffering is an assumption about LLVM and hardware.** If a compiler
-   pass or a future core reorders an atomic load after a later store, the explorer's verdicts stop
-   covering LLVM builds, silently. The litmus suite detects it only on hardware we run. The safe
-   alternative is a promising semantics, which costs far more to explore. I could not settle
-   whether LLVM guarantees the ordering today; it must be established from LLVM's rules before
-   `relaxed` ships.
+1. **`relaxed` without load buffering holds only because each back end lowers it with care.** On
+   AArch64 the proof in `proofs/src/LoadBuffering.antt` shows that LLVM's own `monotonic` allows
+   load buffering, so relaxed loads become acquire loads there. Every new weakly ordered target
+   needs the same proof, and its litmus test on hardware, before it is supported.
+   - **What the proof covers:** one litmus test, not the general claim that acquire loads forbid
+     every load-buffering cycle. The general claim is the next proof to write.
 2. **Proving a model-checked invariant for all sizes is research, not engineering.**
    `#[inductive]` needs a verification-condition generator for steps over Rattle's thread machine,
    a translation of executable predicates into AnTT, and proofs that hold under the memory model.
@@ -988,7 +999,6 @@ Ranked by what they would cost in three years.
 15. **Debug info on the LLVM path** depends on MIR keeping source spans, which I did not verify.
 
 **Not resolved:**
-- Whether LLVM forbids reordering an atomic load after a later atomic store (risk 1).
 - Whether Rattle's logic can host step-level invariants (risk 2).
 - How a function sends or receives (risk 6).
 - Whether `shared x: u64` should keep meaning an atomic implicitly, or be written
