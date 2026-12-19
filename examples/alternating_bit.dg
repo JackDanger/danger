@@ -1,0 +1,97 @@
+// The alternating bit protocol (Bartlett, Scantlebury and Wilkinson, 1969): reliable, in-order
+// delivery over a network that loses and duplicates messages. The sender tags each item with one
+// bit and retransmits it until an acknowledgement carrying that bit comes back; the receiver
+// delivers an item only if its bit is the one it expects, and acknowledges every copy it sees.
+//
+// The receiver is a P-style machine with one state per expected bit. Delivery is an event that it
+// announces to a monitor, which checks that items are delivered exactly once and in order. Both
+// mailboxes are declared lossy and duplicating, so the checker explores every loss and every
+// duplicate of every message.
+//
+// Each bug is a feature; the expectations at the end of the file state what checking finds:
+//   ignore_bit  the receiver delivers every copy, so a retransmission is delivered twice
+//   any_ack     the sender takes any acknowledgement as its own; a late duplicate of the previous
+//               item's ack makes it move on before the current item arrived, and that item is lost
+//
+//   danger test examples/alternating_bit.dg
+//   danger run  examples/alternating_bit.dg     sends 1,000 items over real threads
+
+const ITEMS: u64 = 1_000;
+const RETRIES: u64 = 1_000_000;
+model { ITEMS = 3; RETRIES = 1; }
+
+enum Msg {
+    Data { bit: u8, value: u64 },
+    Ack { bit: u8 },
+}
+
+enum Delivery {
+    Delivered(u64),
+}
+
+proc sender mailbox(lossy, duplicating) {
+    let complete: bool = true;
+    for value: u64 in 0..ITEMS {
+        let bit: u8 = (value % 2) as u8;
+        let acked: bool = false;
+        let tries: u64 = 0;
+        while !acked && tries <= RETRIES {
+            send Msg::Data { bit, value } to receiver;
+            tries += 1;
+            receive {
+                Msg::Ack { bit: b } if b == bit || cfg!(feature = "any_ack") => { acked = true; }
+                Msg::Ack { .. } => {}
+                else => {}
+            }
+        }
+        if !acked {
+            log!("sender gave up on item {value}");
+            complete = false;
+            break;
+        }
+    }
+    ghost {
+        let delivered = ExactlyOnceInOrder.next;
+        assert!(!complete || delivered == ITEMS, "every item was acknowledged, but only {delivered} of {ITEMS} were delivered");
+    }
+}
+
+machine receiver daemon mailbox(lossy, duplicating) {
+    start state ExpectZero {
+        on Msg::Data { bit: 0, value } => {
+            announce Delivery::Delivered(value);
+            send Msg::Ack { bit: 0 } to sender;
+            goto ExpectOne;
+        }
+        on Msg::Data { bit: _, value } => {
+            if cfg!(feature = "ignore_bit") { announce Delivery::Delivered(value); }
+            send Msg::Ack { bit: 1 } to sender;
+        }
+    }
+    state ExpectOne {
+        on Msg::Data { bit: 1, value } => {
+            announce Delivery::Delivered(value);
+            send Msg::Ack { bit: 1 } to sender;
+            goto ExpectZero;
+        }
+        on Msg::Data { bit: _, value } => {
+            if cfg!(feature = "ignore_bit") { announce Delivery::Delivered(value); }
+            send Msg::Ack { bit: 0 } to sender;
+        }
+    }
+}
+
+monitor ExactlyOnceInOrder observes Delivery {
+    var next: u64 = 0;
+
+    start state Watching {
+        on Delivery::Delivered(value) => {
+            assert!(value == next, "delivered item {value} when item {next} was due");
+            next += 1;
+        }
+    }
+}
+
+expect [] => pass;
+expect [ignore_bit] => assertion;
+expect [any_ack] => assertion;

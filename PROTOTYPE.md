@@ -1,82 +1,95 @@
-# The Danger prototype: language reference
+# The Danger prototype
 
-`dangerc` (the `danger` command) implements the modeling half of [DESIGN.md](DESIGN.md). A `.dg`
-file is a Rust program extended with shared state, processes, ghost state and properties. Every
-expression, type and helper item is Rust, and `rustc` borrow-checks and type-checks both builds the
-prototype emits.
+`dangerc` (the `danger` command) implements the modeling half of [DESIGN.md](DESIGN.md). The
+language it accepts is described in [docs/syntax.md](docs/syntax.md). This page covers what is
+particular to the prototype: the commands, how each construct is lowered, the limits, and what the
+checker reports.
 
 ```
-./danger check examples/paxos.dg [--feature NAME]... [--fine] [-- --max-states N --no-liveness]
+./danger test  examples/paxos.dg [--quick] [-- CHECKER OPTIONS]    # every `expect` in the file
+./danger check examples/paxos.dg [--feature NAME]... [--model NAME] [--spec NAME] [--fine]
+               [-- --max-states N --no-liveness]
 ./danger run   examples/paxos.dg [--feature NAME]...
 ./danger emit  examples/paxos.dg            # writes the generated Rust and prints the directory
-scripts/verify.sh [--quick]                 # every example variant, both atomicity modes
+scripts/verify.sh [--quick]                 # `danger test` on every example
 ```
 
-## Items
+A `.dg` file is Rust plus Danger's items and statements. `rustc` type-checks and borrow-checks the
+two Rust programs it becomes:
 
-| Item | Meaning |
-|---|---|
-| Any Rust item (`use`, `const`, `fn`, `struct`, `enum`, `impl`, ...) | Passed through to both builds. `struct`/`enum` without a `derive` get `Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord` (and `Default`), because model state must be hashable. |
-| `#[model]` / `#[native]` on an item or `proc` | Only in that build. Typical use: small constants for the model, large ones for the native run. `MODEL` is a `bool` constant in both builds. |
-| `shared NAME: T = INIT;` | Shared state. `T` must be an atomic-capable primitive (`u8`..`u64`, `usize`, `i8`..`i64`, `isize`, `bool`), an array of one, or `Mutex<T>`. Anything else is rejected: it could be accessed without an interleaving point. |
-| `ghost NAME: T = INIT;` | Global ghost state: exists only in the model, erased natively. Any Rust type that is `Clone + Eq + Hash + Debug + Default`. |
-| `enum Msg { ... }` | The message type, if the program sends messages. |
-| `proc NAME[i in LO..HI] MODIFIERS { body }` | A set of processes indexed by `i` (or `proc NAME { ... }` for one). Modifiers: `daemon` (may block forever; doesn't count as unfinished), `unfair` (excluded from weak fairness), `unordered` (its mailbox reorders arbitrarily; default is FIFO per sender). |
-| `invariant NAME { expr }` | A state predicate checked in every reachable state. |
-| `property NAME: { P } ~> { Q };` | Leads-to. `forall i in RANGE: { P } ~> { Q };` instantiates per index; `always eventually { P }` is `true ~> P`. |
-| `refines NAME { type = A; map { expr } init \|a\| { bool } next \|a, b\| { bool } }` | A TLA+ refinement mapping, checked on every transition: `map` must send the initial state into `init` and every step to a `next` step or a stutter. |
+* **native:** each process is a function on an OS thread, and ghost code is erased.
+* **model:** each process is a resumable state machine that the explorer in `danger-rt` steps.
 
-Inside `invariant`, `property` and `map`, every shared and ghost global is in scope by name, and every
-process set is a slice of its locals: `worker[0].at("cs")`, `node.iter().all(|n| !n.active)`,
-`consumer[0].done()`. Mailbox contents are deliberately not in scope (a predicate that reads them
-would observe sends that the reduction moves).
+Any Rust item passes through to both builds. A `struct` or `enum` without a `derive` gets `Clone,
+Debug, PartialEq, Eq, Hash, PartialOrd, Ord`, plus `Default`, because model state must be
+hashable. The type of `ghost` state must be `Clone + Eq + Hash + Debug + Default`. An enum named
+`Msg` is the message type.
 
-## Statements in a `proc`
+## Lowering
 
-| Statement | Interleaving point? | Native build | Model |
-|---|---|---|---|
-| `let x: T = load S;` / `load S[i]` | yes (N) | `S.load(SeqCst)` | read |
-| `store S = e;` | yes (N) | `S.store(e, SeqCst)` | write |
-| `let ok: bool = cas S, old, new;` | yes (N) | `compare_exchange` | |
-| `let prev: T = fetch_add S, v;` (`fetch_sub`, `fetch_or`, `fetch_and`, `swap`) | yes (N) | the RMW | |
-| `lock M { ... }` | acquire: yes (R) | `Mutex::lock`; `M` names the data inside | blocked while held; unlock joins the step (L) |
-| `let m: Msg = recv;` | yes (R) | blocking receive | blocked while the mailbox is empty; picks a sender's head |
-| `let m: Option<Msg> = recv_timeout;` | yes | receive with a 20 ms timeout | either a message or `None`, nondeterministically |
-| `send to, msg;` / `send lossy to, msg;` | no (L) | push to the mailbox | delivered; `lossy` may also drop it |
-| `let x: T = choose lo..hi;` | no | random | every value |
-| `ghost { ... }`, `ghost let x: T = e;` | no | erased | runs atomically with the step |
-| `assert e;` | no | `assert!` | a violation with a trace |
-| `label NAME;` | yes | nothing | names the point for `.at("NAME")` |
-| `if`, `while`, `loop`, `for x: T in lo..hi`, `match`, `break`, `continue`, `return`, any Rust statement | | | |
+| Construct | Native | Model |
+|---|---|---|
+| `load`, `store`, `cas`, `fetch_*`, `swap` | `std` atomics, SeqCst | one step each (N) |
+| `load S until C` | spin, then `yield_now` | disabled until `C` holds, then one step |
+| `lock M [until C] { .. }` | `Mutex` plus a `Condvar` per lock, which every unlock notifies | acquire is a step (R), disabled while held or while `C` is false; the unlock joins the step that holds it (L) |
+| `receive { .. }` | a mutex-guarded queue per process, scanned for the oldest wanted message; the timeout is 20 ms by default | disabled until a message is eligible; one step per (sender, message) choice, plus the `else` arm. A receive whose arm bodies interleave is lowered arm by arm. |
+| `send` | push, and notify | appended to the step (L); `lossy` and `duplicating` receivers branch over 0, 1 or 2 copies |
+| `machine` | the same as the `proc` it desugars to | the same |
+| `choose` | a pseudo-random value | every value |
+| `announce` | erased | runs each observing monitor's handler in the step |
+| `spec` | absent | a separate model with one process per action, explored by `--spec NAME` |
 
-The compiler places step boundaries; you never write them. A step starts at an interleaving
-point and runs local code, ghost code, sends and unlocks until the next one: `(R | N) L*`.
-`danger check --fine` gives every send and unlock its own transition instead, and
-`scripts/verify.sh` requires both modes to agree on every example.
+A step starts at an interleaving point and runs local code, ghost code, sends and unlocks until
+the next one: `(R | N) L*`. `danger check --fine` instead gives every send and unlock its own
+transition. `danger test` requires the two modes to agree on every expectation, which is the
+prototype's empirical check of the reduction it relies on.
 
 ## Rules the compiler enforces
 
-* A shared atomic may only be touched by the operations above; a `Mutex` only inside `lock`.
-* Ghost state may not flow into real code, and ghost code may not assign real variables.
-* A `let` whose scope contains an interleaving point needs a type, because the variable becomes
-  part of the model state. A local must hold a value at every interleaving point: use `.take()`
-  rather than moving out of it. This is the same rule as a variable held across an `.await`,
-  enforced by `rustc` on the generated state machine.
-* `break`, `continue` and `return` may not leave a `lock` block.
-* Prototype limits: `match` and `if let` may not contain an interleaving point (compute a value,
-  then branch with `if`); at most 64 processes; SC atomics only.
+* **Shared state:**
+  * A shared atomic may be touched only by the operations above.
+  * A `Mutex` may be touched only inside `lock`.
+* **Ghost state:**
+  * Ghost state may not flow into real code.
+  * Ghost code may not assign real variables.
+  * A `transition` reads only shared and ghost state.
+* **Locals across interleaving points:**
+  * A `let` whose scope contains an interleaving point needs a type.
+  * Such a local must hold a value at every interleaving point: use `.take()` rather than moving
+    out of it. This is the rule for a variable held across an `.await`, and `rustc` enforces it
+    on the generated state machine.
+* **Control flow:**
+  * `break`, `continue` and `return` may not leave a `lock` block.
+  * `receive` may not appear inside a `lock`.
+  * `goto` must end its block.
+* **Messages:** `from` is not allowed on an `unordered` mailbox.
+* **Specs:** a `refines` block maps every spec variable, and only those.
+* **Expectations:** every feature an `expect` names must be read by some `cfg!(feature = ..)`.
+* **Names:** names beginning with `__` are reserved for the compiler.
+* **Prototype limits:**
+  * `match` and `if let` may not contain an interleaving point.
+  * At most 64 processes.
+  * SeqCst atomics only.
 
 ## What the checker reports
 
-Exhaustive BFS over the reachable states (fingerprints only; counterexamples are replayed from the
-initial state, so they are shortest):
+The checker runs an exhaustive BFS over the reachable states. It stores fingerprints only and
+rebuilds counterexamples by replaying from the initial state, so every counterexample is a
+shortest one. A run reports one of:
 
-* `INVARIANT VIOLATED`, `ASSERTION FAILED` (including any panic in the step: overflow, indexing,
-  `unwrap`), `REFINEMENT VIOLATED`, `DEADLOCK` (no process can move, and some non-daemon process is
-  unfinished or some process waits on a lock);
-* `LIVENESS VIOLATED`, with a lasso: a prefix and a cycle that repeats forever. Fairness is weak
-  fairness for each process (except `unfair` ones) and strong fairness for receiving from each
-  sender, so a message cannot be overtaken forever. The assumption is printed with each run.
+* **Safety violations:**
+  * `INVARIANT VIOLATED`;
+  * `TRANSITION VIOLATED`;
+  * `REFINEMENT VIOLATED`;
+  * `ASSERTION FAILED`. This includes any panic in the step (overflow, indexing, `unwrap`), an
+    unhandled message, and a failed monitor assertion.
+* **`DEADLOCK`:** no process can move, and either some non-daemon process is unfinished or some
+  process waits on a lock.
+* **`LIVENESS VIOLATED`:** shown either as a lasso (a prefix, then a cycle that repeats forever),
+  or as a state where the system may stop because no process with fairness can move.
+
+The fairness assumptions are printed with every run: weak per process (unless `unfair`), strong
+for `strong` processes, strong for receiving from each sender, and per action in a spec.
 
 Every trace step names the process, the source statement it moved from and to, and every
 variable that changed.

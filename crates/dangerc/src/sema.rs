@@ -5,6 +5,8 @@ use crate::diag::{Error, Result};
 use crate::lexer::{render, Token};
 
 pub struct Symbols {
+    /// Each process set, and whether it is indexed (`proc NAME[i in ..]`).
+    pub procs: BTreeMap<String, bool>,
     pub atomics: BTreeMap<String, (String, bool)>,
     pub mutexes: BTreeMap<String, String>,
     pub ghosts: BTreeMap<String, String>,
@@ -27,6 +29,7 @@ pub const RESERVED: &[&str] = &["me", "pc", "State", "Globals", "Status"];
 
 pub fn analyze(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     let mut symbols = Symbols {
+        procs: program.procs.iter().map(|p| (p.name.clone(), p.index.is_some())).collect(),
         atomics: BTreeMap::new(),
         mutexes: BTreeMap::new(),
         ghosts: BTreeMap::new(),
@@ -55,6 +58,31 @@ pub fn analyze(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
         }
         symbols.ghosts.insert(g.name.clone(), render(&g.ty));
     }
+    let proc_names: BTreeSet<&str> = program.procs.iter().map(|p| p.name.as_str()).collect();
+    for t in &program.transitions {
+        if let Some(bad) = free_identifiers(&t.expr).into_iter().find(|i| proc_names.contains(i.text.as_str())) {
+            return Err(Error::at(
+                bad.line,
+                format!(
+                    "transition `{}` reads process `{}`: a transition may read only shared and ghost state, whose steps are the same in both atomicity modes",
+                    t.name, bad.text
+                ),
+            ));
+        }
+    }
+    for r in &program.refinements {
+        let Some(spec) = program.specs.iter().find(|s| s.name == r.spec) else {
+            return Err(Error::at(r.line, format!("`refines {}`: no spec of that name", r.spec)));
+        };
+        let mapped: Vec<&str> = r.fields.iter().map(|(f, _)| f.as_str()).collect();
+        let vars: Vec<&str> = spec.vars.iter().map(|v| v.name.as_str()).collect();
+        if let Some(missing) = vars.iter().find(|v| !mapped.contains(v)) {
+            return Err(Error::at(r.line, format!("`refines {}` must map `{missing}`", r.spec)));
+        }
+        if let Some(extra) = mapped.iter().find(|f| !vars.contains(f)) {
+            return Err(Error::at(r.line, format!("spec `{}` has no variable `{extra}`", r.spec)));
+        }
+    }
     let mut infos = Vec::new();
     for proc in &program.procs {
         let mut info = ProcInfo { hoisted: Vec::new(), ghost_locals: BTreeSet::new(), real_locals: BTreeSet::new() };
@@ -63,7 +91,7 @@ pub fn analyze(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
             info.real_locals.insert(var.clone());
         }
         collect_hoisted(&proc.body, &mut info, &symbols, true)?;
-        let mut checker = Checker { symbols: &symbols, info: &info, locks: Vec::new(), loops: 0 };
+        let mut checker = Checker { symbols: &symbols, info: &info, proc, locks: Vec::new(), loops: 0 };
         checker.stmts(&proc.body)?;
         infos.push(info);
     }
@@ -74,7 +102,7 @@ fn collect_hoisted(stmts: &[Stmt], info: &mut ProcInfo, symbols: &Symbols, lower
     for s in stmts {
         match &s.kind {
             StmtKind::Let { name, ty, ghost, .. } => {
-                if RESERVED.contains(&name.as_str()) || name.starts_with("__") {
+                if RESERVED.contains(&name.as_str()) {
                     return Err(Error::at(s.line, format!("`{name}` is a reserved name")));
                 }
                 if symbols.atomics.contains_key(name) || symbols.mutexes.contains_key(name) || symbols.ghosts.contains_key(name)
@@ -111,7 +139,14 @@ fn collect_hoisted(stmts: &[Stmt], info: &mut ProcInfo, symbols: &Symbols, lower
             }
             _ => {}
         }
-        let lower_children = lowered_level && s.needs_lowering();
+        let lower_children = lowered_level
+            && if matches!(s.kind, StmtKind::Receive { .. }) { s.receive_needs_arm_lowering() } else { s.needs_lowering() };
+        if let StmtKind::Receive { id, .. } = &s.kind {
+            if lowered_level && s.receive_needs_arm_lowering() {
+                hoist(info, &format!("__dg_received_{id}"), "Option<(usize, Msg)>".into(), false, s.line)?;
+                hoist(info, &format!("__dg_arm_{id}"), "usize".into(), false, s.line)?;
+            }
+        }
         for child in s.children() {
             collect_hoisted(child, info, symbols, lower_children)?;
         }
@@ -133,6 +168,7 @@ fn hoist(info: &mut ProcInfo, name: &str, ty: String, ghost: bool, line: u32) ->
 struct Checker<'a> {
     symbols: &'a Symbols,
     info: &'a ProcInfo,
+    proc: &'a Proc,
     locks: Vec<String>,
     loops: usize,
 }
@@ -207,6 +243,10 @@ impl Checker<'_> {
     fn op(&self, op: &Op, line: u32) -> Result<()> {
         match op {
             Op::Load(p) => self.place(p, line),
+            Op::LoadUntil(p, cond) => {
+                self.place(p, line)?;
+                self.real(cond)
+            }
             Op::Cas(p, a, b) => {
                 self.place(p, line)?;
                 self.real(a)?;
@@ -215,13 +255,6 @@ impl Checker<'_> {
             Op::Rmw(_, p, v) => {
                 self.place(p, line)?;
                 self.real(v)
-            }
-            Op::Recv | Op::RecvTimeout => {
-                if self.symbols.message_type_declared {
-                    Ok(())
-                } else {
-                    Err(Error::at(line, "receiving needs a message type: declare `enum Msg { ... }`"))
-                }
             }
             Op::Choose(range) => self.real(range),
         }
@@ -249,7 +282,7 @@ impl Checker<'_> {
                 self.place(place, s.line)?;
                 self.real(value)
             }
-            StmtKind::Lock { name, body } => {
+            StmtKind::Lock { name, until, body } => {
                 if !self.symbols.mutexes.contains_key(name) {
                     return Err(Error::at(s.line, format!("`{name}` is not a shared Mutex")));
                 }
@@ -260,19 +293,50 @@ impl Checker<'_> {
                     return Err(Error::at(s.line, "`break`, `continue` and `return` may not leave a `lock` block"));
                 }
                 self.locks.push(name.clone());
+                if let Some(cond) = until {
+                    self.real(cond)?;
+                }
                 let saved_loops = std::mem::replace(&mut self.loops, 0);
                 self.stmts(body)?;
                 self.loops = saved_loops;
                 self.locks.pop();
                 Ok(())
             }
-            StmtKind::Send { dest, message, .. } => {
+            StmtKind::Send { message, target } => {
                 if !self.symbols.message_type_declared {
                     return Err(Error::at(s.line, "sending needs a message type: declare `enum Msg { ... }`"));
                 }
-                self.real(dest)?;
+                self.real(target)?;
                 self.real(message)
             }
+            StmtKind::Receive { arms, timeout, .. } => {
+                if !self.symbols.message_type_declared {
+                    return Err(Error::at(s.line, "receiving needs a message type: declare `enum Msg { ... }`"));
+                }
+                if !self.locks.is_empty() {
+                    return Err(Error::at(s.line, "a `receive` inside a `lock` would hold the lock while it waits"));
+                }
+                for arm in arms {
+                    if arm.from.is_some() && self.proc.mailbox.unordered {
+                        return Err(Error::at(
+                            s.line,
+                            format!("`from` needs the sender, which `{}`'s unordered mailbox does not keep", self.proc.name),
+                        ));
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.real(guard)?;
+                    }
+                    self.stmts(&arm.body)?;
+                }
+                if let Some(timeout) = timeout {
+                    if let Some(duration) = &timeout.duration {
+                        self.real(duration)?;
+                    }
+                    self.stmts(&timeout.body)?;
+                }
+                Ok(())
+            }
+            StmtKind::Announce(_) | StmtKind::Goto(_) => unreachable!("the parser desugars announce and goto"),
             StmtKind::Ghost(tokens) => self.ghost(tokens),
             StmtKind::Assert(e) | StmtKind::Rust(e) => self.real(e),
             StmtKind::Label(_) => Ok(()),

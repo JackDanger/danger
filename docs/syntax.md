@@ -1,0 +1,323 @@
+# Danger's surface syntax
+
+Danger is Rattle plus a small set of items and statements for concurrency and specification.
+Everything else is Rattle, unchanged: expressions, types, traits, generics, closures, `requires` and
+`ensures` contracts, and macros. (The prototype hands that part to rustc, which accepts the same
+text.) This page is the reference for what the prototype implements. Fable's review of the first
+draft is in [syntax-review.md](syntax-review.md); [what came of it](#decisions-from-the-review) is
+at the end.
+
+## Principles
+
+1. **Each Danger construct starts with its own keyword,** so a parser that never backtracks decides
+   with one token of lookahead. At item level the keywords are contextual: `spec` or `monitor` is
+   a keyword only when a name follows, so Rattle code that uses them as names still compiles.
+   Inside a `proc`, `machine`, `spec` or `monitor` they are reserved. In the Rattle fork, these
+   productions extend Rattle's proved grammar and are proved with it; they are not a text pre-pass.
+2. **Interleaving is visible.** A statement that can let another process run is one of: `load`
+   (including `load .. until`), `store`, a read-modify-write, `lock`, `receive`, and `label`.
+   Nothing else interleaves. The compiler places step boundaries; nobody writes them.
+3. **Anchoring is positional.** Local code, `ghost` code, `send`, `announce` and the end of a
+   `lock` belong to the step of the nearest interleaving statement before them, so the step's
+   shared effect is a single operation. Where an observation happens is fixed by its place in the
+   source, and an edit elsewhere in the program cannot move it.
+4. **Specifications use the same expressions as code.** An invariant is a `bool` expression over
+   the program's state. Temporal operators appear only at the top of a `property`. Abstract
+   specifications are transition systems written as guarded actions, as in TLA+, not predicates
+   over pairs of states.
+5. **One file is the whole experiment.** The model's sizes, the variants that inject bugs, and the
+   verdict expected of each live in the source, and `danger test` re-checks every claim the file
+   makes.
+6. **No syntax the checker ignores.** A construct is in the grammar only once the checker gives it
+   its meaning. The [reserved](#reserved-for-later) list holds the rest.
+
+## Items
+
+| Item | Meaning |
+|---|---|
+| `shared NAME: T = INIT;` | State shared between processes: an atomic-capable primitive, an array of them, or `Mutex<T>` |
+| `ghost NAME: T = INIT;` | State that exists only in the model |
+| `proc NAME[i in LO..HI] MODIFIERS { BODY }` | A set of processes indexed by `i` (`proc NAME { .. }` for one) |
+| `machine NAME[i in LO..HI] MODIFIERS { .. }` | A P-style state machine |
+| `invariant NAME: EXPR;` | Holds in every reachable state |
+| `transition NAME: EXPR;` | Holds across every step: bare names are the state after the step, `old.NAME` the state before |
+| `property NAME [for i in DOMAIN]: TEMPORAL;` | A liveness property, one instance per `i` with `for` |
+| `spec NAME { .. }` | An abstract transition system, TLA+-style |
+| `refines NAME { VAR: EXPR, .. }` | A refinement mapping from the program's state to the spec's |
+| `monitor NAME observes TYPE { .. }` | A P-style specification machine, fed by `announce` |
+| `model [NAME] { CONST = EXPR; .. }` | Constants for checking; the unnamed block is the default, `--model NAME` picks another |
+| `[#[slow]] expect [FEATURES] [model NAME] => VERDICT;` | A claim that `danger test` checks |
+
+Constants are ordinary `const` items holding the native build's values, which a `model` block
+overrides in the model build only. `#[model]` and `#[native]` keep an item, `proc` or `machine` in
+one build, for helpers that differ in whole. Bug variants are Cargo-style features, read with
+`cfg!(feature = "..")` and `#[cfg(feature = "..")]`.
+
+**Process modifiers**
+- `daemon`: may block forever, and doesn't count as unfinished.
+- `unfair`: no fairness. The process may stop moving at any time.
+- `strong`: strong fairness. If it is enabled infinitely often, it moves infinitely often.
+- `mailbox(unordered, lossy, duplicating)`: any combination of these disciplines:
+  - **default:** FIFO per sender, and messages from different senders interleave in any order;
+  - `unordered`: a bag;
+  - `lossy`: every message sent to the process may be dropped;
+  - `duplicating`: every message may arrive twice.
+
+  These belong to the receiver, because that is where a network's behavior is observed. The
+  native build delivers reliably, which is one of the behaviors the model allows.
+
+## Statements in a process
+
+| Statement | Interleaves | Meaning |
+|---|---|---|
+| `let x: T = load S;` / `load S[i]` | yes | |
+| `let x: T = load S until COND;` | yes | Waits until `COND` (over `x`) holds. In the model the process is disabled until then, so a wait adds no states. Natively it spins, then yields, so no wake-up can be lost. |
+| `store S = e;` | yes | |
+| `let ok: bool = cas S, old, new;`, `fetch_add`, `fetch_sub`, `fetch_or`, `fetch_and`, `swap` | yes | |
+| `lock M [until COND] { .. }` | acquire | `M` names the data inside. With `until`, it waits until the lock is free and `COND` holds, which is a condition variable. Natively every unlock wakes the waiters. The body may not `break`, `continue` or `return`. |
+| `receive { ARMS }` | yes | A selective receive ([below](#selective-receive)) |
+| `send EXPR to TARGET;` | no | `TARGET` is `node[k]` (a member of a process set), `coordinator` (the only process of an unindexed set), or any `Pid` expression |
+| `let x: T = choose LO..HI;` | no | Every value is explored |
+| `choose { NAME => { .. } NAME => { .. } .. }` | no | Every branch is explored. The choice commits, so a branch that then blocks stays blocked. |
+| `announce EXPR;` | no | Feeds every `monitor` that observes `EXPR`'s type |
+| `ghost { .. }` / `ghost let x: T = e;` | no | Erased natively; may read real state, never write it |
+| `assert e;` | no | |
+| `label NAME;` | yes | Names a point for `proc[i].at(NAME)` |
+| `if`, `while`, `loop`, `for x: T in LO..HI`, `match`, `break`, `continue`, `return`, any Rattle statement | | |
+
+**Interleaving and model state**
+- `me` is the running process's `Pid`. Its index in its set is the name between the brackets.
+- A `let` whose scope contains an interleaving point needs a type, because the variable becomes
+  part of the model state.
+- `match` and `if let` may not contain an interleaving point. Compute a value, then branch with
+  `if`, or use `receive`.
+
+### Selective receive
+
+```danger
+receive {
+    Msg::Promise { ballot: b, accepted } if b == ballot => { promises += 1; }
+    Msg::Accepted { ballot } from acceptor => { acks.insert(acceptor); }
+    Msg::Promise { .. } | Msg::Accepted { .. } => {}
+    defer Msg::Prepare { .. };
+    else after(Duration::from_millis(50)) => { gave_up = true; }
+}
+```
+
+**Arms and which message is taken**
+- **Arm syntax:** each arm is a pattern, an optional `from NAME` (binds the sender's `Pid`) and an
+  optional `if GUARD`. Guards must not have side effects.
+- **Which message:** from each sender's queue the receive considers the first message that no
+  `defer` pattern matches. It takes one of those, from any sender.
+- **Deferred messages** stay queued, as with P's `defer`.
+- **Unhandled messages:** taking a message that no arm handles is a failure, reported like an
+  assertion, as P reports an unhandled event. To drop messages, write an arm that does nothing.
+
+**Blocking and timeouts**
+- The process is disabled while no message can be taken.
+- An `else` arm is the timeout: it is always enabled in the model. Natively it fires after
+  20 ms, or after `after(DURATION)`, with nothing to take.
+
+**Arm bodies**
+- Arm bodies may contain interleaving statements and may leave the loop around them.
+- A pattern's bindings are immutable, and stay bound across the arm's steps.
+- `from` is rejected on an `unordered` mailbox, which does not keep senders.
+
+### P-style machines
+
+```danger
+machine receiver daemon mailbox(lossy, duplicating) {
+    var delivered: u64 = 0;
+
+    start state ExpectZero {
+        entry { log!("waiting for bit 0"); }
+        on Msg::Data { bit: 0, value } => {
+            announce Delivery::Delivered(value);
+            send Msg::Ack { bit: 0 } to sender;
+            goto ExpectOne;
+        }
+        on Msg::Data { bit: _, .. } => { send Msg::Ack { bit: 1 } to sender; }
+    }
+    state ExpectOne { .. }
+    state Done { }
+}
+```
+
+**Structure**
+- A machine has `var`s, which are typed locals, and states. Exactly one state is the `start`.
+- **A state contains:**
+  - an optional `entry` block, which runs on each arrival;
+  - `on` handlers, which are receive arms;
+  - `defer` declarations;
+  - an optional `else` timeout.
+- **`goto`:**
+  - `goto STATE;` ends its block, and takes effect when the handler finishes; a later arrival runs
+    the target's `entry` again.
+  - A handler without `goto` stays in its state.
+- A state with no handlers is final: the machine stops when it arrives there.
+- The rules for unhandled and deferred messages are those of `receive`.
+
+A machine is exactly a `proc` that loops over a `receive` per state, so it adds no semantics of
+its own to check.
+
+## Properties
+
+**What a predicate sees**
+- `invariant` and `property` see every `shared` and `ghost` global by name.
+- They also see each process set as a slice of its processes' locals: `node[0].active`,
+  `worker[1].at(cs)`, `consumer[0].done()`. `at(cs)` is checked at compile time, so a misspelled
+  label is an error.
+- Mailbox contents are deliberately out of scope. A predicate that read them would observe sends
+  that the reduction moves into the previous step.
+- A `transition` sees only `shared` and `ghost` state, because a process's locals change at a
+  granularity that depends on the atomicity mode, and the two modes must agree.
+
+```danger
+invariant quiet: forall n in node { !n.active } && in_flight == 0;
+invariant someone_black: exists k in 0..N { node[k].black };
+transition positions_only_advance: old.enqueue_pos <= enqueue_pos;
+```
+
+`forall x in D { BODY }` and `exists` are sugar for `D.into_iter().all(|x| BODY)` and `any`. The
+braces give the body a visible extent.
+
+| `property` form | TLA+ | Checked as |
+|---|---|---|
+| `P ~> Q` | `P ~> Q` | No fair behavior reaches `P` and then avoids `Q` forever |
+| `always eventually P` | `[]<>P` | `true ~> P` |
+| `eventually P` | `<>P` | From the initial state, every fair behavior reaches `P` |
+
+`property starvation_free for i in 0..2: worker[i].at(idle) ~> worker[i].at(cs);` checks one
+instance per index, named `starvation_free[i]`.
+
+**Fairness**
+
+Fairness is part of the program's semantics, not a property.
+- **By default,** every process is weakly fair: a process that stays enabled eventually moves.
+- **Exceptions:** `unfair` processes get no fairness, and `strong` ones get strong fairness.
+- **Receives:** receiving from each sender is strongly fair, so a message cannot be overtaken
+  forever.
+- **Stuttering:** a behavior may stop forever in a state where only processes without fairness
+  can move.
+
+Every liveness verdict prints these assumptions.
+
+## Specs and refinement
+
+```danger
+spec Consensus {
+    var chosen: BTreeSet<u64> = BTreeSet::new();
+
+    fair action decide(v in (0..PROPOSERS).map(own_value)) when chosen.is_empty() {
+        chosen.insert(v);
+    }
+
+    invariant at_most_one: chosen.len() <= 1;
+    property decides: eventually !chosen.is_empty();
+}
+
+refines Consensus { chosen: chosen.clone() }
+```
+
+**A spec is a TLA+ module written as guarded actions**
+- `var`s define its state.
+- Each `action NAME(PARAM in DOMAIN, ..) when GUARD { UPDATE }` is one disjunct of `Next`.
+- Parameter domains are iterable expressions, evaluated in the state before the step. This is
+  `\E v \in VALUES`.
+- Fairness:
+  - `fair action` is weak fairness on that action (`WF_vars(A)`);
+  - `fair strong action` is strong fairness (`SF_vars(A)`);
+  - an action without `fair` may never happen.
+- `danger check --spec NAME` explores the spec alone, as TLC would, checking its invariants and
+  properties under those assumptions. `danger test` does so for every spec that states any.
+
+**`refines`**
+- A `refines` block maps the program's state onto each of the spec's variables.
+- **What `danger check` requires:**
+  - the mapped initial state is the spec's initial state;
+  - every program step maps to a stutter or to a step of some enabled action.
+- **Safety only:** refinement is checked for safety alone. When the spec has fair actions,
+  `danger check` says so: the program's liveness has to be stated as its own `property`.
+
+## Monitors
+
+```danger
+monitor ExactlyOnceInOrder observes Delivery {
+    var next: u64 = 0;
+
+    start state Watching {
+        on Delivery::Delivered(value) => {
+            assert!(value == next, "delivered item {value} when item {next} was due");
+            next += 1;
+        }
+    }
+}
+```
+
+A monitor is a ghost state machine.
+- **How events reach it:**
+  - `announce EVENT;` runs the current state's matching handler within the announcing step.
+  - Events of other types, and events no handler matches, are ignored. A monitor observes and
+    never blocks.
+- **Safety and liveness:** handlers may `assert`. A state marked `hot` is an obligation to leave,
+  checked as `always eventually` (not in a hot state).
+- **Reading the monitor:** it is ghost state named after the monitor, so ghost code and
+  predicates can read it: `ExactlyOnceInOrder.next`.
+
+Monitors are P's way to specify behavior in terms of events. `invariant` and `property` are TLA+'s
+way, in terms of state. Both reach the same checker.
+
+## Expectations and `danger test`
+
+```danger
+expect [] => pass;
+expect [ignore_bit] => assertion;
+expect [never_whiten] => violates detected;
+#[slow]
+expect [] model big => pass;
+```
+
+**Verdicts**
+- `pass`
+- `violates NAME`: an invariant, transition, property, monitor or `refines` (named by its spec)
+- `assertion`: including panics and unhandled messages
+- `deadlock`
+
+**`danger test FILE`**
+- **Runs:** checks each expectation in both atomicity modes, then each spec that states
+  properties.
+- **Output:** prints one line per run, with the state count and time.
+- **Exit code:** fails if any verdict differs.
+- `--quick` skips expectations marked `#[slow]`.
+- `scripts/verify.sh` runs it on every example.
+
+## Decisions from the review
+
+| Fable's finding | Decision |
+|---|---|
+| Observations anchored to wherever the checker forms a step | Anchoring is positional (principle 3). `transition` predicates are restricted to shared and ghost state, which both atomicity modes step identically. A `with { }` block naming the anchor is reserved, for when reduction can move steps. |
+| A text pre-pass is an unproved second parser | In the Rattle fork, Danger's productions extend the proved grammar (principle 1). Danger keywords are reserved inside Danger bodies. |
+| Fairness hard-wired | Added `strong` processes, and `fair` / `fair strong` actions in specs. Refinement says that it is checked for safety only. Per-action fairness inside programs is reserved. |
+| No fault model | Added `mailbox(lossy, duplicating)` on the receiver. Crash and restart are reserved. |
+| Unmatched messages silently deferred | Unhandled is a failure, and deferral is written as `defer`. `from` on an unordered mailbox is an error. |
+| `forall` with an invisible extent and two meanings | `forall x in D { .. }`, and the per-index form of a property is `for`. |
+| `model` constants in types | Kept for the prototype. Model builds are off the build path, so the cost is only a rebuild of the model. `param`, banned from types, is reserved for the Rattle fork. |
+| Arm bodies cannot interleave | They can now: a receive whose arms interleave is lowered arm by arm. |
+| `load .. until` under-specified natively | It is now specified: spin then yield, so no lost wake-up. `lock M until COND` adds condition variables. |
+| `either` adds no power | Replaced by named `choose { .. }`, whose branch names are the hook for per-action fairness. |
+| Cut `broadcast`, `ignore` | Cut: a `for` loop of sends and an or-pattern arm say the same thing. |
+
+## Reserved for later
+
+These are in the design ([DESIGN.md](../DESIGN.md)) or the review, but not yet in the grammar:
+- `prophecy` variables;
+- `symmetric` process sets;
+- weak-memory orderings such as `load(acquire) S`;
+- `eventually always P`;
+- per-action fairness inside programs (`fair strong link.deliver`);
+- `with { }` anchoring blocks;
+- `param` constants;
+- crash and restart with `durable` locals;
+- nondeterministic initial values;
+- `dormant` processes and `spawn`;
+- checking a spec's fairness through `refines`.

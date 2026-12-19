@@ -3,38 +3,47 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-/// Mailboxes for the native build: one blocking MPSC queue per process.
+/// Mailboxes for the native build: one blocking queue per process, holding each message with its
+/// sender.
 pub struct Mailboxes<M> {
-    boxes: Vec<(Mutex<VecDeque<M>>, Condvar)>,
+    boxes: Vec<(Mutex<Queue<M>>, Condvar)>,
 }
+
+/// Each waiting message with its sender.
+type Queue<M> = VecDeque<(usize, M)>;
 
 impl<M> Mailboxes<M> {
     pub fn new(processes: usize) -> Self {
         Mailboxes { boxes: (0..processes).map(|_| (Mutex::new(VecDeque::new()), Condvar::new())).collect() }
     }
 
-    pub fn send(&self, to: usize, message: M) {
+    pub fn send(&self, to: usize, from: usize, message: M) {
         let (queue, ready) = &self.boxes[to];
-        queue.lock().unwrap().push_back(message);
-        ready.notify_one();
+        queue.lock().unwrap().push_back((from, message));
+        ready.notify_all();
     }
 
-    pub fn receive(&self, me: usize) -> M {
+    /// A selective receive: takes the oldest message that `wanted` accepts, and leaves the others
+    /// queued. Without a timeout it waits for one; with a timeout it gives up with `None`.
+    pub fn receive(&self, me: usize, wanted: impl Fn(&M) -> bool, timeout: Option<Duration>) -> Option<(usize, M)> {
         let (queue, ready) = &self.boxes[me];
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
         let mut queue = queue.lock().unwrap();
         loop {
-            if let Some(message) = queue.pop_front() {
-                return message;
+            if let Some(at) = queue.iter().position(|(_, m)| wanted(m)) {
+                return queue.remove(at);
             }
-            queue = ready.wait(queue).unwrap();
+            match deadline {
+                None => queue = ready.wait(queue).unwrap(),
+                Some(deadline) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    queue = ready.wait_timeout(queue, deadline - now).unwrap().0;
+                }
+            }
         }
-    }
-
-    pub fn receive_or_timeout(&self, me: usize, timeout: Duration) -> Option<M> {
-        let (queue, ready) = &self.boxes[me];
-        let queue = queue.lock().unwrap();
-        let (mut queue, _) = ready.wait_timeout_while(queue, timeout, |q| q.is_empty()).unwrap();
-        queue.pop_front()
     }
 }
 

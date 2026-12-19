@@ -37,45 +37,47 @@ impl<M: Ord + Clone> Net<M> {
         mailbox.insert(at, entry);
     }
 
-    pub fn has_message(&self, me: usize) -> bool {
-        !self.boxes[me].is_empty()
+    /// Whether `receive` can take a message: some sender's first message that `wanted` accepts.
+    pub fn has_eligible(&self, me: usize, wanted: impl Fn(&M) -> bool) -> bool {
+        !self.eligible(me, &wanted).is_empty()
     }
 
-    pub fn receive(&mut self, me: usize, oracle: &mut Oracle) -> M {
-        let candidates = self.candidates(me);
-        let pick = if candidates.len() == 1 { 0 } else { oracle.choose(candidates.len()) };
-        let (sender, message) = self.boxes[me].remove(candidates[pick]);
-        oracle.received_from = (sender != ANY_SENDER).then_some(sender);
-        message
-    }
-
-    pub fn receive_or_timeout(&mut self, me: usize, oracle: &mut Oracle) -> Option<M> {
-        let candidates = self.candidates(me);
-        let pick = oracle.choose(candidates.len() + 1);
+    /// A selective receive. From each sender it may take only the first message that `wanted`
+    /// accepts; messages it doesn't accept stay queued. With `timeout`, giving up (`None`) is
+    /// always one of the choices, so `after` arms are explored even when a message is waiting.
+    pub fn receive(&mut self, me: usize, wanted: impl Fn(&M) -> bool, timeout: bool, oracle: &mut Oracle) -> Option<(usize, M)> {
+        let candidates = self.eligible(me, &wanted);
+        let choices = candidates.len() + usize::from(timeout);
+        let pick = if choices == 1 { 0 } else { oracle.choose(choices) };
         let (sender, message) = self.boxes[me].remove(*candidates.get(pick)?);
         oracle.received_from = (sender != ANY_SENDER).then_some(sender);
-        Some(message)
+        Some((sender, message))
     }
 
     pub fn messages(&self, pid: usize) -> Vec<&M> {
         self.boxes[pid].iter().map(|(_, m)| m).collect()
     }
 
-    fn candidates(&self, me: usize) -> Vec<usize> {
+    fn eligible(&self, me: usize, wanted: &dyn Fn(&M) -> bool) -> Vec<usize> {
         let mailbox = &self.boxes[me];
-        (0..mailbox.len())
-            .filter(|&i| {
-                i == 0 || {
-                    let (sender, message) = &mailbox[i];
-                    let (previous_sender, previous) = &mailbox[i - 1];
-                    if *sender == ANY_SENDER {
-                        message != previous
-                    } else {
-                        sender != previous_sender
-                    }
+        let mut found: Vec<usize> = Vec::new();
+        for (i, (sender, message)) in mailbox.iter().enumerate() {
+            if !wanted(message) {
+                continue;
+            }
+            let duplicate = found.iter().any(|&j| {
+                let (other_sender, other) = &mailbox[j];
+                if *sender == ANY_SENDER {
+                    *other_sender == ANY_SENDER && other == message
+                } else {
+                    other_sender == sender
                 }
-            })
-            .collect()
+            });
+            if !duplicate {
+                found.push(i);
+            }
+        }
+        found
     }
 }
 

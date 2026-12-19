@@ -6,9 +6,10 @@ fn compile(source: &str) -> Result<(String, String), String> {
     let program = parser::parse(tokens).map_err(|e| e.to_string())?;
     let native_program = program.for_build(Only::Native);
     sema::analyze(&native_program).map_err(|e| e.to_string())?;
-    let model_program = program.for_build(Only::Model);
+    let mut model_program = program.for_build(Only::Model);
+    model_program.apply_model(None).map_err(|e| e.to_string())?;
     let (symbols, infos) = sema::analyze(&model_program).map_err(|e| e.to_string())?;
-    let model_rs = model::generate(&model_program, &symbols, &infos, "test", false).map_err(|e| e.to_string())?;
+    let model_rs = model::generate(&model_program, &symbols, &infos, "test").map_err(|e| e.to_string())?;
     Ok((native::generate(&native_program, "test"), model_rs))
 }
 
@@ -82,4 +83,74 @@ fn model_only_and_native_only_items_go_to_their_own_build() {
     let (native_rs, model_rs) = compile("#[model] const N: usize = 2;\n#[native] const N: usize = 64;\nproc p { }").unwrap();
     assert!(native_rs.contains("const N : usize = 64"), "{native_rs}");
     assert!(model_rs.contains("const N : usize = 2"), "{model_rs}");
+}
+
+#[test]
+fn a_model_block_sets_constants_in_the_model_build_only() {
+    let (native_rs, model_rs) = compile("const N: usize = 64;\nmodel { N = 2; }\nproc p { }").unwrap();
+    assert!(native_rs.contains("const N : usize = 64"), "{native_rs}");
+    assert!(model_rs.contains("const N : usize = 2"), "{model_rs}");
+}
+
+const MESSAGES: &str = "enum Msg { Ping, Pong }\n";
+
+#[test]
+fn a_message_no_arm_handles_is_a_failure_unless_deferred() {
+    let source = format!("{MESSAGES}proc p daemon {{ receive {{ Msg::Ping => {{ }} defer Msg::Pong; }} }}");
+    let (native_rs, model_rs) = compile(&source).unwrap();
+    assert!(model_rs.contains("no arm handles"), "{model_rs}");
+    assert!(native_rs.contains("Msg :: Pong => false"), "a deferred message must stay queued natively:\n{native_rs}");
+}
+
+#[test]
+fn the_sender_of_a_message_in_an_unordered_mailbox_is_unknown() {
+    let error = rejected(&format!("{MESSAGES}proc p mailbox(unordered) {{ receive {{ Msg::Ping from s => {{ }} }} }}"));
+    assert!(error.contains("`from` needs the sender"), "{error}");
+}
+
+#[test]
+fn message_loss_is_declared_by_the_receiver() {
+    let error = rejected(&format!("{MESSAGES}proc p {{ send lossy Msg::Ping to p; }}"));
+    assert!(error.contains("mailbox(lossy)"), "{error}");
+}
+
+#[test]
+fn a_transition_may_not_read_process_state() {
+    let error = rejected("shared x: u64 = 0;\nproc p { store x = 1; }\ntransition t: p[0].done();");
+    assert!(error.contains("may read only shared and ghost state"), "{error}");
+}
+
+#[test]
+fn forall_and_labels_are_sugar_for_iterators_and_label_methods() {
+    let tokens = lexer::lex("forall n in node { !n.active } && w[0].at(cs)").unwrap();
+    let rewritten = lexer::render(&crate::sugar::quantify(&tokens).unwrap());
+    assert_eq!(rewritten, "( node ) . into_iter ( ) . all ( | n | { ! n . active } ) && w [ 0 ] . at_cs ( )");
+}
+
+#[test]
+fn goto_must_end_its_block() {
+    let error = rejected(&format!(
+        "{MESSAGES}machine m daemon {{ start state A {{ on Msg::Ping => {{ goto B; send Msg::Pong to m; }} }} state B {{ }} }}"
+    ));
+    assert!(error.contains("must be the last statement"), "{error}");
+}
+
+#[test]
+fn a_machine_needs_a_start_state() {
+    let error = rejected(&format!("{MESSAGES}machine m {{ state A {{ on Msg::Ping => {{ }} }} }}"));
+    assert!(error.contains("needs a `start state`"), "{error}");
+}
+
+#[test]
+fn a_refinement_maps_every_spec_variable() {
+    let error = rejected(
+        "ghost g: u64 = 0;\nproc p { }\nspec S { var a: u64 = 0; var b: u64 = 0; action go() { a += 1; } }\nrefines S { a: g }",
+    );
+    assert!(error.contains("must map `b`"), "{error}");
+}
+
+#[test]
+fn a_waiting_load_names_its_value() {
+    let error = rejected("shared x: u64 = 0;\nproc p { load x until x > 0; }");
+    assert!(error.contains("needs a name for the value"), "{error}");
 }

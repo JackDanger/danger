@@ -5,7 +5,8 @@ use crate::lexer::{render, Token};
 use crate::sema::Symbols;
 
 pub const LINT_ALLOWS: &str = "#![allow(unused, non_snake_case, non_camel_case_types, non_upper_case_globals, \
-unreachable_code, unreachable_patterns, dead_code, unused_must_use, private_interfaces, clippy::all)]\n";
+unreachable_code, unreachable_patterns, dead_code, unused_must_use, private_interfaces, irrefutable_let_patterns, \
+clippy::all)]\n";
 
 const DERIVES: &str = "Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord";
 
@@ -114,7 +115,7 @@ pub fn instance_count(proc: &Proc) -> String {
 }
 
 pub fn pid_module(program: &Program) -> String {
-    let mut out = String::from("pub mod pid {\n    use super::*;\n");
+    let mut out = String::from("/// A process's identity: what `me` is, and what `send .. to` takes.\npub type Pid = usize;\n\npub mod pid {\n    use super::*;\n");
     let mut base = String::from("0");
     for proc in &program.procs {
         let n = &proc.name;
@@ -171,4 +172,65 @@ pub fn state_view(program: &Program, symbols: &Symbols, state: &str) -> String {
         writeln!(out, "let {0} = &{state}.{0};", proc.name).unwrap();
     }
     out
+}
+
+/// The process a `send` goes to: `node[k]` names a member of an indexed set, `coordinator` the only
+/// process of an unindexed one, and anything else is a `Pid` expression.
+pub fn target(tokens: &[Token], procs: &std::collections::BTreeMap<String, bool>) -> String {
+    let Some(first) = tokens.first() else { return String::new() };
+    match procs.get(&first.text) {
+        Some(false) if tokens.len() == 1 => format!("pid::{}()", first.text),
+        Some(true) if tokens.len() >= 4 && tokens[1].is("[") && closes_at_end(&tokens[1..]) => {
+            format!("pid::{}(({}) as usize)", first.text, render(&tokens[2..tokens.len() - 1]))
+        }
+        _ => render(tokens),
+    }
+}
+
+fn closes_at_end(tokens: &[Token]) -> bool {
+    let mut depth = 0;
+    for (i, t) in tokens.iter().enumerate() {
+        match t.text.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == tokens.len() - 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `View`: the shared and ghost state of one model state, by name. A `transition` sees the state
+/// after the step through bare names and the state before it as `old`.
+pub fn view_struct(program: &Program, symbols: &Symbols) -> String {
+    let mut fields = String::from("    pub _state: std::marker::PhantomData<&'a ()>,\n");
+    let mut inits = String::from("_state: std::marker::PhantomData, ");
+    for sh in &program.shared {
+        let (ty, by_ref) = match &sh.kind {
+            SharedKind::Atomic { prim } => (prim.clone(), false),
+            SharedKind::AtomicArray { .. } => (render(&sh.ty), true),
+            SharedKind::Mutex { inner } => (render(inner), true),
+        };
+        push_field(&mut fields, &mut inits, &sh.name, &ty, by_ref);
+    }
+    for (name, ty) in &symbols.ghosts {
+        push_field(&mut fields, &mut inits, name, ty, !is_copy_prim(ty));
+    }
+    format!(
+        "pub struct View<'a> {{\n{fields}}}\n\nimpl<'a> View<'a> {{\n    pub fn of(__s: &'a State) -> Self {{ View {{ {inits}}} }}\n}}\n\n"
+    )
+}
+
+fn push_field(fields: &mut String, inits: &mut String, name: &str, ty: &str, by_ref: bool) {
+    if by_ref {
+        writeln!(fields, "    pub {name}: &'a {ty},").unwrap();
+        write!(inits, "{name}: &__s.g.{name}, ").unwrap();
+    } else {
+        writeln!(fields, "    pub {name}: {ty},").unwrap();
+        write!(inits, "{name}: __s.g.{name}, ").unwrap();
+    }
 }

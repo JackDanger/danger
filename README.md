@@ -17,10 +17,12 @@ This repository holds:
 |---|---|
 | [DESIGN.md](DESIGN.md) | The language design. Section 2 gives the step semantics, the mover table and the reduction theorem, section 3 the language layers, section 6 the compile-time architecture. |
 | [docs/design-review.md](docs/design-review.md) | A critical review of design v1 by Claude Fable 5.2. It found real soundness bugs, and the design and the prototype were both changed to fix them. |
-| [PROTOTYPE.md](PROTOTYPE.md) | The language reference for the working prototype. |
+| [docs/syntax.md](docs/syntax.md) | The language as the prototype implements it: processes, P-style machines and selective receive, invariants, temporal properties, TLA+-style specs and refinement, monitors, and in-file expectations. Fable's review of its first draft is in [docs/syntax-review.md](docs/syntax-review.md). |
+| [PROTOTYPE.md](PROTOTYPE.md) | What is particular to the prototype: commands, lowering, limits and checker output. |
+| [docs/roadmap.md](docs/roadmap.md) | The path from the prototype to a real compiler. |
 | `crates/dangerc` | The prototype compiler (the `danger` command). |
 | `crates/danger-rt` | The native runtime and the model checker. |
-| `examples/` | Four hard concurrent programs, each with bugs injected behind `--feature` flags. |
+| `examples/` | Five hard concurrent programs, each with bugs injected behind features and the expected verdicts stated in the file. |
 
 ## What the prototype is, honestly
 
@@ -45,28 +47,30 @@ function-granularity incremental queries, a copy-and-patch back end, the modelin
 design, not something built here. Measured today: the Danger front end takes 0.1–0.3 ms per
 example, and rustc then takes 0.2–0.6 s.
 
-## The four programs
+## The five programs
 
-Every row below is checked by `scripts/verify.sh`. It runs each variant in the default atomicity
-and again with `--fine`, where every send and unlock is its own transition, and both modes must
-give the expected verdict. That agreement is the prototype's empirical check that its reduction
-is sound.
+Each file ends with `expect` declarations that state the verdict for every variant, and
+`danger test` checks them. It runs each variant in the default atomicity and again with `--fine`,
+where every send and unlock is its own transition, and both modes must give the expected verdict.
+That agreement is the prototype's empirical check that its reduction is sound.
 
 | Program | What is checked | Correct version | Injected bug: what the checker finds |
 |---|---|---|---|
 | [mpmc_queue.dg](examples/mpmc_queue.dg): Vyukov's bounded MPMC queue, the algorithm under crossbeam's `ArrayQueue` | Linearizability with ghost state: no item lost, duplicated or torn; per-producer FIFO; "empty" only when no completed enqueue is pending | **Original Vyukov fails.** In 12 steps: producer 0 claims slot 0, producer 1 claims and publishes slot 1, then `try_dequeue` reports empty although producer 1's enqueue has returned. Crossbeam's fix passes over 34,810 states, including the liveness property `consumer_finishes`. | `publish_first`: storing the sequence number before the item gives a torn read in 10 steps |
-| [paxos.dg](examples/paxos.dg): single-decree Paxos with 3 acceptors and 2 proposers. Proposers time out at any moment and retry at higher ballots; links interleave arbitrarily. | `agreement` invariant, plus **refinement to TLA+'s `Consensus` spec**, checked on every transition | Passes over **15,141,015 states and 77.6M transitions** (96 s). With `--fine`, the same pass covers 57,987,980 states and 294M transitions (369 s). | `own_value` (ignore the promises' values): 16 steps. `first_promise` (adopt the first promised value, not the highest-ballot one): 25 steps, found in 34 s. In that trace 100 is accepted by one acceptor at ballot 1, 101 is chosen at ballot 2, and the retry at ballot 3 hears about 100 first and gets it chosen as well. |
-| [termination.dg](examples/termination.dg): Safra's termination detection (Dijkstra, EWD998) on a 3-node ring, with work messages and a budget in shared memory | Safety (`no_false_alarm`) and **liveness** (`detected`: quiescence leads to announcement) | Both hold, over 216,638 states | `no_blacken`: false alarm in 17 steps. `no_counters`: false alarm in 12 steps. `never_whiten`: liveness fails, shown as a lasso in which the token circles forever. |
-| [epoch_reclamation.dg](examples/epoch_reclamation.dg): epoch-based memory reclamation (crossbeam-epoch's scheme), modeled at the `unsafe` level | No use after free: a ghost generation counter per slot catches any reader that touches a slot after it was freed or reused | Passes, with liveness, over 247,175 states | `lag_one`: free one epoch early, 19 steps. `load_before_pin`: read `head` before announcing the pin, 27 steps. `skip_stale`: advance past a stale pin, 27 steps. |
+| [paxos.dg](examples/paxos.dg): single-decree Paxos with 3 acceptors and 2 proposers. Proposers time out at any moment and retry at higher ballots; links interleave arbitrarily. | `agreement` invariant, plus **refinement to TLA+'s `Consensus` spec**, written in the file as a `spec` with a fair `decide` action and checked on every transition. Acceptors are P-style `machine`s; proposers use selective `receive` with guards and timeouts. | Passes over **4,725,817 states** (24 s). With `--fine`, the same pass covers 20,132,271 states (106 s). | `own_value` (ignore the promises' values): 16 steps. `first_promise` (adopt the first promised value, not the highest-ballot one): 25 steps, found in 8 s. In that trace 100 is accepted by one acceptor at ballot 1, 101 is chosen at ballot 2, and the retry at ballot 3 hears about 100 first and gets it chosen as well. |
+| [termination.dg](examples/termination.dg): Safra's termination detection (Dijkstra, EWD998) on a 3-node ring, with work messages and a budget in shared memory | Safety (`no_false_alarm`) and **liveness** (`detected`: quiescence leads to announcement) | Both hold, over 114,707 states | `no_blacken`: false alarm in 13 steps. `no_counters`: false alarm in 9 steps. `never_whiten`: liveness fails, shown as a lasso in which the token circles forever. |
+| [epoch_reclamation.dg](examples/epoch_reclamation.dg): epoch-based memory reclamation (crossbeam-epoch's scheme), modeled at the `unsafe` level | No use after free: a ghost generation counter per slot catches any reader that touches a slot after it was freed or reused | Passes, with liveness, over 247,175 states |
+| [alternating_bit.dg](examples/alternating_bit.dg): the alternating bit protocol over links that both lose and duplicate messages | A P-style `monitor` that observes `announce`d deliveries and asserts exactly-once, in-order delivery; the sender checks, in ghost code reading the monitor, that finishing means every item arrived | Passes over 1,526 states, with every loss and duplicate explored | `ignore_bit`: a retransmission is delivered twice. `any_ack`: in 6 steps, a duplicated ack for item 1 is taken as the ack for item 2, which is lost | `lag_one`: free one epoch early, 19 steps. `load_before_pin`: read `head` before announcing the pin, 27 steps. `skip_stale`: advance past a stale pin, 27 steps. |
 
 Run any of them:
 
 ```
+./danger test  examples/termination.dg          # every expectation, both atomicity modes
 ./danger check examples/paxos.dg --feature first_promise
-./danger check examples/mpmc_queue.dg --feature crossbeam_fix
+./danger check examples/paxos.dg --spec Consensus
 ./danger run   examples/epoch_reclamation.dg
-scripts/verify.sh            # all variants, both atomicity modes (about 15 minutes, mostly Paxos)
-scripts/verify.sh --quick    # skips the two exhaustive Paxos passes; CI runs this
+scripts/verify.sh            # every example (about 4 minutes, mostly Paxos)
+scripts/verify.sh --quick    # skips the exhaustive Paxos pass; CI runs this
 ```
 
 ### Why these would be hard anywhere else

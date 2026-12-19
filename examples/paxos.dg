@@ -4,24 +4,26 @@
 // arbitrarily. For safety, losing a message is the same as delaying it forever, which the behaviors
 // where a proposer times out already cover, so the model sends reliably.
 //
-// The safety specification is TLA+'s Consensus module: the set of chosen values starts empty and
-// can only ever grow to exactly one value. `refines Consensus` checks this as a refinement mapping
-// from the implementation's ghost vote history, on every transition, not just at the end.
+// The safety specification is TLA+'s Consensus module, written below as a `spec`: the set of
+// chosen values starts empty and can only ever grow to exactly one value. `refines Consensus` maps
+// the implementation's ghost vote history onto it and checks every transition, not just the end.
 //
-//   danger check examples/paxos.dg                          PASSES
-//   danger check examples/paxos.dg --feature own_value      FAILS: a proposer ignores the values
-//       in its promises and proposes its own
-//   danger check examples/paxos.dg --feature first_promise  FAILS: a proposer adopts the value of
-//       the first promise that carries one instead of the highest-ballot one. Needs three ballots
-//       and a minority acceptance to go wrong; random testing essentially never hits it
-//   danger run examples/paxos.dg                            runs the real thing on 5 threads
+// Acceptors are P-style machines; proposers are processes with selective receives and timeouts.
+// Each bug is a feature; the expectations at the end of the file state what checking finds:
+//   own_value      a proposer ignores the values in its promises and proposes its own
+//   first_promise  a proposer adopts the value of the first promise that carries one instead of the
+//                  highest-ballot one. Needs three ballots and a minority acceptance to go wrong;
+//                  random testing essentially never hits it
+//
+//   danger test examples/paxos.dg
+//   danger run  examples/paxos.dg     runs the real thing on 5 threads
 
 use std::collections::BTreeSet;
 
 const ACCEPTORS: usize = 3;
 const PROPOSERS: usize = 2;
 const MAJORITY: usize = ACCEPTORS / 2 + 1;
-#[native] const ROUNDS: u64 = 50;
+const ROUNDS: u64 = 50;
 
 // The model needs three ballots for the subtle bug: proposer 0 tries twice, proposer 1 once.
 #[model]
@@ -34,11 +36,15 @@ fn rounds_for(p: usize) -> u64 {
     ROUNDS
 }
 
+fn own_value(p: usize) -> u64 {
+    100 + p as u64
+}
+
 enum Msg {
-    Prepare { ballot: u64, proposer: usize },
-    Promise { ballot: u64, accepted: Option<(u64, u64)>, acceptor: usize },
-    Accept { ballot: u64, value: u64, proposer: usize },
-    Accepted { ballot: u64, value: u64, acceptor: usize },
+    Prepare { ballot: u64 },
+    Promise { ballot: u64, accepted: Option<(u64, u64)> },
+    Accept { ballot: u64, value: u64 },
+    Accepted { ballot: u64 },
 }
 
 fn chosen_by(votes: &BTreeSet<(u64, u64, usize)>) -> BTreeSet<u64> {
@@ -52,52 +58,43 @@ fn chosen_by(votes: &BTreeSet<(u64, u64, usize)>) -> BTreeSet<u64> {
 ghost votes: BTreeSet<(u64, u64, usize)> = BTreeSet::new();
 ghost chosen: BTreeSet<u64> = BTreeSet::new();
 
-proc acceptor[a in 0..ACCEPTORS] daemon {
-    let promised: u64 = 0;
-    let accepted: Option<(u64, u64)> = None;
-    loop {
-        let message: Msg = recv;
-        let reply: Option<(usize, Msg)> = None;
-        match message {
-            Msg::Prepare { ballot, proposer } => {
-                if ballot > promised {
-                    promised = ballot;
-                    reply = Some((proposer, Msg::Promise { ballot, accepted, acceptor: a }));
-                }
+machine acceptor[a in 0..ACCEPTORS] daemon {
+    var promised: u64 = 0;
+    var accepted: Option<(u64, u64)> = None;
+
+    start state Serving {
+        on Msg::Prepare { ballot } from proposer => {
+            if ballot > promised {
+                promised = ballot;
+                send Msg::Promise { ballot, accepted } to proposer;
             }
-            Msg::Accept { ballot, value, proposer } => {
-                if ballot >= promised {
-                    promised = ballot;
-                    accepted = Some((ballot, value));
-                    ghost {
-                        votes.insert((ballot, value, a));
-                        chosen = chosen_by(&votes);
-                    }
-                    reply = Some((proposer, Msg::Accepted { ballot, value, acceptor: a }));
-                }
-            }
-            _ => {}
         }
-        if let Some((to, response)) = reply.take() {
-            send to, response;
+        on Msg::Accept { ballot, value } from proposer => {
+            if ballot >= promised {
+                promised = ballot;
+                accepted = Some((ballot, value));
+                ghost {
+                    votes.insert((ballot, value, a));
+                    chosen = chosen_by(&votes);
+                }
+                send Msg::Accepted { ballot } to proposer;
+            }
         }
     }
 }
 
 proc proposer[p in 0..PROPOSERS] {
-    let own_value: u64 = 100 + p as u64;
     for round: u64 in 0..rounds_for(p) {
         let ballot: u64 = round * PROPOSERS as u64 + p as u64 + 1;
         for k in 0..ACCEPTORS {
-            send pid::acceptor(k), Msg::Prepare { ballot, proposer: me };
+            send Msg::Prepare { ballot } to acceptor[k];
         }
         let promises: usize = 0;
         let highest: Option<(u64, u64)> = None;
         let gave_up: bool = false;
         while promises < MAJORITY && !gave_up {
-            let reply: Option<Msg> = recv_timeout;
-            match reply {
-                Some(Msg::Promise { ballot: b, accepted, .. }) if b == ballot => {
+            receive {
+                Msg::Promise { ballot: b, accepted } if b == ballot => {
                     promises += 1;
                     if cfg!(feature = "first_promise") {
                         if highest.is_none() { highest = accepted; }
@@ -105,25 +102,24 @@ proc proposer[p in 0..PROPOSERS] {
                         highest = accepted;
                     }
                 }
-                None => { gave_up = true; }
-                _ => {}
+                Msg::Promise { .. } | Msg::Accepted { .. } => {}
+                else => { gave_up = true; }
             }
         }
         if !gave_up {
             let value: u64 = match highest {
                 Some((_, v)) if !cfg!(feature = "own_value") => v,
-                _ => own_value,
+                _ => own_value(p),
             };
             for k in 0..ACCEPTORS {
-                send pid::acceptor(k), Msg::Accept { ballot, value, proposer: me };
+                send Msg::Accept { ballot, value } to acceptor[k];
             }
             let acks: usize = 0;
             while acks < MAJORITY && !gave_up {
-                let reply: Option<Msg> = recv_timeout;
-                match reply {
-                    Some(Msg::Accepted { ballot: b, .. }) if b == ballot => { acks += 1; }
-                    None => { gave_up = true; }
-                    _ => {}
+                receive {
+                    Msg::Accepted { ballot: b } if b == ballot => { acks += 1; }
+                    Msg::Promise { .. } | Msg::Accepted { .. } => {}
+                    else => { gave_up = true; }
                 }
             }
             if !gave_up {
@@ -135,11 +131,24 @@ proc proposer[p in 0..PROPOSERS] {
     }
 }
 
-invariant agreement { chosen.len() <= 1 }
+invariant agreement: chosen.len() <= 1;
+
+spec Consensus {
+    var chosen: BTreeSet<u64> = BTreeSet::new();
+
+    fair action decide(v in (0..PROPOSERS).map(own_value)) when chosen.is_empty() {
+        chosen.insert(v);
+    }
+
+    invariant at_most_one: chosen.len() <= 1;
+    property decides: eventually !chosen.is_empty();
+}
 
 refines Consensus {
-    type = BTreeSet<u64>;
-    map { chosen.clone() }
-    init |c| { c.is_empty() }
-    next |before, after| { before.is_empty() && after.len() == 1 }
+    chosen: chosen.clone(),
 }
+
+#[slow]
+expect [] => pass;
+expect [own_value] => violates agreement;
+expect [first_promise] => violates agreement;

@@ -28,8 +28,13 @@ pub struct LeadsTo<S> {
     pub q: Box<dyn Fn(&S) -> bool>,
 }
 
+/// A property of every step, checked on each edge of the explored graph: a refinement mapping or a
+/// `transition` predicate.
 pub trait Refinement<S> {
     fn name(&self) -> &str;
+    fn kind(&self) -> &str {
+        "REFINEMENT"
+    }
     fn check_init(&self, s: &S) -> Result<(), String>;
     fn check_step(&self, from: &S, to: &S) -> Result<(), String>;
 }
@@ -67,6 +72,36 @@ impl<S, A: PartialEq + Debug> Refinement<S> for RefinementOf<S, A> {
     }
 }
 
+/// `transition NAME: EXPR;`: a predicate over the state before and after every step.
+pub struct Transition<S> {
+    pub name: String,
+    pub holds: StepPredicate<S>,
+}
+
+pub type StepPredicate<S> = Box<dyn Fn(&S, &S) -> bool>;
+
+impl<S> Refinement<S> for Transition<S> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> &str {
+        "TRANSITION"
+    }
+
+    fn check_init(&self, _: &S) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn check_step(&self, from: &S, to: &S) -> Result<(), String> {
+        if (self.holds)(from, to) {
+            Ok(())
+        } else {
+            Err("the step breaks it".to_string())
+        }
+    }
+}
+
 pub trait Model {
     type State: Clone + Eq + Hash + Debug;
 
@@ -75,6 +110,10 @@ pub trait Model {
     fn process_name(pid: usize) -> String;
     fn is_daemon(pid: usize) -> bool;
     fn is_fair(pid: usize) -> bool;
+    /// Strong fairness: a process enabled infinitely often moves infinitely often.
+    fn is_strong(_pid: usize) -> bool {
+        false
+    }
     fn is_done(s: &Self::State, pid: usize) -> bool;
     fn step(s: &mut Self::State, pid: usize, oracle: &mut Oracle) -> Status;
     fn location(s: &Self::State, pid: usize) -> String;
@@ -89,6 +128,14 @@ pub struct Options {
     pub check_liveness: bool,
 }
 
+static FINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--fine` atomicity: every send and unlock is its own transition instead of joining the step
+/// before it.
+pub fn fine() -> bool {
+    FINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Options {
     pub fn from_args() -> Self {
         let mut options = Options { max_states: 50_000_000, check_liveness: true };
@@ -99,6 +146,7 @@ impl Options {
                     options.max_states = args.next().and_then(|v| v.parse().ok()).expect("--max-states takes a number")
                 }
                 "--no-liveness" => options.check_liveness = false,
+                "--fine" => FINE.store(true, std::sync::atomic::Ordering::Relaxed),
                 other => panic!("unknown checker option {other}"),
             }
         }
@@ -147,6 +195,10 @@ struct Edge {
 }
 
 const NO_SENDER: u16 = u16::MAX;
+
+/// Marks a step of a strongly fair process that received nothing: under strong fairness the whole
+/// process is one action, tracked like a receive from one more sender.
+const STRONG_PROCESS: u16 = u16::MAX - 1;
 
 const ROOT: u32 = u32::MAX;
 
@@ -220,7 +272,14 @@ fn successors<M: Model>(state: &M::State, pid: usize) -> Successors<M::State> {
                 let message = PANIC_MESSAGE.lock().unwrap().take().unwrap_or_default();
                 return Err(StepPanic { message, choices: oracle.choices_made().to_vec() });
             }
-            Ok(Status::Ran) => found.push((successor, oracle.received_from.map_or(NO_SENDER, |s| s as u16))),
+            Ok(Status::Ran) => {
+                let action = match oracle.received_from {
+                    Some(sender) => sender as u16,
+                    None if M::is_strong(pid) => STRONG_PROCESS,
+                    None => NO_SENDER,
+                };
+                found.push((successor, action))
+            }
             Ok(other) => return Ok((other, found)),
         }
         match oracle.next_prefix() {
@@ -290,7 +349,11 @@ impl<M: Model> Explorer<M> {
             self.refinements.len()
         );
         if !self.properties.is_empty() {
+            let strong: Vec<String> = (0..self.processes).filter(|&p| M::is_strong(p)).map(M::process_name).collect();
             println!("assuming weak fairness for: {}", fair.join(", "));
+            if !strong.is_empty() {
+                println!("assuming strong fairness for: {}", strong.join(", "));
+            }
         }
         let init = M::init();
         let init_fp = fingerprint(&init);
@@ -302,7 +365,7 @@ impl<M: Model> Explorer<M> {
         }
         for refinement in &self.refinements {
             if let Err(why) = refinement.check_init(&init) {
-                println!("\nREFINEMENT VIOLATED: `{}`: {why}", refinement.name());
+                println!("\n{} VIOLATED: `{}`: {why}", refinement.kind(), refinement.name());
                 self.print_trace(0, None);
                 return Verdict::Fail;
             }
@@ -358,7 +421,8 @@ impl<M: Model> Explorer<M> {
                     for refinement in &self.refinements {
                         if let Err(why) = refinement.check_step(&state, &next) {
                             println!(
-                                "\nREFINEMENT VIOLATED: `{}`: {why}\n  (in the step {} takes from {})",
+                                "\n{} VIOLATED: `{}`: {why}\n  (in the step {} takes from {})",
+                                refinement.kind(),
                                 refinement.name(),
                                 M::process_name(pid),
                                 M::location(&state, pid)
@@ -498,11 +562,18 @@ impl<M: Model> Explorer<M> {
             steps
         };
 
+        let fair: u64 = (0..self.processes).filter(|&pid| M::is_fair(pid)).fold(0, |mask, pid| mask | 1 << pid);
         for (id, &is_pending) in pending.iter().enumerate() {
-            if is_pending && live.enabled[id] == 0 {
+            let stuck = live.enabled[id] == 0;
+            let may_stutter = live.enabled[id] & fair == 0 && live.edges[id].iter().all(|e| e.sender == NO_SENDER);
+            if is_pending && (stuck || may_stutter) {
                 println!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
                 self.print_behavior(&prefix_to(id as u32), None);
-                println!("  (no process can move again)");
+                if stuck {
+                    println!("  (no process can move again)");
+                } else {
+                    println!("  (only processes without fairness can move, and they may never do so)");
+                }
                 return false;
             }
         }
