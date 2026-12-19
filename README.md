@@ -55,7 +55,7 @@ is sound.
 | Program | What is checked | Correct version | Injected bug: what the checker finds |
 |---|---|---|---|
 | [mpmc_queue.dg](examples/mpmc_queue.dg): Vyukov's bounded MPMC queue, the algorithm under crossbeam's `ArrayQueue` | Linearizability with ghost state: no item lost, duplicated or torn; per-producer FIFO; "empty" only when no completed enqueue is pending | **Original Vyukov fails.** In 12 steps: producer 0 claims slot 0, producer 1 claims and publishes slot 1, then `try_dequeue` reports empty although producer 1's enqueue has returned. Crossbeam's fix passes over 34,810 states, including the liveness property `consumer_finishes`. | `publish_first`: storing the sequence number before the item gives a torn read in 10 steps |
-| [paxos.dg](examples/paxos.dg): single-decree Paxos with 3 acceptors and 2 proposers. Proposers time out at any moment and retry at higher ballots; links interleave arbitrarily. | `agreement` invariant, plus **refinement to TLA+'s `Consensus` spec**, checked on every transition | Passes over **15,141,015 states and 77.6M transitions** (140 s) | `own_value` (ignore the promises' values): 16 steps. `first_promise` (adopt the first promised value, not the highest-ballot one): 25 steps, found in 34 s. In that trace 100 is accepted by one acceptor at ballot 1, 101 is chosen at ballot 2, and the retry at ballot 3 hears about 100 first and gets it chosen as well. |
+| [paxos.dg](examples/paxos.dg): single-decree Paxos with 3 acceptors and 2 proposers. Proposers time out at any moment and retry at higher ballots; links interleave arbitrarily. | `agreement` invariant, plus **refinement to TLA+'s `Consensus` spec**, checked on every transition | Passes over **15,141,015 states and 77.6M transitions** (96 s). With `--fine`, the same pass covers 57,987,980 states and 294M transitions (369 s). | `own_value` (ignore the promises' values): 16 steps. `first_promise` (adopt the first promised value, not the highest-ballot one): 25 steps, found in 34 s. In that trace 100 is accepted by one acceptor at ballot 1, 101 is chosen at ballot 2, and the retry at ballot 3 hears about 100 first and gets it chosen as well. |
 | [termination.dg](examples/termination.dg): Safra's termination detection (Dijkstra, EWD998) on a 3-node ring, with work messages and a budget in shared memory | Safety (`no_false_alarm`) and **liveness** (`detected`: quiescence leads to announcement) | Both hold, over 216,638 states | `no_blacken`: false alarm in 17 steps. `no_counters`: false alarm in 12 steps. `never_whiten`: liveness fails, shown as a lasso in which the token circles forever. |
 | [epoch_reclamation.dg](examples/epoch_reclamation.dg): epoch-based memory reclamation (crossbeam-epoch's scheme), modeled at the `unsafe` level | No use after free: a ghost generation counter per slot catches any reader that touches a slot after it was freed or reused | Passes, with liveness, over 247,175 states | `lag_one`: free one epoch early, 19 steps. `load_before_pin`: read `head` before announcing the pin, 27 steps. `skip_stale`: advance past a stale pin, 27 steps. |
 
@@ -65,7 +65,8 @@ Run any of them:
 ./danger check examples/paxos.dg --feature first_promise
 ./danger check examples/mpmc_queue.dg --feature crossbeam_fix
 ./danger run   examples/epoch_reclamation.dg
-scripts/verify.sh            # all variants, both atomicity modes (Paxos's full pass takes a few minutes)
+scripts/verify.sh            # all variants, both atomicity modes (about 15 minutes, mostly Paxos)
+scripts/verify.sh --quick    # skips the two exhaustive Paxos passes; CI runs this
 ```
 
 ### Why these would be hard anywhere else

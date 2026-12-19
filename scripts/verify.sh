@@ -24,7 +24,7 @@ while read -r file features expected; do
         mode_flag=()
         [[ "$mode" == fine ]] && mode_flag=(--fine)
         started=$SECONDS
-        output="$("$root/danger" check "$root/examples/$file" "${flags[@]}" "${mode_flag[@]}" 2>&1)"
+        output="$("$root/danger" check "$root/examples/$file" "${flags[@]}" "${mode_flag[@]}" -- --max-states 200000000 2>&1)"
         verdict=$(grep -oE '^(INVARIANT|ASSERTION|LIVENESS|REFINEMENT) |^DEADLOCK|^RESULT: PASS' <<< "$output" | head -1 | sed 's/RESULT: //; s/ $//')
         states=$(grep -oE 'explored [0-9]+ distinct states' <<< "$output" | grep -oE '[0-9]+')
         status=ok
