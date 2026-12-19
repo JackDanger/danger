@@ -1,0 +1,1001 @@
+# Danger grammar v3
+
+This is a proposal. Nothing here is implemented: the prototype implements [v2](syntax.md), and the
+Rattle fork has only the `shared` item. Where this page says a verdict "holds", it means the v2
+verdict of the same program, carried over by argument and not by a run.
+
+The goal it is written against: a language strictly better than Rust and than Rattle, built in a
+tight edit-run loop, and compiled to the fastest code available on any architecture, with one
+meaning on every back end. [The ledger](#strictly-better-the-ledger) says where v3 reaches that
+and where it does not.
+
+## Principles
+
+1. **One meaning, in two parts.** A program's meaning is a deterministic core and a
+   nondeterministic envelope.
+   - **The core** is everything a single thread computes: arithmetic, casts, layout, aborts and
+     their kinds, the order of a thread's own operations. Every back end must agree on it bit for
+     bit.
+   - **The envelope** is what the semantics leaves open: scheduling, which message a weakly ordered
+     read returns, `choose`, addresses, NaN payloads, and when a resource abort (stack, heap,
+     tables) strikes. A back end may narrow the envelope and may never widen it.
+   - A program that a back end cannot run with that meaning is rejected for that back end. It is
+     never run differently.
+2. **Grammar carries meaning. Attributes carry advice or layout.** Inlining, specialization,
+   prefetch, profiles and wake-up strategy are attributes that any back end may ignore. Nothing a
+   back end may ignore is in the grammar, and nothing in the grammar may be ignored.
+3. **A proof may remove a check or license an optimization. A missing proof never changes
+   meaning, only speed.** Overflow, bounds and cast checks are in the program until a checked
+   proof removes them. No build mode removes them.
+4. **Three tiers of assurance, always labeled.** A fact about a Danger program is *proved* (Rattle
+   and AnTT, for all sizes), *checked* (explored by `danger check` within stated bounds), or
+   *assumed* (fairness, environment, trusted translation). Every verdict prints the tier of each
+   claim. The tiers have different words in the source: `ghost` is proof text, `aux` is model
+   state.
+5. **Each Danger construct starts with a contextual word, decided with at most two more tokens.**
+   The proved keyword table is untouched. [The table](#contextual-words) lists each word and its
+   lookahead.
+6. **Interleaving is written, and it is an expression.** A thread lets another run only at `load`,
+   `store`, `swap`, `fetch`, `cas`, `cas_weak`, `fence`, `lock`, `receive`, `label`, and a call to
+   a function that contains one. These work on any place of the right type, including a field
+   behind `&self`, so a lock-free structure is a `struct` and not a set of globals.
+7. **Anchoring is by operation.** `aux` code belongs to the most recent interleaving operation its
+   thread executed. That is defined by execution order and not by where the checker cuts steps, so
+   no reduction, atomicity mode or memory model can move it.
+8. **Nothing on the build path is whole-program.** A dev build parses outlines, compiles changed
+   bodies and patches the binary. Predicates, `aux` code, specs, monitors, models and expectations
+   are skipped by brace matching. Mover classes, footprints, robustness and proofs are computed by
+   `danger check` and by proved builds, never by `danger build`.
+9. **One file is still the whole experiment.** Parameters, bug variants and expected verdicts live
+   in the source, and `danger test` re-checks every claim.
+
+## The dialect
+
+A `.dg` file is Rattle in the Danger dialect, `#![dialect(Danger)]`. It differs from plain Rattle
+in three settings, each chosen so that an unproved program still has one meaning:
+
+| Setting | Plain Rattle | Rust dialect | Danger dialect |
+|---|---|---|---|
+| `a + b`, `a[i]`, `a / b`, `a << n` | Proof obligation, unchecked | Check that aborts | Check that aborts, removed only by a checked proof |
+| `n as u8` between integers | Proof obligation | Truncates | Check that aborts if the value changes; `wrapping_as` truncates |
+| Float arithmetic | Proof that no NaN arises | May be NaN | May be NaN; payload and sign are in the envelope |
+| Dropping a value | Linear unless `Drop` | Always droppable | Linear unless `Drop`, as plain Rattle |
+
+`.rs` and `.rt` modules may sit beside `.dg` modules and call each other, as Rattle's dialects do
+today.
+
+## The grammar
+
+Notation: `"word"` is a literal, `[x]` optional, `{x}` repeated, `expr`, `type`, `pattern`, `block`
+and `antt` are Rattle's own rules. `cond` is Rattle's `condition`, an expression in which a bare
+struct literal is not allowed.
+
+### Items
+
+```
+item        := shared | aux_item | param | variant | proc | machine | invariant | transition
+             | property | fair | spec | refines | monitor | model | expect | rattle_item
+
+shared      := "shared" IDENT ":" type ["level" expr] "=" expr ";"
+aux_item    := "aux" IDENT ":" type "=" expr ";"
+param       := "param" IDENT ":" type "=" expr ";"
+variant     := "variant" IDENT ";"
+
+proc        := "proc" IDENT [index] {modifier} {clause} block
+index       := "[" IDENT "in" expr "]"
+modifier    := "daemon" | "unfair" | "dormant" | mailbox
+mailbox     := "mailbox" "<" type ["," "reply" type] ">" ["(" discipline {"," discipline} ")"]
+discipline  := "unordered" | "lossy" | "duplicating"
+
+machine     := "machine" IDENT [index] {modifier} "{" {mvar | mlaw | state} "}"
+mvar        := "var" IDENT ":" type "=" expr ";"
+mlaw        := "ghost" IDENT ":" antt ";"
+state       := ["start"] ["hot"] "state" IDENT "{" {entry | handler | defer | timeout} "}"
+entry       := "entry" block
+handler     := "on" pattern ["from" IDENT] ["if" expr] {clause} "=>" block
+defer       := "defer" pattern ";"
+timeout     := "else" ["after" expr] "=>" block
+
+invariant   := "invariant" IDENT ":" expr ";"
+transition  := "transition" IDENT ":" expr ";"
+property    := "property" IDENT ["for" IDENT "in" expr] ":" temporal ";"
+temporal    := expr "leads_to" expr
+             | "eventually" expr
+             | "always" "eventually" expr
+             | "eventually" "always" expr
+fair        := "fair" ("weak" | "strong") action_path ";"
+action_path := IDENT ["[" expr "]"] ["." IDENT]
+
+spec        := "spec" IDENT "{" {mvar | action | invariant | property} "}"
+action      := ["fair" ["strong"]] "action" IDENT "(" [binding {"," binding}] ")" ["when" expr] block
+binding     := IDENT "in" expr
+refines     := "refines" IDENT "{" IDENT ":" expr {"," IDENT ":" expr} [","] "}"
+monitor     := "monitor" IDENT "observes" type "{" {mvar | state} "}"
+
+model       := "model" [IDENT] "{" {IDENT "=" expr ";" | "constraint" expr ";"} "}"
+expect      := "expect" "[" [IDENT {"," IDENT}] "]" ["model" IDENT] "=>" verdict ";"
+verdict     := "pass" | "violates" IDENT | "assertion" | "deadlock" | "race" | "leak"
+
+clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "total_if" antt | ..
+```
+
+| Item | Meaning |
+|---|---|
+| `shared NAME: T = INIT;` | State shared between threads. `T` is `Sync`. A scalar `T` that the target can make atomic stands for `Atomic<T>`, and an array of them for an array of atomics. `level N` gives a `Mutex` or `RwLock` its level. An array whose length is a `param` is initialized by a closure from index to element, `= \|k\| k as u64`. `#[align(N)]` on the item sets its alignment. |
+| `aux NAME: T = INIT;` | State that only the model runs. Erased from every native build. |
+| `param NAME: T = V;` | A constant in native builds. In a model build it is a value fixed before the first step, which a `model` block may override. It may not appear in a type or a const generic, except as the length of a `shared`, `aux` or local array declared with it. |
+| `variant NAME;` | A `bool` that is `false` unless selected (`danger run --variant NAME`, or an `expect` list). A constant in native builds, a start-up value in model builds. |
+| `proc`, `machine` | A set of threads. A machine is a proc that loops over one `receive` per state. |
+| `invariant`, `transition`, `property` | As v2. `leads_to` replaces `~>`, and `eventually always` is added. |
+| `fair weak A;`, `fair strong A;` | Fairness on a named action. |
+| `spec`, `refines`, `monitor`, `model`, `expect` | As v2. `model` may hold `constraint EXPR;`. Verdicts gain `race` and `leak`. |
+
+`#[model]` and `#[native]` keep an item in one build. `#[inductive]` on an `invariant` asks for the
+proof obligations of [proved invariants](#beyond-the-bounds). `#[total]` applies to a `proc`,
+`machine` or handler.
+
+**Modifiers**
+- `daemon`: may block forever, and does not count as unfinished.
+- `unfair`: no fairness.
+- `dormant`: does not run until a `start`.
+- `mailbox<M>`: the thread receives `M`. With `reply R`, `from` binds a `Pid<R>` and every sender
+  must itself receive `R`. Without it, `from` binds a `Sender`, which compares and hashes but
+  cannot be sent to.
+- Disciplines are v2's. The default is FIFO per sender.
+
+**Actions that `fair` can name:** a proc set or member (`worker`, `worker[0]`), a label
+(`worker.cs`), a branch of a named `choose` (`node.work`), and a mailbox's environment actions
+(`receiver.deliver`, `receiver.lose`, `receiver.duplicate`). Without a `fair` item, each proc is
+weakly fair and receiving from each sender is strongly fair, as in v2, and every liveness verdict
+prints the list.
+
+### Statements and expressions
+
+These are legal in any function body, not only in a `proc`, except where noted.
+
+```
+atomic      := "load" [order] place ["until" "|" IDENT "|" expr]
+             | "store" [order] place "=" expr
+             | "swap" [order] place "=" expr
+             | "fetch" [order] place fetch_op expr
+             | ("cas" | "cas_weak") [order] place ":" expr "=>" expr
+             | "fence"
+fetch_op    := "+=" | "-=" | "&=" | "|=" | "^="
+order       := "@" ordering ["/" ordering]
+ordering    := "relaxed" | "acquire" | "release" | "acqrel" | "seqcst"
+place       := (IDENT | "self") {"." IDENT | "[" expr "]"}
+
+lock        := "lock" IDENT "=" place ["until" cond] block
+receive     := "receive" "{" {arm} [timeout] "}"
+arm         := pattern ["from" IDENT] ["if" expr] "=>" block | defer
+send        := "send" "to" expr ":" expr ";"
+choose      := "choose" "{" {IDENT "=>" block} "}"
+aux_stmt    := "aux" block | "aux" "let" pattern [":" type] "=" expr ";"
+label       := "label" IDENT ";"
+goto        := "goto" IDENT ";"
+start       := "start" IDENT ["[" expr "]"] ";"
+
+loop        := ("while" cond | "loop" | "for" pattern "in" cond) {loop_clause} block
+loop_clause := ("invariant" | "measure") antt
+quantifier  := ("forall" | "exists") IDENT "in" cond block
+```
+
+| Form | Value | Interleaves | Meaning |
+|---|---|---|---|
+| `load x` | `T` | yes | Reads an atomic. With `until \|v\| COND`, the thread is disabled until `COND` holds of the value. |
+| `store x = e` | `()` | yes | |
+| `swap x = e` | `T`, the old value | yes | |
+| `fetch x += e` and the other four | `T`, the old value | yes | One read-modify-write. |
+| `cas x: old => new` | `Result<T, T>` | yes | `Err` carries the value seen. `cas_weak` may also fail with the value equal to `old`. |
+| `fence` | `()` | yes | A `seqcst` fence. |
+| `lock g = m { .. }` | the block's | at acquire | `g` is `&mut` to the data, for the block only. With `until`, waits until the lock is free and the condition over `g` holds. Every exit from the block unlocks. |
+| `receive { .. }` | the arm's | yes | Selective receive, as v2. Legal only inside a `proc` or `machine`. |
+| `send to p: m;` | | no | Moves `m` into `p`'s mailbox. Legal only inside a `proc` or `machine`. |
+| `choose(lo..hi)` | `T` | no | A library function. Every value is explored. |
+| `choose { a => { .. } b => { .. } }` | | no | Every branch is explored, and each is a named action. |
+| `aux { .. }`, `aux let` | | no | Model-only code. `announce(e)` is a library function callable only here. |
+| `label NAME;` | | yes | Names a point for `worker[i].at(NAME)`. |
+| `goto STATE;` | | no | In a handler: the machine's next state. |
+| `start worker[k];` | | no | Starts a `dormant` thread. Starting one twice is an assertion failure. |
+
+**Changes that follow from running MIR.** The fork's explorer interprets the MIR of the real
+program, so v2's lowering limits go: a `let` needs no type, `match` and `if let` may contain
+interleaving points, a `lock` body may `break`, `continue` and `return`, and a pattern's bindings
+may be `mut`.
+
+**Orderings.** No `@` means `seqcst`. `cas` takes `success/failure`; with one ordering the failure
+ordering is the strongest load ordering it implies. An ordering is syntax, so it is always a
+compile-time constant. `Atomic<T>`'s methods in `.rs` modules are the same operations, and an
+ordering there that is not a constant path is an error.
+
+### Contextual words
+
+None of these is a keyword. Each is an identifier tested with `at_word`, as `shared` is in the
+fork today. "Anywhere" means the test is safe in every dialect, because the token sequence is not
+valid Rattle. "`.dg` only" means the sequence is a valid, if useless, Rattle expression statement
+(a struct literal), so the test is made only in the Danger dialect.
+
+| Word | Test | Where |
+|---|---|---|
+| `shared`, `aux`, `param`, `variant`, `proc`, `machine`, `invariant`, `transition`, `property`, `spec`, `refines`, `monitor`, `expect` | word, then an identifier | item start, anywhere |
+| `fair` | word, then the word `weak` or `strong` | item start, anywhere |
+| `model` | word, then `{`, or an identifier and `{` | item start, anywhere |
+| `load`, `store`, `swap`, `fetch`, `cas`, `cas_weak` | word, then an identifier, `self` or `@` | expression start, anywhere |
+| `fence` | word, then `;` | statement start, `.dg` only |
+| `lock`, `label`, `goto`, `start` | word, then an identifier | statement start, anywhere |
+| `send` | word, then the word `to` | statement start, anywhere |
+| `aux` | word, then `let` or `{` | statement start; `aux let` anywhere, `aux {` `.dg` only |
+| `receive`, `choose` | word, then `{` | statement or expression start, `.dg` only |
+| `forall`, `exists` | word, then an identifier, then `in` | expression start, anywhere |
+| `until`, `leads_to`, `from`, `when`, `observes`, `level`, `reply`, `after` | word, at a point where an expression or type has just ended | inside a Danger form |
+| `invariant`, `measure` | word, then `{`, after a loop's head | loop clause, anywhere |
+| `daemon`, `unfair`, `dormant`, `mailbox`, `var`, `state`, `start`, `hot`, `entry`, `on`, `defer`, `action`, `always`, `eventually`, `constraint`, `weak`, `strong`, the orderings, the disciplines, the verdicts | word | inside a Danger form whose grammar is not Rattle's block grammar |
+
+`ghost`, `requires`, `ensures`, `else`, `in`, `for`, `if`, `let`, `self` are Rattle keywords and
+keep their meaning. Three v2 forms could not meet the two-token rule and changed:
+- `send EXPR to TARGET` began with an arbitrary expression, so `send (a, b) ..` was a call until
+  the parser found `to`. Now `send to TARGET: EXPR;`.
+- `announce EXPR;` had the same fault. Now a function, `announce(e)`.
+- `cas S, old, new` and the `fetch_*` family used commas, which end an argument:
+  `f(cas x, a, b)`. Now `cas x: a => b` and `fetch x += v`.
+
+`~>` needs a `~` token, which Rattle's proved lexer does not have. `leads_to` costs no lexer
+change.
+
+## Safety rules
+
+Every Danger construct is safe code. The places that need `unsafe` are listed in S9.
+
+**S1. Shared state.** `shared` requires `T: Sync`. An atomic is touched only by the atomic forms.
+A `Mutex`'s data is reached only through the name a `lock` binds, whose borrow ends with the
+block. `static mut` does not exist.
+
+**S2. Locals and moves across interleaving points.** An interleaving point is not a suspension.
+A proc is a thread, its locals never leave it, and the borrow checker treats `load`, `lock` and
+`receive` as ordinary expressions. Locals need not be `Send`: an `Rc` held across a `receive` is
+legal. Moves, borrows of locals and drops are both-movers and are invisible to other threads.
+
+**S3. References across `receive` and `lock`.**
+- A borrow of a local may be held across any interleaving point.
+- A lock's guard name cannot escape its block, so no reference to protected data outlives the
+  lock.
+- A `receive` inside a `lock` body is legal for a lock with no level, and the checker reports the
+  deadlock if there is one. Under a leveled lock it is a compile error, with every other blocking
+  form (S6).
+- Messages are `Send + 'static`. A message holds no borrow, so no reference crosses threads
+  through a mailbox.
+
+**S4. Messages are linear.**
+- `send` moves its message.
+- A matching arm owns the message. If the type is linear, the arm must consume every linear
+  field, as a Rattle `match` must. `Msg::Stale { .. } => {}` compiles only if the fields it skips
+  are `Drop`.
+- `mailbox(lossy)` requires `M: Drop`: the network drops the value. `mailbox(duplicating)`
+  requires `M: Clone`: the duplicate is a clone made at delivery.
+- A linear message that can never be received is a `leak` verdict in `danger check`: one queued
+  at a thread that has finished, or deferred in a state the thread never leaves, at termination or
+  quiescence. Natively such a message is leaked without running anything, under both back ends.
+  This matches Rattle, where linearity forbids forgetting a value by accident and does not forbid
+  a leak through a queue.
+- A message that no arm handles is an assertion failure, as in v2.
+
+**S5. `Send`, `Sync` and identity.** `Pid<M>` and `Sender` are `Copy`, `Send` and `Sync`. `aux`
+state needs neither `Send` nor `Sync`, because the model runs one step at a time and native builds
+have no `aux` state. A proc body captures only globals and its index.
+
+**S6. Leveled locks.** `shared a: Mutex<T> level 2 = ..;` makes `a` a `Mutex<T, Leveled>` at level
+2, and the compiler writes the ghost argument that Rattle wants in `proofs/Invariants.antt`.
+- A `lock` nested in a `lock` must take a strictly lower level. The levels are constants, so this
+  is a compile error and not a proof goal.
+- While a leveled lock is held, the thread may not `receive`, wait with `until`, take a lock with
+  no level, or call a function that is not total.
+- A program whose locks all have levels cannot deadlock on locks, at any size. `danger check` uses
+  that fact to treat a nested acquisition as part of its step.
+
+**S7. `aux` code.**
+- It may read any state and write only `aux` state. No real assignment, branch, loop bound or
+  panic may depend on an `aux` value.
+- It must terminate. A failed `assert!` in `aux` code is a violation. Fuel exhaustion is an
+  error. Neither prunes the search.
+- It reads real state by snapshot and borrows nothing, so it cannot make real code fail to
+  borrow-check. Type inference, layout and borrow checking of real code are computed with `aux`
+  code removed.
+- It belongs to the most recent interleaving operation its thread executed, and runs atomically
+  with it. A read of an atomic from `aux` code or from a predicate sees the latest write in the
+  explorer's global order, whatever the memory ordering of the program's own reads.
+
+**S8. Panics.** A panic aborts the process under both back ends. No destructor runs, no lock is
+poisoned, and no linear value is consumed. In the model a panic is a terminal failure state. A
+`#[total]` proc cannot panic.
+
+**S9. Where `unsafe` is needed.**
+- A cell of non-atomic data inside a `Sync` type, such as the payload slots of a generic
+  lock-free queue. The exclusivity of each access is the algorithm's invariant, which no type
+  system states. In a proved build this takes a separation-logic proof. In `danger check` every
+  access to such a cell is tracked, and two conflicting accesses not ordered by the memory model
+  are a `race` verdict.
+- `unsafe impl Send` or `Sync`, raw pointers, and foreign functions, as in Rattle.
+
+Nothing else in this page needs it.
+
+**S10. Predicates.** An `invariant`, `transition`, `property`, `refines` map, spec action or
+monitor handler is not code in a thread. It reads `shared` and `aux` globals, proc locals as
+`worker[i].name`, `at`, `done` and `enabled`, and a monitor's `var`s. It cannot read a mailbox. It
+may call only functions that do not interleave and do no IO. A `transition` sees only `shared`
+and `aux` state.
+
+### Contracts, totality and loops
+
+- **A handler's clauses** are Rattle's, over the machine's `var`s as if they were fields behind
+  `&mut self`: `promised.old`, `promised.new`. A `proc`'s clauses are over its index and params.
+  Rattle proves them for every input.
+- **A machine law**, `ghost NAME: { P };`, is a Rattle type invariant on the machine's `var`s.
+  Each handler proves it on exit and may assume it on entry.
+- **Loop clauses**, `invariant { P }` and `measure { n }`, are sugar for the loop's fields in
+  `proofs/Invariants.antt`. A loop may still be answered there.
+- **`#[total]`** on a proc, machine or handler means: no panic; every stretch of code between two
+  interleaving points terminates; every lock it takes has a level; and every `receive` handles
+  every variant of its message type without a guard, or has an arm with none. It does not mean
+  the thread finishes: a daemon can be total. This is the proof form of the reduction theorem's
+  step-termination obligation, which the checker otherwise enforces with fuel.
+
+### Beyond the bounds
+
+What holds for every size, and by what means:
+
+| Fact | Means | Tier |
+|---|---|---|
+| No data race on plain memory, no use after free | Borrow checker, `Send`/`Sync` | proved |
+| No overflow, bad index or lossy cast aborts | Rattle proof, or else the check stays | proved, else checked at run time |
+| Handler and function contracts, machine laws | Rattle clauses | proved |
+| No deadlock among leveled locks | Levels | proved |
+| Steps terminate, no panic | `#[total]` | proved |
+| A global invariant | `#[inductive] invariant` | checked, and proved when its goals are answered |
+| Everything else: temporal properties, refinement, monitors | `danger check` | checked within the model |
+
+`#[inductive] invariant I` does two things. `danger check --inductive` tests `I ∧ step ⇒ I'` from
+every state satisfying `I` within the bounds, which finds a counterexample to induction cheaply.
+A proved build generates one goal per interleaving operation that writes `I`'s footprint, plus one
+for the initial state, in the crate's `needs`. When all are answered, the verdict prints `I` as
+proved for all values of the params. The body of such an invariant may call only total functions
+whose `ensures` defines their result, since a clause cannot call Rattle code. This is the least
+certain part of v3: see [risk 2](#risks-and-open-questions).
+
+## Dual back-end semantics
+
+### The pipeline
+
+```
+.dg ─ parse ─ resolve ─ typeck ─ lower ─ MIR⁺ ─ borrowck ─┬─ strengthen ─ Rattle dev / O3 (x86-64)
+                                                          ├─ LLVM back end (any target)
+                                                          └─ explorer (danger check)
+```
+
+- **MIR⁺ is Rattle's MIR with one addition:** a `relaxed` ordering on atomic accesses, defined in
+  `logic/semantics/machine/History.antt` beside acquire and release.
+- **`strengthen` is a MIR-to-MIR pass outside `compiler/backend`.** It rewrites `relaxed` to
+  acquire or release. Rattle's back ends then see only the MIR they already prove, and stay
+  byte-identical to upstream.
+- **The LLVM back end is a new crate beside Rattle's.** It reads the same borrow-checked MIR⁺ and
+  writes LLVM bitcode, which `opt`, `llc` and `lld` turn into a binary as external tools. The
+  compiler stays a Rattle program with no foreign code linked in.
+- **Release with LLVM compiles the whole program, the standard library included, from MIR.** It
+  shares no objects with Rattle's back ends, so it needs no shared ABI.
+
+A better alternative was considered and rejected: emitting Rust for `rustc`, as the prototype does.
+It gets LLVM and every target at once, but Rust's meaning is not Danger's (release builds wrap on
+overflow, the borrow checker is a different one, linear types are lost) and the build would depend
+on `rustc` again.
+
+### Atomics and memory orderings
+
+Danger exposes the five orderings, models them, and never strengthens them in the meaning.
+
+| Source | MIR⁺ | Rattle back ends | LLVM |
+|---|---|---|---|
+| `seqcst` (default) | SeqCst, the shared global view | as today | `seq_cst` |
+| `acquire`, `release`, `acqrel` | acquire, release: Rattle's view semantics, unchanged | as today | `acquire`, `release`, `acq_rel` |
+| `relaxed` | relaxed: a load reads any write not older than the thread's view of that location, and joins nothing; a store carries no view | strengthened by the pass above | `monotonic` |
+
+**Why a dev build may be stronger.** Every run under acquire and release is a run under relaxed.
+A strengthened build narrows the envelope, which principle 1 allows. The cost is that a native
+test on x86-64 cannot show a bug that needs a weak behavior. Only the explorer shows those, and
+every `danger test` on a program with a weak ordering prints that native runs on this back end do
+not exercise it.
+
+**How the checker explores weak orderings.**
+1. **Robustness first.** During sequentially consistent exploration the explorer decides whether
+   every weak behavior of the program is also a sequentially consistent one (Lahav and Margalit,
+   PLDI 2019; Margalit and Lahav, POPL 2021). If so, the program keeps Lipton reduction, the
+   stateful engine and liveness checking, and the weak orderings cost nothing to check. Most
+   code that publishes with `release` and reads with `acquire`, and most code that uses `relaxed`
+   for data that another operation already orders, is robust.
+2. **View exploration otherwise.** For a program that is not robust, the explorer runs the view
+   semantics directly: each location keeps the writes some thread may still read, each thread
+   keeps its view, and a weak load branches over the writes it may return. Timestamps are
+   canonicalized by rank so that states compare. This runs at fine atomicity and checks safety
+   only.
+3. **Liveness needs robustness.** A `property` on a program that is not robust is refused, with
+   the access that breaks robustness named. The fix is a stronger ordering at that access, or
+   `#[model(havoc)]` on a location such as a statistics counter, whose loads then return any
+   value.
+
+**Load buffering is the assumption.** The view semantics has no promises, so it forbids a thread
+reading a value that depends on its own later store. C++ and LLVM permit that in principle, and no
+mainstream compiler or processor is known to produce it for independent atomics. Danger defines
+`relaxed` without it, as RC11 does, and the LLVM back end must not reorder an atomic load after a
+later atomic store. Every verdict on a program where a relaxed load precedes a relaxed store on
+another location prints this assumption.
+
+**Proofs and `relaxed`.** Rattle's program logic reasons about acquire and release. Until it has
+rules for relaxed accesses, a function containing `@relaxed` is outside the proved fragment: it is
+checked, not proved, and the verdict says so. Functions that use only `seqcst`, `acquire` and
+`release` keep their proofs under both back ends, because both implement exactly the semantics
+the proofs are about.
+
+### Overflow, bounds, casts and floats
+
+| Operation | Meaning | Rattle back ends | LLVM |
+|---|---|---|---|
+| `a + b` and the other checked operators | The exact result, or `user_abort` | Check, then the operation | `llvm.*.with.overflow` and a branch to the abort. Never `nsw` or `nuw` without a proof. |
+| `a[i]` | The element, or `user_abort` | Check | Check. Never `inbounds` beyond what the check establishes. |
+| `wrapping_add`, `saturating_add`, .. | As named | MIR's `wrapping`, `saturating` modes | Plain `add`, `llvm.sadd.sat` |
+| An operator whose goal has a checked proof | The exact result | Check removed | Check removed, and `nsw`/`nuw`/`inbounds` and range metadata may be emitted from the proved fact |
+| Float `+ - * /`, `sqrt` | IEEE 754 binary, round to nearest even | As today | No fast-math flag, no contraction, no x87 |
+| A NaN result | Some NaN; payload and sign unspecified | Any | Any. The checker uses one canonical NaN and reports a program whose branch or stored bits depend on the payload. |
+| `min`, `max` on two zeros | The first | As today | A helper with that result, not `llvm.minnum` |
+| `mul_add`, `%` on floats, 128-bit division | MIR's definition | Proved helpers | The same helpers compiled from MIR, never the platform's `libm` |
+| Float to integer `as` | Saturates | As today | `llvm.fptosi.sat` |
+
+Rust's split, where debug builds trap on overflow and release builds wrap, is two meanings.
+Danger has one: the check is there until a proof removes it.
+
+### Panics and aborts
+
+Both back ends abort. MIR defines five kinds of abort: `user_abort`, stack, heap, types and
+tables. The LLVM runtime must report each kind as Rattle's runtime does, with the same message on
+standard error and the same way of dying, so that a test harness cannot tell the back ends apart.
+When a resource abort strikes is in the envelope: MIR already says each may strike at any point
+that reserves the resource.
+
+### Generics
+
+Generic code means what MIR says: a function that takes types, constants and witnesses as
+arguments. Specializing it is an optimization under both back ends.
+
+- **Rattle dev** specializes within a fuel budget and otherwise passes witness tables.
+- **LLVM** monomorphizes every instantiation it can enumerate, and compiles the rest through
+  tables with its own runtime for them. It must not reject a program that Rattle's back ends
+  accept: polymorphic recursion and types that grow at run time fall back to tables, and abort
+  with `type_overflow` at the same depth, since the depth limit is part of the build's settings.
+- **Nothing observable may depend on which was chosen.** Function-pointer equality and type ids
+  are already restricted by Rattle for this reason.
+- **Nothing in the grammar forces either.** A `param` cannot reach a type. An ordering is not a
+  type parameter. A `proc` set's size is a value.
+
+### `asm fn`, contracts and proofs: what an LLVM build trusts
+
+| | Rattle back end, proved build | LLVM build |
+|---|---|---|
+| Source to MIR | Trusted front end | The same |
+| Contracts, safety, `#[total]`, levels | Proved about MIR | The same proofs, about the same MIR |
+| MIR to machine code | Rattle's back-end theorem | **Trusted:** the MIR-to-LLVM lowering, LLVM, `lld` |
+| `asm fn` on its own processor | Verified machine code | The same bytes, emitted as a naked function |
+| `asm fn` elsewhere | The reference body, and the verdict says so | The reference body, compiled by LLVM |
+| Proof-licensed facts | Used by O3 | Used as `nsw`, `inbounds`, `noalias`, ranges, only where the proof was checked in this build |
+| Model verdicts | About MIR⁺ | About the same MIR⁺ |
+
+A verdict names its back end. "Proved, Rattle O3" carries Rattle's theorem to the executable.
+"Proved, LLVM" carries it to MIR and names the trusted translation. The user picks per build; the
+proofs and the model results are the same artifacts either way.
+
+### What the LLVM path must guarantee
+
+1. **Core equality.** For every MIR function without threads, the same result bits or the same
+   abort kind as the MIR interpreter.
+2. **Envelope refinement.** Every concurrent behavior is one that MIR⁺'s machine allows.
+3. **No undefined behavior that MIR does not have.** No `nsw`, `nuw`, `exact`, `inbounds`,
+   `noalias`, `noundef`, `dereferenceable` or `unreachable` except from a check in the same
+   function or a proof checked in this build. MIR has no aliasing model, so `&mut` alone
+   justifies no `noalias`.
+4. **Atomic order is kept.** No atomic load moves after a later atomic store.
+5. **Layout is the front end's.** Field order, size, alignment and niches come from MIR's layout
+   rules for the target, never from LLVM's defaults.
+6. **Float discipline** as in the table above.
+7. **Abort discipline** as above, including stack overflow through probes.
+8. **Target refusal.** A program that uses an atomic wider than the target has, an `asm fn` with
+   no reference, or a system call the target lacks is rejected for that target at build time.
+
+### Testing that the back ends agree
+
+1. **MIR differential fuzzing.** Random sequential MIR functions run on the interpreter, Rattle
+   dev, Rattle O3 and LLVM on each target. Results and abort kinds must match bit for bit.
+2. **The examples' native runs.** Each of the six examples prints a deterministic summary, such
+   as the consumer's checksum. Every back end and target must print the same lines for every
+   variant that passes.
+3. **Replay.** Each counterexample from `danger check`, and a sample of passing schedules, is
+   replayed on each back end under the controlled scheduler. The sequence of visible events must
+   equal the model's.
+4. **Conformance.** Free-running binaries from each back end log their visible events, and
+   `danger conform` checks each log is a behavior of the model.
+5. **Litmus tests on real hardware.** A suite of small weak-memory programs runs on AArch64 and
+   RISC-V machines. Every observed outcome must be one the explorer allows, and no outcome the
+   semantics forbids, load buffering first among them, may ever appear.
+6. **The compiler as a test.** The compiler built by LLVM must emit the same bytes as the
+   compiler built by Rattle O3, when both compile the compiler with the Rattle back end.
+
+### The tight loop
+
+**Budget.** A one-body edit to a running dev binary in 100 ms, which is Rattle's stated goal and
+has no published measurement. Danger's own allowance inside it is noise: a crate with its Danger
+items present must build within 5% of the same crate with them stripped, asserted by a benchmark
+in CI.
+
+| Construct | Threat | Rule that removes it |
+|---|---|---|
+| Predicates, specs, monitors, `aux`, `expect` | Type-checking them on every edit | Skipped by brace matching in a build. Checked on the spec lane, which never gates the binary. |
+| `machine` | One large function per machine | Each handler lowers to its own function. An edit recompiles one handler. |
+| `param`, `variant` | A rebuild per model or per variant | Values at start-up in model builds. One compiled model serves every `expect`. |
+| `param` in an array length | A type that depends on a model | Only in `shared`, `aux` and local array declarations, which lower to a length fixed at start-up. |
+| `load .. until` | Knowing whether any waiter exists, to wake it | The meaning is the same with or without a wake-up. `#[wake]` on the `shared` item makes stores wake sleepers; it is advice read from the item, not from its uses. |
+| Mover classes, footprints, robustness | Whole-program analysis | Computed only by `danger check`. |
+| Proofs, `#[inductive]`, `#[total]` | AnTT on the build path | Dev builds run `--unproved`. Checks that a proof would remove stay in, so the meaning is unchanged. |
+| Weak orderings | A second compile for the strong form | `strengthen` is a function-local rewrite. |
+| The LLVM back end | Seconds to minutes | Never used by the dev loop on x86-64 Linux. |
+
+The dev loop exists only where Rattle's dev back end does, which is x86-64 Linux. On any other
+host a dev build is LLVM at `-O0`, which is not inside the budget.
+
+### What stays out of the grammar
+
+| Feature | Where it lives | Why |
+|---|---|---|
+| Layout: `repr(C)`, `repr(align(N))` on types, `#[align(N)]` on `shared` items, packing, field order | Attributes, resolved by the front end into MIR's layout | Layout is meaning, but it is a property of a type, and both back ends receive it finished. |
+| SIMD | `Simd<T, N>`, MIR's vector type | Lane semantics are in the core. LLVM may also vectorize loops, since it may not reassociate floats. |
+| Processor-specific code | `asm fn` with a reference body | The reference is the meaning everywhere. |
+| Prefetch, branch hints, inlining, specialization, profiles | Attributes and library functions | Advice. A back end may ignore them. |
+| Specialized impls that behave differently | Not offered | A generic function must mean one thing at every type. |
+
+## Strictly better: the ledger
+
+"Strictly better" is not reachable on every row today. Each row says who is ahead under v3 and
+what closing the gap takes.
+
+### What Rust has
+
+| Rust's advantage | v3's answer | Standing |
+|---|---|---|
+| LLVM's optimizer | The LLVM back end, plus facts no Rust compiler has: a proved range, a proved non-overflow, a proved bound. | Equal on unproved code once the back end exists, minus `noalias`. Ahead where proofs exist. |
+| `noalias` from `&mut` | MIR has no aliasing model, so none is emitted unless a proof shows exclusivity. | **Behind** on unproved code. Closing it takes an aliasing model in MIR's semantics, which changes what `unsafe` code may do. |
+| Many targets | LLVM for code. The runtime and `os` layer are x86-64 Linux system calls and must be ported per target. | **Behind** until ported. AArch64 Linux first, then RISC-V, then macOS. |
+| `Relaxed` and weak orderings | Five orderings in the grammar, explored by the checker, emitted exactly by LLVM. | Ahead of both: Rust cannot check them, Rattle strengthens them. |
+| Unwinding, `catch_unwind` | None. A panic aborts. Recovery is a supervised restart of a process, which the model can explore once crash and restart are in the grammar. | **Behind** for code that must survive a panic in one address space. Ahead in what can be verified: no poisoned locks, no half-run destructors. Matching Rust would need unwind edges in MIR and in the reduction theorem. |
+| Run-time checks | The checks, in every build, removed only by proof. | Ahead of both: Rust's release builds wrap, Rattle's unproved builds do not check. |
+| Compile-time errors for oversized or recursive types | Inherited from Rattle: some abort at run time. LLVM monomorphization reports the ones it meets as warnings. | **Behind.** Closing it takes a front-end check for the non-generic case. |
+| crates.io and Cargo | `.rs` modules are read as the Rust dialect, so vendored Rust source that avoids procedural macros, build scripts, `union`, `static mut` and `asm!` compiles. A `danger vendor` tool would resolve and lock dependencies, expand procedural macros and build scripts once with `rustc` at vendor time, and store the expanded source. Crates with `unsafe` come in unproved, and verdicts say so. | **Behind**, and it stays behind for crates that need unsupported language features. |
+| Procedural macros, build scripts | Not on the build path, by design. Expanded at vendor time only. | Behind in convenience, ahead in build determinism and speed. |
+| `static mut`, `union`, `repr(packed)`, `asm!`, `include_bytes!` | `shared` replaces `static mut`, and `asm fn` replaces `asm!` with verified code. The rest are missing. | **Behind** for `union`, `repr(packed)` and `include_bytes!`, which need Rattle front-end work. |
+| Debug information | The LLVM path emits DWARF line and unwind tables if MIR statements keep their source spans, which I did not verify. The dev path has function names only. Panics carry their source location in the message under both. Counterexamples replay deterministically against the native binary. | Equal on LLVM if spans survive. **Behind** on the dev path. |
+| Field reordering for size | A front-end layout rule, the same under both back ends. | Equal once written. |
+| Maturity, tooling, community | None. | **Behind**, and no design closes it. |
+
+### What Rattle has
+
+| Rattle's advantage | v3's answer | Standing |
+|---|---|---|
+| Proofs of user code | Kept. Clauses extend to handlers, machine laws and loops. | Equal, and ahead for concurrent code, which gets checked properties where proofs are out of reach. |
+| A back-end theorem | Kept for Rattle's back ends. The LLVM path trades it for speed and targets, and says so in the verdict. | Equal by choice of back end. **Behind** on LLVM. |
+| Linear types | Kept, and extended to messages. | Ahead. |
+| Leveled mutexes | Kept, with levels in the source and nesting checked at compile time. | Ahead in ergonomics. |
+| Named impls, trait laws, closure contracts, Polonius | Inherited unchanged. | Equal. |
+| `#[total]` | Kept, and given a meaning for threads that never finish. | Ahead. |
+| Verified `asm fn` | Kept. Portable through its reference body. | Equal. |
+| MIR with formal semantics | Kept, and it becomes the model that `danger check` explores. | Ahead. |
+| Fast compiles | Kept on x86-64 Linux, with the firewall rules above. | Equal there. **Behind** elsewhere. |
+| A small trusted base | Larger: the explorer, the reduction theorem until mechanized, MIR⁺'s `relaxed`, the LLVM lowering. | **Behind.** Each item is named in verdicts. |
+
+## What changes from v2, and why
+
+| v2 | v3 | Why |
+|---|---|---|
+| `ghost NAME`, `ghost { }`, `ghost let` | `aux NAME`, `aux { }`, `aux let` | `ghost` is a Rattle keyword with two item forms already (`ghost { imports };`, `ghost NAME: { .. } = { .. };`). One word for proof text that never runs and for model code that does would be misread for the life of the language. `aux` is Owicki and Gries's word. |
+| Operations on `shared` globals only | Operations on any place of atomic or lock type | A queue must be a type that can be instantiated twice. Globals-only made Danger a modeling notation and not a systems language. |
+| SeqCst only | `@ordering` on each access | Fastest code on weakly ordered hardware, with one meaning. |
+| `cas S, a, b` returning `bool`; `fetch_add` and four more words | `cas S: a => b` returning `Result<T, T>`; `fetch S += v` | Commas broke argument lists. The seen value is what a retry loop needs. Five words became one. |
+| `send EXPR to TARGET`, `announce EXPR;` | `send to TARGET: EXPR;`, `announce(e)` | Two-token lookahead. |
+| `lock M { }` rebinding `M` | `lock g = M { }` | The guard has a name and a scope the borrow checker sees. |
+| `load S until COND` over the `let` name | `load S until \|v\| COND` | The condition no longer reads a name bound outside it. |
+| One untyped mailbox per thread | `mailbox<M>`, `Pid<M>`, `reply R` | A send is type-checked. A request and its reply can be different types. |
+| Messages copied freely | Linear messages with `leak` verdicts | Rattle's linearity, carried across threads. |
+| `strong` modifier | `fair weak\|strong ACTION;` | Fairness on lossy links needs named actions. One mechanism. |
+| `model { CONST = .. }` overriding `const` | `param` | A model must not change a type. |
+| `cfg!(feature = "..")` | `variant NAME;` | Rattle's `.rt` files have no `cfg` but `test`, so that no condition can remove a contract. A variant is a value, so one compiled model serves every expectation. |
+| `assert e;` | `assert!(e)` | Redundant with the macro. |
+| `P ~> Q` | `P leads_to Q` | No `~` token in the proved lexer. |
+| `let x: T` required across interleaving points; no interleaving in `match`; no `break` in `lock` | Removed | Limits of lowering to Rust text. The fork explores MIR. |
+| `let` mutable by default | `let mut` | Rattle's rule, and Rust's. |
+| `with { }` reserved for anchoring | Dropped | Anchoring by operation needs no syntax. |
+| No contracts on Danger constructs | Clauses on procs and handlers, machine laws, loop clauses, `#[total]`, `level`, `#[inductive]` | Rattle's benefits. |
+| Verdicts: pass, violates, assertion, deadlock | Adds `race`, `leak` | `unsafe` cells and linear messages. |
+
+Still reserved, not in the v3 grammar: `prophecy`, `symmetric`, crash and restart with `durable`
+state, nodes and links with `Wire` payloads, bounded mailboxes whose `send` blocks,
+nondeterministic initial values, and fairness through `refines`.
+
+## Paxos in v3
+
+```danger
+use std::collections::BTreeSet;
+
+param ACCEPTORS: usize = 3;
+param PROPOSERS: usize = 2;
+param ROUNDS_FIRST: u64 = 50;
+param ROUNDS_REST: u64 = 50;
+model { ROUNDS_FIRST = 2; ROUNDS_REST = 1; }
+
+variant propose_own;
+variant first_promise;
+
+fn majority() -> usize {
+    ACCEPTORS / 2 + 1
+}
+
+fn rounds_for(p: usize) -> u64 {
+    if p == 0 { ROUNDS_FIRST } else { ROUNDS_REST }
+}
+
+fn own_value(p: usize) -> u64 {
+    100 + p as u64
+}
+
+#[derive(Clone, Copy)]
+enum Request {
+    Prepare { ballot: u64 },
+    Accept { ballot: u64, value: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Promise { ballot: u64, accepted: Option<(u64, u64)> },
+    Accepted { ballot: u64 },
+}
+
+fn chosen_by(votes: &BTreeSet<(u64, u64, usize)>) -> BTreeSet<u64> {
+    votes
+        .iter()
+        .filter(|(b, v, _)| votes.iter().filter(|(b2, v2, _)| b2 == b && v2 == v).count() >= majority())
+        .map(|&(_, v, _)| v)
+        .collect()
+}
+
+aux votes: BTreeSet<(u64, u64, usize)> = BTreeSet::new();
+aux chosen: BTreeSet<u64> = BTreeSet::new();
+
+machine acceptor[a in 0..ACCEPTORS] daemon mailbox<Request, reply Reply> {
+    var promised: u64 = 0;
+    var accepted: Option<(u64, u64)> = None;
+
+    start state Serving {
+        on Request::Prepare { ballot } from proposer
+            ensures monotone { promised.old ≤ promised.new }
+        => {
+            if ballot > promised {
+                promised = ballot;
+                send to proposer: Reply::Promise { ballot, accepted };
+            }
+        }
+        on Request::Accept { ballot, value } from proposer
+            ensures monotone { promised.old ≤ promised.new }
+        => {
+            if ballot >= promised {
+                promised = ballot;
+                accepted = Some((ballot, value));
+                aux {
+                    votes.insert((ballot, value, a));
+                    chosen = chosen_by(&votes);
+                }
+                send to proposer: Reply::Accepted { ballot };
+            }
+        }
+    }
+}
+
+proc proposer[p in 0..PROPOSERS] mailbox<Reply> {
+    for round in 0..rounds_for(p) {
+        let ballot = round * PROPOSERS as u64 + p as u64 + 1;
+        for k in 0..ACCEPTORS {
+            send to acceptor[k]: Request::Prepare { ballot };
+        }
+        let mut promises = 0;
+        let mut highest: Option<(u64, u64)> = None;
+        let mut gave_up = false;
+        while promises < majority() && !gave_up {
+            receive {
+                Reply::Promise { ballot: b, accepted } if b == ballot => {
+                    promises += 1;
+                    if first_promise {
+                        if highest.is_none() { highest = accepted; }
+                    } else if accepted > highest {
+                        highest = accepted;
+                    }
+                }
+                Reply::Promise { .. } | Reply::Accepted { .. } => {}
+                else => { gave_up = true; }
+            }
+        }
+        if !gave_up {
+            let value = match highest {
+                Some((_, v)) if !propose_own => v,
+                _ => own_value(p),
+            };
+            for k in 0..ACCEPTORS {
+                send to acceptor[k]: Request::Accept { ballot, value };
+            }
+            let mut acks = 0;
+            while acks < majority() && !gave_up {
+                receive {
+                    Reply::Accepted { ballot: b } if b == ballot => { acks += 1; }
+                    Reply::Promise { .. } | Reply::Accepted { .. } => {}
+                    else => { gave_up = true; }
+                }
+            }
+            if !gave_up {
+                aux { assert!(chosen.contains(&value), "proposer {p} learned {value}, which is not chosen"); }
+                log!("proposer {p}: value {value} chosen at ballot {ballot}");
+                break;
+            }
+        }
+    }
+}
+
+invariant agreement: chosen.len() <= 1;
+
+spec Consensus {
+    var chosen: BTreeSet<u64> = BTreeSet::new();
+
+    fair action decide(v in (0..PROPOSERS).map(own_value)) when chosen.is_empty() {
+        chosen.insert(v);
+    }
+
+    invariant at_most_one: chosen.len() <= 1;
+    property decides: eventually !chosen.is_empty();
+}
+
+refines Consensus {
+    chosen: chosen.clone(),
+}
+
+#[slow]
+expect [] => pass;
+expect [propose_own] => violates agreement;
+expect [first_promise] => violates agreement;
+```
+
+What changed in the program, beyond spelling:
+- The acceptor's and the proposer's messages are two types, so a proposer has no arm for a
+  `Prepare` it can never be sent.
+- `monotone` is proved by Rattle for every ballot, with no bound. The checker's `agreement` is
+  checked for three acceptors, two proposers and three ballots.
+- `ACCEPTORS` and `PROPOSERS` are params, so `MAJORITY` became a function: a `const` cannot read a
+  param.
+- Both message types are `Copy`. Neither mailbox is lossy or duplicating, so nothing required it;
+  the proposer's catch-all arm does, since it discards messages.
+
+## The MPMC queue in v3
+
+```danger
+param CAP: usize = 1024;
+param PER_PRODUCER: u64 = 2_000_000;
+model { CAP = 2; PER_PRODUCER = 2; }
+param PRODUCERS: usize = 2;
+
+variant crossbeam_fix;
+variant publish_first;
+
+fn total() -> u64 {
+    PRODUCERS as u64 * PER_PRODUCER
+}
+
+fn slot_of(pos: u64) -> usize {
+    (pos % CAP as u64) as usize
+}
+
+fn item(producer: usize, n: u64) -> u64 {
+    producer as u64 * 1_000_000_000 + n + 1
+}
+
+fn producer_of(item: u64) -> usize {
+    ((item - 1) / 1_000_000_000) as usize
+}
+
+#[align(64)]
+shared enqueue_pos: u64 = 0;
+#[align(64)]
+shared dequeue_pos: u64 = 0;
+shared sequence: [u64; CAP] = |k| k as u64;
+shared slot: [u64; CAP] = |_| 0;
+
+aux completed_enqueues: u64 = 0;
+aux dequeues: u64 = 0;
+aux in_queue: Vec<u64> = Vec::new();
+aux last_taken_from: Vec<u64> = vec![0; PRODUCERS];
+
+proc producer[p in 0..PRODUCERS] {
+    for n in 0..PER_PRODUCER {
+        let value = item(p, n);
+        let mut pos = load enqueue_pos;
+        loop {
+            let seq = load sequence[slot_of(pos)];
+            if seq == pos {
+                let claimed = cas enqueue_pos: pos => pos + 1;
+                if claimed.is_ok() { break; }
+            }
+            pos = load enqueue_pos;
+        }
+        if publish_first {
+            store sequence[slot_of(pos)] = pos + 1;
+            aux { in_queue.push(value); completed_enqueues += 1; }
+            store@relaxed slot[slot_of(pos)] = value;
+        } else {
+            store@relaxed slot[slot_of(pos)] = value;
+            store sequence[slot_of(pos)] = pos + 1;
+            aux { in_queue.push(value); completed_enqueues += 1; }
+        }
+    }
+}
+
+proc consumer {
+    let mut received = 0;
+    let mut checksum: u64 = 0;
+    while received < total() {
+        aux let must_find = completed_enqueues > dequeues;
+        let mut result = None;
+        let mut pos = load dequeue_pos;
+        loop {
+            let seq = load sequence[slot_of(pos)];
+            if seq == pos + 1 {
+                let claimed = cas dequeue_pos: pos => pos + 1;
+                if claimed.is_ok() {
+                    let value = load@relaxed slot[slot_of(pos)];
+                    store sequence[slot_of(pos)] = pos + CAP as u64;
+                    result = Some(value);
+                    break;
+                }
+                pos = load dequeue_pos;
+            } else if seq < pos + 1 {
+                if crossbeam_fix {
+                    let tail = load enqueue_pos;
+                    if tail == pos { break; }
+                    pos = load dequeue_pos;
+                } else {
+                    break;
+                }
+            } else {
+                pos = load dequeue_pos;
+            }
+        }
+        match result {
+            None => {
+                aux {
+                    assert!(!must_find, "try_dequeue reported empty, but an enqueue that finished before it began is still queued");
+                }
+            }
+            Some(v) => {
+                aux {
+                    let at = in_queue.iter().position(|&x| x == v);
+                    assert!(at.is_some(), "dequeued {v}, which is not in the queue (lost, duplicated or torn)");
+                    in_queue.remove(at.unwrap());
+                    let from = producer_of(v);
+                    assert!(v > last_taken_from[from], "items from producer {from} left out of order");
+                    last_taken_from[from] = v;
+                    dequeues += 1;
+                }
+                received += 1;
+                checksum = checksum.wrapping_add(v);
+            }
+        }
+    }
+    log!("consumer received {received} items, checksum {checksum}");
+}
+
+invariant positions_ordered: dequeue_pos <= enqueue_pos && enqueue_pos <= dequeue_pos + CAP as u64;
+
+transition positions_only_advance: old.enqueue_pos <= enqueue_pos && old.dequeue_pos <= dequeue_pos;
+
+property consumer_finishes: always eventually consumer[0].done();
+
+expect [] => assertion;
+expect [crossbeam_fix] => pass;
+expect [crossbeam_fix, publish_first] => assertion;
+```
+
+What changed in the program, beyond spelling:
+- **The payload accesses are `relaxed`.** In the correct order, the producer's write to a slot is
+  followed by its `seqcst` store to `sequence`, and the consumer reads the slot only after a
+  `seqcst` load saw that store. The slot's read is therefore ordered after its write by other
+  operations, the program is robust, and the checker explores it sequentially with liveness. On
+  AArch64 and RISC-V the payload moves with plain loads and stores. With `publish_first` the
+  write is no longer ordered before the read, which is the torn read the variant exists to show.
+- **The positions and sequence numbers stay `seqcst`.** The file's specification is strict
+  linearizability: "empty" may not be reported after an enqueue has returned. A `release` publish
+  can sit unseen by the consumer after the producer has moved on, so weakening it would make the
+  `crossbeam_fix` expectation fail, correctly. Vyukov's original uses weaker orderings and
+  promises less. Stating that weaker promise and checking it is a second file, not this one.
+- **`CAP` is a param,** so the arrays are declared with it and initialized by index, and
+  `initial_sequence` is gone.
+- **`#[align(64)]`** keeps the two positions on separate cache lines. It is layout, set by
+  the front end, the same under both back ends.
+- The failed `cas` still reloads `enqueue_pos`, as v2 did, so the steps are v2's. Using the value
+  in `Err` would save a load and is the better program.
+
+The three expectations are v2's verdicts. The argument that `relaxed` slots keep them is above; no
+checker has run this text.
+
+## Risks and open questions
+
+Ranked by what they would cost in three years.
+
+1. **`relaxed` without load buffering is an assumption about LLVM and hardware.** If a compiler
+   pass or a future core reorders an atomic load after a later store, the explorer's verdicts stop
+   covering LLVM builds, silently. The litmus suite detects it only on hardware we run. The safe
+   alternative is a promising semantics, which costs far more to explore. I could not settle
+   whether LLVM guarantees the ordering today; it must be established from LLVM's rules before
+   `relaxed` ships.
+2. **Proving a model-checked invariant for all sizes is research, not engineering.**
+   `#[inductive]` needs a verification-condition generator for steps over Rattle's thread machine,
+   a translation of executable predicates into AnTT, and proofs that hold under the memory model.
+   Rattle's logic has lock invariants and user-defined ghost algebras, which is the right
+   foundation, but nothing in the fork shows the bridge is tractable. If it is not, Danger's
+   global properties stay bounded, and the "beyond the bounds" table keeps only its first five
+   rows.
+3. **Extending MIR's trusted semantics forks the one thing the plan said not to fork.** MIR⁺ adds
+   `relaxed` to `History.antt` and its proofs. The back ends stay byte-identical, but the logic
+   does not, and every upstream change to the machine semantics becomes a merge by hand. The
+   alternative, carrying orderings as metadata beside unchanged MIR, would mean proofs and LLVM
+   binaries talk about different programs, which is worse.
+4. **The LLVM path has no theorem and the widest surface.** Layout, aborts, floats, tables and
+   atomics must each match by construction and by test. The differential suite is the only
+   defense, and it needs AArch64 and RISC-V hardware in CI, plus a port of the runtime and the
+   `os` layer to each target before a single test can run there.
+5. **`noalias` and "fastest in the world".** Without an aliasing model, unproved Danger gives LLVM
+   less than Rust does. Proof-licensed facts may win it back in proved code. Whether they do is
+   unmeasured, and the F2 gate (within 10% of hand-written Rust on the queue) should be run on the
+   LLVM path before the claim is made.
+6. **`send` and `receive` only inside a `proc` or `machine`.** A protocol helper that sends cannot
+   be a function. `macro_rules!` covers small cases. The real fix is a typed capability, such as
+   `&Inbox<M>`, that a function can take, and I did not design it.
+7. **Unbounded mailboxes.** A native mailbox with no back-pressure is a memory leak under load. A
+   bounded mailbox makes `send` block, which makes `send` an interleaving point whose kind depends
+   on its target's type. That needs `Pid` to carry the bound, and is reserved.
+8. **Static process sets.** `dormant` and `start` cover a fixed pool. Threads from
+   `thread::scope` are explored but cannot be named in a property. A server that spawns per
+   connection has no good expression yet.
+9. **Levels for arrays of locks.** One constant level per `shared` item cannot order two locks of
+   one array. Rattle's levels are ghost values and could be functions of an index. No syntax here.
+10. **Linear messages and leaks are checked, not proved.** A `leak` verdict is bounded like any
+    other. A static rule strong enough to prove a mailbox drains would reject the examples.
+11. **Positional anchoring across function calls.** An `aux` block at the top of a function
+    belongs to an operation in its caller. That is well defined and easy to misread. A lint for
+    `aux` code that precedes every operation in its function would help.
+12. **The dev loop is x86-64 Linux only.** On an ARM laptop the loop is emulation or LLVM `-O0`.
+    A second dev back end is Rattle-sized work.
+13. **Checked operators cost speed until proved.** Rust's release builds do not pay for overflow
+    checks. Danger's do, by principle 3. Benchmarks against Rust must be read with that in mind,
+    and the answer to a hot loop is a proof or `wrapping_add`, not a flag.
+14. **Dialect-only words.** `receive {`, `choose {`, `aux {` and `fence;` are recognized only in
+    `.dg` files. That makes the parser's behavior depend on a file's dialect in a new way, and the
+    parser proofs must cover both modes.
+15. **Debug info on the LLVM path** depends on MIR keeping source spans, which I did not verify.
+
+**Not resolved:**
+- Whether LLVM forbids reordering an atomic load after a later atomic store (risk 1).
+- Whether Rattle's logic can host step-level invariants (risk 2).
+- How a function sends or receives (risk 6).
+- Whether `shared x: u64` should keep meaning an atomic implicitly, or be written
+  `Atomic<u64>`. v3 keeps the sugar because the examples read better; the explicit form is the one
+  a struct field must use, so there are two spellings of one type.
+- Whether the default ordering should be `seqcst`. It is the safe default and the slow one. A
+  crate-level attribute requiring every access to state its ordering may be the better rule for
+  library code.
+- The native meaning of `choose`. v2 leaves it to an environment source; v3 does not improve on
+  that.

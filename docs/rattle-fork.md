@@ -4,7 +4,9 @@ Danger is built as a fork of Rattle: the private repo
 [JackDanger/danger-rattle](https://github.com/JackDanger/danger-rattle), which tracks
 `anthropics/rattle`. The fork keeps Rattle's front end, borrow checker, MIR, back ends, query engine
 and proofs. It adds Danger's syntax ([syntax.md](syntax.md)), a library that gives the syntax its
-native meaning, and an explorer that gives the same MIR its model meaning. The standalone LLVM path
+native meaning, and an explorer that gives the same MIR its model meaning. A second back end, on LLVM, reads the
+same MIR for release builds on any architecture; [syntax-v3.md](syntax-v3.md) sets the rules that
+keep one meaning across back ends. The standalone LLVM path
 in [roadmap.md](roadmap.md) is the fallback if the fork cannot be built or kept up.
 
 Paths below are relative to `rattle/` in the fork.
@@ -72,7 +74,7 @@ lists what it lacks. Each gap that matters to Danger, and what the fork does abo
 |---|---|---|
 | Speed from LLVM's optimizer | Its own O3 code generator; generics may run through witness tables unless specialized | Unmeasured. F2's gate compares against rustc, and a miss sends the native build to the LLVM fallback in [roadmap.md](roadmap.md) for release builds. |
 | Many targets (AArch64, macOS, Windows, embedded) | x86-64 Linux only | Inherited. ARM is where weak memory orderings cost the most, so adding it is also when `Relaxed` and acquire/release become worth modeling. |
-| `Relaxed` atomics | Strengthened to acquire/release | No loss today: Danger's shared operations are SeqCst. On x86-64 only SeqCst stores cost more than release stores (an `xchg`). |
+| `Relaxed` atomics | Strengthened to acquire/release | Five orderings in the grammar, modeled by the checker and emitted exactly by LLVM ([syntax-v3.md](syntax-v3.md)). |
 | Unwinding, `catch_unwind`, destructors on panic | Panics abort | Matches Danger's model, where a panic is an assertion failure and ends the run. |
 | Run-time overflow and bounds checks | Proof obligations in plain Rattle; run-time checks in the Rust dialect | Process bodies are written in the Rust dialect until Danger's steps carry contracts. |
 | Compile-time errors for types that are too large or recursive | Some abort at run time in generic code | Inherited. The checker reports such an abort as an assertion failure, but only within the model's bounds. |
@@ -100,17 +102,10 @@ These need answers before F1, because they shape the grammar.
   - Lower both to MIR inside a region marked model-only, which the native lowering omits.
   - This is the one place the fork touches `compiler/lower`.
 
-**Danger's shared operations must be SeqCst.**
-- **The mismatch:**
-  - Rattle strengthens `Relaxed` to acquire/release, so its weakest ordering is acquire/release,
-    not SeqCst.
-  - The explorer interleaves under sequential consistency.
-- **Recommendation:**
-  - Desugar every `load`, `store`, CAS and RMW on `shared` state to the SeqCst intrinsic.
-  - If Rattle's atomics expose no SeqCst access, pair each access with the `SeqCst` fence Rattle
-    does have.
-  - Weaker orderings come later, through Rattle's own view-based semantics
-    (`machine/history.rt`, `machine/view.rt`), which already describe them.
+**Memory orderings are in the grammar.** [syntax-v3.md](syntax-v3.md#atomics-and-memory-orderings)
+gives Danger five orderings, with `seqcst` as the default. The checker models them: it first tests
+whether the program is robust, and explores Rattle's view semantics otherwise. The dev back end
+runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each ordering exactly.
 
 ## Milestones
 
