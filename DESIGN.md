@@ -655,7 +655,9 @@ semantics without claiming Danger's compile speed. Per program it emits two Rust
   atomics, mutexes as real locks and mailboxes as real queues. Ghost code is erased. This is
   hand-written-Rust performance.
 * **model**: each process becomes a resumable state machine (program counter plus hoisted locals),
-  with steps placed by the §2.3 rule `R? N? L*` and the §2.4 table. A generic explorer
+  with steps placed by a conservative instance of the §2.3 rule: every atomic operation, `lock`,
+  `recv` and `label` begins a step, and local code, ghost code, left-moving sends and unlocks join
+  the step in progress, giving `(R | N) L*`. Blocking-first holds by construction. A generic explorer
   (`danger-rt`) runs it with BFS, invariants, deadlock detection, assertion and panic capture,
   `leads_to` liveness under declared fairness, refinement checking, and source-level counterexample
   traces.
