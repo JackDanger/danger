@@ -1,5 +1,8 @@
 # From prototype to a standalone compiler on LLVM
 
+Danger is being built as a fork of Rattle ([rattle-fork.md](rattle-fork.md)). This page is the
+fallback, to follow if the fork cannot be built or maintained.
+
 The goal: a `danger` toolchain whose only outside dependency is LLVM (its libraries, `lld` and
 `compiler-rt`). No rustc, no C compiler, no Rattle, at build time or run time. Code written in
 Danger itself, such as a debug back end or a linker, does not count against that.

@@ -19,7 +19,8 @@ This repository holds:
 | [docs/design-review.md](docs/design-review.md) | A critical review of design v1 by Claude Fable 5.2. It found real soundness bugs, and the design and the prototype were both changed to fix them. |
 | [docs/syntax.md](docs/syntax.md) | The language as the prototype implements it: processes, P-style machines and selective receive, invariants, temporal properties, TLA+-style specs and refinement, monitors, and in-file expectations. Fable's review of its first draft is in [docs/syntax-review.md](docs/syntax-review.md). |
 | [PROTOTYPE.md](PROTOTYPE.md) | What is particular to the prototype: commands, lowering, limits and checker output. |
-| [docs/roadmap.md](docs/roadmap.md) | The path from the prototype to a real compiler. |
+| [docs/rattle-fork.md](docs/rattle-fork.md) | The plan: Danger as a fork of Rattle ([JackDanger/danger-rattle](https://github.com/JackDanger/danger-rattle)), keeping Rattle's back ends byte-identical and building the model checker from Rattle's MIR interpreter. |
+| [docs/roadmap.md](docs/roadmap.md) | The fallback: a standalone compiler on LLVM. |
 | `crates/dangerc` | The prototype compiler (the `danger` command). |
 | `crates/danger-rt` | The native runtime and the model checker. |
 | `examples/` | Five hard concurrent programs, each with bugs injected behind features and the expected verdicts stated in the file. |
