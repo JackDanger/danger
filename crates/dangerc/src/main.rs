@@ -12,8 +12,10 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 const USAGE: &str = "usage:
-  danger check <file.dg> [--feature NAME]... [-- checker options: --max-states N, --no-liveness]
-      Model-check the program: explore every interleaving of its step semantics.
+  danger check <file.dg> [--feature NAME]... [--fine] [-- checker options: --max-states N, --no-liveness]
+      Model-check the program: explore every interleaving of its step semantics. --fine gives every
+      send and unlock its own transition instead of folding it into the step before it; verdicts
+      must not change, which checks the reduction that the default mode relies on.
   danger run <file.dg> [--feature NAME]...
       Build the native program (real threads, real atomics, ghost code erased) and run it.
   danger emit <file.dg> [--feature NAME]...
@@ -23,6 +25,7 @@ struct Invocation {
     command: String,
     file: PathBuf,
     features: Vec<String>,
+    fine: bool,
     passthrough: Vec<String>,
 }
 
@@ -35,14 +38,16 @@ fn parse_args() -> Result<Invocation, String> {
     let file = PathBuf::from(args.next().ok_or(USAGE)?);
     let mut features = Vec::new();
     let mut passthrough = Vec::new();
+    let mut fine = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--feature" => features.push(args.next().ok_or("--feature takes a name")?),
+            "--fine" => fine = true,
             "--" => passthrough.extend(args.by_ref()),
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
     }
-    Ok(Invocation { command, file, features, passthrough })
+    Ok(Invocation { command, file, features, fine, passthrough })
 }
 
 fn repo_root() -> PathBuf {
@@ -70,9 +75,12 @@ fn drive() -> Result<ExitCode, String> {
     let located = |e: diag::Error| format!("{display}:{e}");
     let tokens = lexer::lex(&source).map_err(located)?;
     let program = parser::parse(tokens).map_err(located)?;
-    let (symbols, infos) = sema::analyze(&program).map_err(located)?;
-    let native_rs = native::generate(&program, &stem);
-    let model_rs = model::generate(&program, &symbols, &infos, &stem).map_err(located)?;
+    let native_program = program.for_build(ast::Only::Native);
+    sema::analyze(&native_program).map_err(located)?;
+    let native_rs = native::generate(&native_program, &stem);
+    let model_program = program.for_build(ast::Only::Model);
+    let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
+    let model_rs = model::generate(&model_program, &symbols, &infos, &stem, invocation.fine).map_err(located)?;
     let front_end_time = front_end.elapsed();
 
     let root = repo_root();

@@ -5,7 +5,7 @@ use crate::lexer::{render, Token};
 use crate::sema::Symbols;
 
 pub const LINT_ALLOWS: &str = "#![allow(unused, non_snake_case, non_camel_case_types, non_upper_case_globals, \
-unreachable_code, unreachable_patterns, dead_code, unused_must_use, clippy::all)]\n";
+unreachable_code, unreachable_patterns, dead_code, unused_must_use, private_interfaces, clippy::all)]\n";
 
 const DERIVES: &str = "Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord";
 
@@ -170,6 +170,5 @@ pub fn state_view(program: &Program, symbols: &Symbols, state: &str) -> String {
     for proc in &program.procs {
         writeln!(out, "let {0} = &{state}.{0};", proc.name).unwrap();
     }
-    writeln!(out, "let mailbox = &{state}.net.boxes;").unwrap();
     out
 }

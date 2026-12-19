@@ -1,0 +1,141 @@
+// Dmitry Vyukov's bounded MPMC queue (1024cores.net), the algorithm under crossbeam's ArrayQueue.
+//
+// Each slot carries a sequence number. A producer claims position `pos` by CAS on `enqueue_pos`
+// once the slot's sequence equals `pos`, writes the item, then publishes by storing `pos + 1`.
+// A consumer claims position `pos` once the sequence equals `pos + 1`, reads, and recycles the slot
+// by storing `pos + CAP`.
+//
+// The specification is linearizability of a FIFO queue, checked with ghost state:
+//   * every dequeued item was enqueued and not yet dequeued (no loss, no duplication, no torn read);
+//   * items from one producer leave in the order that producer enqueued them;
+//   * `try_dequeue` may report "empty" only if no enqueue had completed before the call started and
+//     remained in the queue. With one consumer, an item whose enqueue returned before the dequeue
+//     was invoked is in the abstract queue at every possible linearization point of that dequeue.
+//
+//   danger check examples/mpmc_queue.dg                          FAILS: Vyukov's try_dequeue
+//       reports empty while a finished enqueue's item sits in the queue, because an earlier
+//       producer claimed slot 0 and has not published it yet
+//   danger check examples/mpmc_queue.dg --feature crossbeam_fix  PASSES: crossbeam's fix (when the
+//       slot is unpublished, re-read the tail and report empty only if nobody claimed the slot)
+//   danger check examples/mpmc_queue.dg --feature crossbeam_fix --feature publish_first
+//       FAILS: publishing the sequence number before writing the item lets a consumer read it torn
+//   danger run examples/mpmc_queue.dg --feature crossbeam_fix    moves 4 million items natively
+
+#[model] const CAP: usize = 2;
+#[native] const CAP: usize = 1024;
+#[model] const PER_PRODUCER: u64 = 2;
+#[native] const PER_PRODUCER: u64 = 2_000_000;
+const PRODUCERS: usize = 2;
+const TOTAL: u64 = PRODUCERS as u64 * PER_PRODUCER;
+
+const fn initial_sequence() -> [u64; CAP] {
+    let mut sequence = [0; CAP];
+    let mut k = 0;
+    while k < CAP {
+        sequence[k] = k as u64;
+        k += 1;
+    }
+    sequence
+}
+
+fn item(producer: usize, n: u64) -> u64 {
+    producer as u64 * 1_000_000_000 + n + 1
+}
+
+fn producer_of(item: u64) -> usize {
+    ((item - 1) / 1_000_000_000) as usize
+}
+
+shared enqueue_pos: u64 = 0;
+shared dequeue_pos: u64 = 0;
+shared sequence: [u64; CAP] = initial_sequence();
+shared slot: [u64; CAP] = [0; CAP];
+
+ghost completed_enqueues: u64 = 0;
+ghost dequeues: u64 = 0;
+ghost in_queue: Vec<u64> = Vec::new();
+ghost last_taken_from: Vec<u64> = vec![0; PRODUCERS];
+
+proc producer[p in 0..PRODUCERS] {
+    for n: u64 in 0..PER_PRODUCER {
+        let value: u64 = item(p, n);
+        let pos: u64 = load enqueue_pos;
+        loop {
+            let seq: u64 = load sequence[pos % CAP as u64];
+            if seq == pos {
+                let claimed: bool = cas enqueue_pos, pos, pos + 1;
+                if claimed { break; }
+                pos = load enqueue_pos;
+            } else {
+                pos = load enqueue_pos;
+            }
+        }
+        if cfg!(feature = "publish_first") {
+            store sequence[pos % CAP as u64] = pos + 1;
+            ghost { in_queue.push(value); completed_enqueues += 1; }
+            store slot[pos % CAP as u64] = value;
+        } else {
+            store slot[pos % CAP as u64] = value;
+            store sequence[pos % CAP as u64] = pos + 1;
+            ghost { in_queue.push(value); completed_enqueues += 1; }
+        }
+    }
+}
+
+proc consumer {
+    let received: u64 = 0;
+    let checksum: u64 = 0;
+    while received < TOTAL {
+        ghost let must_find: bool = completed_enqueues > dequeues;
+        let result: Option<u64> = None;
+        let pos: u64 = load dequeue_pos;
+        loop {
+            let seq: u64 = load sequence[pos % CAP as u64];
+            if seq == pos + 1 {
+                let claimed: bool = cas dequeue_pos, pos, pos + 1;
+                if claimed {
+                    let value: u64 = load slot[pos % CAP as u64];
+                    store sequence[pos % CAP as u64] = pos + CAP as u64;
+                    result = Some(value);
+                    break;
+                }
+                pos = load dequeue_pos;
+            } else if seq < pos + 1 {
+                if cfg!(feature = "crossbeam_fix") {
+                    let tail: u64 = load enqueue_pos;
+                    if tail == pos { break; }
+                    pos = load dequeue_pos;
+                } else {
+                    break;
+                }
+            } else {
+                pos = load dequeue_pos;
+            }
+        }
+        match result {
+            None => {
+                ghost {
+                    assert!(!must_find, "try_dequeue reported empty, but an enqueue that finished before it began is still queued");
+                }
+            }
+            Some(v) => {
+                ghost {
+                    let at = in_queue.iter().position(|&x| x == v);
+                    assert!(at.is_some(), "dequeued {v}, which is not in the queue (lost, duplicated or torn)");
+                    in_queue.remove(at.unwrap());
+                    let from = producer_of(v);
+                    assert!(v > last_taken_from[from], "items from producer {from} left out of order");
+                    last_taken_from[from] = v;
+                    dequeues += 1;
+                }
+                received += 1;
+                checksum = checksum.wrapping_add(v);
+            }
+        }
+    }
+    log!("consumer received {received} items, checksum {checksum}");
+}
+
+invariant positions_ordered { dequeue_pos <= enqueue_pos && enqueue_pos <= dequeue_pos + CAP as u64 }
+
+property consumer_finishes: always eventually { consumer[0].done() };

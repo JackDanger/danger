@@ -177,3 +177,22 @@ pub fn render(tokens: &[Token]) -> String {
     }
     out
 }
+
+/// Renders tokens the way a person would write them, for counterexample traces.
+pub fn pretty(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if i > 0 {
+            let previous = &tokens[i - 1];
+            let tight_before = matches!(token.text.as_str(), "," | ";" | "." | ")" | "]" | "?" | "::")
+                || (matches!(token.text.as_str(), "(" | "[") && (previous.is_ident() || previous.is(")") || previous.is("]") || previous.is("!")))
+                || (token.is("!") && previous.is_ident() && tokens.get(i + 1).is_some_and(|t| t.is("(")));
+            let tight_after = matches!(previous.text.as_str(), "(" | "[" | "." | "::") && previous.kind == Kind::Punct;
+            if !tight_before && !tight_after {
+                out.push(' ');
+            }
+        }
+        out.push_str(&token.text);
+    }
+    out
+}

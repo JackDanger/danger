@@ -1,0 +1,105 @@
+// Distributed termination detection: Safra's algorithm (Dijkstra, EWD998), on N nodes that send
+// each other work messages while a token circulates to find out whether the computation is over.
+//
+// A node is active or passive. An active node may send work to any node, or go passive. A passive
+// node becomes active again when work arrives. The computation has terminated when every node is
+// passive and no work is in flight; nothing in the system can observe that directly. Node 0 sends a
+// token around the ring (to N-1, then N-2, ... back to 0). Each passive node adds its message
+// counter (sent minus received) to the token, and stains the token black if the node received work
+// since the token last passed. Node 0 announces termination when the token comes back white, node 0
+// is white, and the counters sum to zero.
+//
+// Specification:
+//   safety    `no_false_alarm`: if termination is announced, the computation really is over
+//   liveness  `detected`: once the computation is over, termination is eventually announced
+//
+//   danger check examples/termination.dg                        PASSES
+//   danger check examples/termination.dg --feature no_blacken   FAILS: a node that receives work
+//       does not stain the token; a message can then dodge the token and termination is announced
+//       while a node is still working
+//   danger check examples/termination.dg --feature no_counters  FAILS: without the counters, a
+//       message in flight while the token goes around is invisible
+//   danger check examples/termination.dg --feature never_whiten FAILS liveness: node 0 forgets to
+//       whiten itself when it starts a new round; once it has received work it stays black, and
+//       every later round fails
+//   danger run examples/termination.dg                          runs it on threads
+
+const N: usize = 3;
+#[model] const WORK: u64 = 2;
+#[native] const WORK: u64 = 200_000;
+
+enum Msg {
+    Work,
+    Token { sum: i64, black: bool },
+}
+
+shared budget: u64 = WORK;
+shared terminated: bool = false;
+
+ghost in_flight: u64 = 0;
+
+proc node[i in 0..N] daemon {
+    let active: bool = true;
+    let black: bool = false;
+    let counter: i64 = 0;
+    let token: Option<(i64, bool)> = if i == 0 { Some((0, true)) } else { None };
+    let announced: bool = false;
+    while !announced {
+        if active {
+            let sent: bool = false;
+            let more: u8 = choose 0..2;
+            let left: u64 = load budget;
+            if left > 0 && more == 1 {
+                sent = cas budget, left, left - 1;
+            }
+            if sent {
+                let to: usize = choose 0..N;
+                counter += 1;
+                ghost { in_flight += 1; }
+                send pid::node(to), Msg::Work;
+            } else {
+                active = false;
+            }
+        } else if token.is_some() {
+            let (sum, token_black) = token.take().unwrap();
+            if i == 0 {
+                let counted = if cfg!(feature = "no_counters") { 0 } else { sum + counter };
+                if !token_black && !black && counted == 0 {
+                    announced = true;
+                } else {
+                    if !cfg!(feature = "never_whiten") { black = false; }
+                    send pid::node(N - 1), Msg::Token { sum: 0, black: false };
+                }
+            } else {
+                send pid::node(i - 1), Msg::Token { sum: sum + counter, black: token_black || black };
+                black = false;
+            }
+        } else {
+            let message: Msg = recv;
+            match message {
+                Msg::Work => {
+                    ghost { in_flight -= 1; }
+                    counter -= 1;
+                    active = true;
+                    if !cfg!(feature = "no_blacken") { black = true; }
+                }
+                Msg::Token { sum, black: token_black } => { token = Some((sum, token_black)); }
+            }
+        }
+    }
+    store terminated = true;
+    log!("node 0 announced termination");
+}
+
+#[native]
+proc waiter {
+    loop {
+        let over: bool = load terminated;
+        if over { break; }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+invariant no_false_alarm { !terminated || (node.iter().all(|n| !n.active) && in_flight == 0) }
+
+property detected: { node.iter().all(|n| !n.active) && in_flight == 0 } ~> { terminated };

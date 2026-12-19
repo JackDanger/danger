@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::diag::{Error, Result};
-use crate::lexer::{render, Kind, Token};
+use crate::lexer::{pretty, render, Kind, Token};
 
 const OPS: &[&str] = &[
     "load", "cas", "fetch_add", "fetch_sub", "fetch_or", "fetch_and", "swap", "recv", "recv_timeout", "choose",
@@ -59,9 +59,16 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                 program.ghosts.push(GhostGlobal { name, ty, init, line });
             }
             "proc" => {
-                p.expect_attrs_empty(&attrs, "proc")?;
+                let only = match render(&attrs).as_str() {
+                    "" => None,
+                    "# [ model ]" => Some(Only::Model),
+                    "# [ native ]" => Some(Only::Native),
+                    _ => return Err(Error::at(line, "a `proc` takes only `#[model]` or `#[native]`")),
+                };
                 p.bump();
-                program.procs.push(p.proc_item(line)?);
+                let mut proc = p.proc_item(line)?;
+                proc.only = only;
+                program.procs.push(proc);
             }
             "invariant" => {
                 p.bump();
@@ -226,7 +233,7 @@ impl Parser {
             let Some(t) = self.peek() else {
                 return Err(Error::at(start_line, format!("expected one of {stops:?} before end of file")));
             };
-            if depth == 0 && t.kind == Kind::Punct && stops.contains(&t.text.as_str()) {
+            if depth == 0 && t.kind != Kind::Literal && stops.contains(&t.text.as_str()) {
                 return Ok(out);
             }
             if t.kind == Kind::Punct {
@@ -274,7 +281,14 @@ impl Parser {
                 format!("expected an item (shared, ghost, proc, invariant, property, refines, or a Rust item), found `{keyword}`"),
             ));
         }
-        let name = self.tokens.get(self.at + 1).filter(|t| t.is_ident()).map(|t| t.text.clone());
+        let mut keyword_at = self.at;
+        while matches!(self.tokens[keyword_at].text.as_str(), "const" | "unsafe" | "async" | "extern")
+            && self.tokens.get(keyword_at + 1).is_some_and(|t| t.is("fn") || t.is("unsafe") || t.is("async"))
+        {
+            keyword_at += 1;
+        }
+        let keyword = self.tokens[keyword_at].text.clone();
+        let name = self.tokens.get(keyword_at + 1).filter(|t| t.is_ident()).map(|t| t.text.clone());
         let ends_at_semicolon_only = matches!(keyword.as_str(), "use" | "const" | "static" | "type");
         loop {
             if self.done() {
@@ -319,7 +333,7 @@ impl Parser {
             }
         }
         let body = self.block()?;
-        Ok(Proc { name, index, daemon, unfair, unordered, body, line })
+        Ok(Proc { name, index, daemon, unfair, unordered, only: None, body, line })
     }
 
     fn property(&mut self) -> Result<Property> {
@@ -438,7 +452,7 @@ impl Parser {
         let line = self.line();
         let start = self.at;
         let kind = self.stmt_kind()?;
-        let source = render(&self.tokens[start..self.at.min(start + 24)]);
+        let source = pretty(&self.tokens[start..self.at.min(start + 24)]);
         Ok(Stmt { line, source, kind })
     }
 

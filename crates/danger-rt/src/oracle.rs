@@ -4,6 +4,7 @@
 /// each run follows `prefix`, takes choice 0 past it, and records every choice point's arity, so
 /// `next_prefix` can enumerate the remaining paths depth-first.
 pub struct Oracle {
+    pub received_from: Option<usize>,
     prefix: Vec<usize>,
     arities: Vec<usize>,
     position: usize,
@@ -14,7 +15,7 @@ pub const STEP_FUEL: u64 = 1_000_000;
 
 impl Oracle {
     pub fn new(prefix: Vec<usize>) -> Self {
-        Oracle { prefix, arities: Vec::new(), position: 0, fuel: STEP_FUEL }
+        Oracle { received_from: None, prefix, arities: Vec::new(), position: 0, fuel: STEP_FUEL }
     }
 
     pub fn choose(&mut self, arity: usize) -> usize {

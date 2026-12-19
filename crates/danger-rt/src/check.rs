@@ -1,6 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -11,6 +11,7 @@ use crate::oracle::Oracle;
 pub enum Status {
     Ran,
     Blocked,
+    BlockedOnLock,
     Done,
 }
 
@@ -19,7 +20,8 @@ pub struct Invariant<S> {
     pub holds: Box<dyn Fn(&S) -> bool>,
 }
 
-/// `p ~> q`: whenever `p` holds, `q` holds then or later, on every weakly fair behavior.
+/// `p ~> q`: whenever `p` holds, `q` holds then or later, on every behavior that is weakly fair to
+/// each fair process.
 pub struct LeadsTo<S> {
     pub name: String,
     pub p: Box<dyn Fn(&S) -> bool>,
@@ -89,7 +91,7 @@ pub struct Options {
 
 impl Options {
     pub fn from_args() -> Self {
-        let mut options = Options { max_states: 20_000_000, check_liveness: true };
+        let mut options = Options { max_states: 50_000_000, check_liveness: true };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -104,21 +106,28 @@ impl Options {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Edge {
-    to: u32,
-    pid: u16,
+#[derive(Default)]
+struct FoldHasher(u64);
+
+impl Hasher for FoldHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0 ^ u64::from_le_bytes(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_u128(&mut self, value: u128) {
+        self.0 = (value as u64) ^ ((value >> 64) as u64);
+    }
 }
 
-const NO_PARENT: u32 = u32::MAX;
-
-struct Graph<S> {
-    states: Vec<S>,
-    index: HashMap<u128, u32>,
-    parent: Vec<(u32, u16)>,
-    edges: Vec<Vec<Edge>>,
-    enabled: Vec<u64>,
-}
+type Fingerprints = HashMap<u128, u32, BuildHasherDefault<FoldHasher>>;
 
 fn fingerprint<S: Hash>(s: &S) -> u128 {
     let mut a = std::collections::hash_map::DefaultHasher::new();
@@ -128,6 +137,34 @@ fn fingerprint<S: Hash>(s: &S) -> u128 {
     0x5au8.hash(&mut b);
     s.hash(&mut b);
     ((a.finish() as u128) << 64) | b.finish() as u128
+}
+
+/// A transition in the explored graph. `sender` is set when the step received a message from a
+/// pairwise-FIFO mailbox: receiving from a given sender is an action under strong fairness.
+#[derive(Clone, Copy)]
+struct Edge {
+    to: u32,
+    pid: u16,
+    sender: u16,
+}
+
+const NO_SENDER: u16 = u16::MAX;
+
+const ROOT: u32 = u32::MAX;
+
+/// What the explorer remembers about each distinct state: how it was first reached and its
+/// fingerprint. Counterexample states are rebuilt by replaying the steps from the initial state.
+struct Node {
+    parent: u32,
+    pid: u16,
+    fingerprint: u128,
+}
+
+struct Liveness {
+    edges: Vec<Vec<Edge>>,
+    enabled: Vec<u64>,
+    p: Vec<Vec<bool>>,
+    q: Vec<Vec<bool>>,
 }
 
 static PANIC_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
@@ -140,8 +177,7 @@ fn silence_panics() {
             .map(|s| s.to_string())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panic".to_string());
-        let place = info.location().map(|l| format!(" (generated {}:{})", l.file(), l.line())).unwrap_or_default();
-        *PANIC_MESSAGE.lock().unwrap() = Some(format!("{message}{place}"));
+        *PANIC_MESSAGE.lock().unwrap() = Some(message);
     }));
 }
 
@@ -154,327 +190,392 @@ enum Verdict {
 pub fn check<M: Model>(name: &str, options: Options) {
     silence_panics();
     let started = Instant::now();
-    let verdict = explore::<M>(name, &options);
+    let verdict = Explorer::<M>::new(name, &options).run(&options);
     let seconds = started.elapsed().as_secs_f64();
-    match verdict {
-        Verdict::Pass => {
-            println!("\nRESULT: PASS ({seconds:.2}s)");
-            std::process::exit(0)
+    let (word, code) = match verdict {
+        Verdict::Pass => ("PASS", 0),
+        Verdict::Fail => ("FAIL", 1),
+        Verdict::Incomplete => ("INCOMPLETE, the state bound was reached", 2),
+    };
+    println!("\nRESULT: {word} ({seconds:.2}s)");
+    std::process::exit(code)
+}
+
+/// Every way process `pid` can step from `state`: one successor per path through its choices.
+fn successors<M: Model>(state: &M::State, pid: usize) -> Result<(Status, Vec<(M::State, u16)>), (String, Vec<usize>)> {
+    let mut found = Vec::new();
+    let mut prefix = Vec::new();
+    loop {
+        let mut successor = state.clone();
+        let mut oracle = Oracle::new(prefix);
+        match catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle))) {
+            Err(_) => {
+                let message = PANIC_MESSAGE.lock().unwrap().take().unwrap_or_default();
+                return Err((message, oracle.choices_made().to_vec()));
+            }
+            Ok(Status::Ran) => found.push((successor, oracle.received_from.map_or(NO_SENDER, |s| s as u16))),
+            Ok(other) => return Ok((other, found)),
         }
-        Verdict::Fail => {
-            println!("\nRESULT: FAIL ({seconds:.2}s)");
-            std::process::exit(1)
-        }
-        Verdict::Incomplete => {
-            println!("\nRESULT: INCOMPLETE, the state bound was reached ({seconds:.2}s)");
-            std::process::exit(2)
+        match oracle.next_prefix() {
+            Some(next) => prefix = next,
+            None => return Ok((Status::Ran, found)),
         }
     }
 }
 
-fn explore<M: Model>(name: &str, options: &Options) -> Verdict {
-    let init = M::init();
-    let processes = M::processes(&init);
-    assert!(processes <= 64, "the prototype checker supports at most 64 processes");
-    let invariants = M::invariants();
-    let properties = if options.check_liveness { M::properties() } else { Vec::new() };
-    let refinements = M::refinements();
-    let keep_edges = !properties.is_empty();
-    println!(
-        "danger check {name}: {processes} processes, {} invariants, {} liveness properties, {} refinements",
-        invariants.len(),
-        properties.len(),
-        refinements.len()
-    );
+struct Explorer<M: Model> {
+    name: String,
+    processes: usize,
+    invariants: Vec<Invariant<M::State>>,
+    properties: Vec<LeadsTo<M::State>>,
+    refinements: Vec<Box<dyn Refinement<M::State>>>,
+    nodes: Vec<Node>,
+    seen: Fingerprints,
+    liveness: Option<Liveness>,
+}
 
-    let mut graph = Graph::<M::State> {
-        states: Vec::new(),
-        index: HashMap::new(),
-        parent: Vec::new(),
-        edges: Vec::new(),
-        enabled: Vec::new(),
-    };
-    graph.index.insert(fingerprint(&init), 0);
-    graph.states.push(init);
-    graph.parent.push((NO_PARENT, 0));
-    graph.edges.push(Vec::new());
-    graph.enabled.push(0);
-
-    if let Some(broken) = invariants.iter().find(|inv| !(inv.holds)(&graph.states[0])) {
-        println!("\nINVARIANT VIOLATED: `{}` fails in the initial state", broken.name);
-        print_trace::<M>(&graph, 0);
-        return Verdict::Fail;
-    }
-    for refinement in &refinements {
-        if let Err(why) = refinement.check_init(&graph.states[0]) {
-            println!("\nREFINEMENT VIOLATED: `{}`: {why}", refinement.name());
-            print_trace::<M>(&graph, 0);
-            return Verdict::Fail;
+impl<M: Model> Explorer<M> {
+    fn new(name: &str, options: &Options) -> Self {
+        let processes = M::processes(&M::init());
+        assert!(processes <= 64, "the prototype checker supports at most 64 processes");
+        let properties = if options.check_liveness { M::properties() } else { Vec::new() };
+        let liveness = (!properties.is_empty()).then(|| Liveness {
+            edges: Vec::new(),
+            enabled: Vec::new(),
+            p: vec![Vec::new(); properties.len()],
+            q: vec![Vec::new(); properties.len()],
+        });
+        Explorer {
+            name: name.to_string(),
+            processes,
+            invariants: M::invariants(),
+            properties,
+            refinements: M::refinements(),
+            nodes: Vec::new(),
+            seen: Fingerprints::default(),
+            liveness,
         }
     }
 
-    let mut transitions: u64 = 0;
-    let mut next = 0usize;
-    while next < graph.states.len() {
-        if graph.states.len() > options.max_states {
-            println!("stopped after {} states", graph.states.len());
-            return Verdict::Incomplete;
-        }
-        let current = next as u32;
-        next += 1;
-        let state = graph.states[current as usize].clone();
-        let mut enabled = 0u64;
-        for pid in 0..processes {
-            let mut prefix = Vec::new();
-            loop {
-                let mut successor = state.clone();
-                let mut oracle = Oracle::new(prefix);
-                let outcome = catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle)));
-                let status = match outcome {
-                    Ok(status) => status,
-                    Err(_) => {
-                        let message = PANIC_MESSAGE.lock().unwrap().take().unwrap_or_default();
-                        println!(
-                            "\nASSERTION FAILED in {} at {}: {message}",
-                            M::process_name(pid),
-                            M::location(&state, pid)
-                        );
-                        if !oracle.choices_made().is_empty() {
-                            println!("  (nondeterministic choices in the failing step: {:?})", oracle.choices_made());
-                        }
-                        print_trace::<M>(&graph, current);
-                        println!("  then {} fails in its next step from {}", M::process_name(pid), M::location(&state, pid));
-                        return Verdict::Fail;
-                    }
-                };
-                if status != Status::Ran {
-                    break;
-                }
-                enabled |= 1 << pid;
-                transitions += 1;
-                let print_and_fail = |graph: &Graph<M::State>, at: u32, headline: String| {
-                    println!("\n{headline}");
-                    print_trace::<M>(graph, at);
-                    Verdict::Fail
-                };
-                let fp = fingerprint(&successor);
-                let target = match graph.index.get(&fp) {
-                    Some(&id) => id,
-                    None => {
-                        let id = graph.states.len() as u32;
-                        graph.index.insert(fp, id);
-                        graph.states.push(successor);
-                        graph.parent.push((current, pid as u16));
-                        graph.edges.push(Vec::new());
-                        graph.enabled.push(0);
-                        let fresh = &graph.states[id as usize];
-                        if let Some(broken) = invariants.iter().find(|inv| !(inv.holds)(fresh)) {
-                            return print_and_fail(&graph, id, format!("INVARIANT VIOLATED: `{}`", broken.name));
-                        }
-                        if graph.states.len() % 500_000 == 0 {
-                            println!("  {} states, {} queued", graph.states.len(), graph.states.len() - next);
-                        }
-                        id
-                    }
-                };
-                for refinement in &refinements {
-                    if let Err(why) =
-                        refinement.check_step(&graph.states[current as usize], &graph.states[target as usize])
-                    {
-                        let headline = format!(
-                            "REFINEMENT VIOLATED: `{}`: {why}\n  (by {} stepping from {})",
-                            refinement.name(),
-                            M::process_name(pid),
-                            M::location(&state, pid)
-                        );
-                        println!("\n{headline}");
-                        print_trace::<M>(&graph, current);
-                        return Verdict::Fail;
-                    }
-                }
-                if keep_edges {
-                    graph.edges[current as usize].push(Edge { to: target, pid: pid as u16 });
-                }
-                match oracle.next_prefix() {
-                    Some(p) => prefix = p,
-                    None => break,
-                }
+    fn admit(&mut self, state: &M::State, fingerprint: u128, parent: u32, pid: usize) -> u32 {
+        let id = self.nodes.len() as u32;
+        self.seen.insert(fingerprint, id);
+        self.nodes.push(Node { parent, pid: pid as u16, fingerprint });
+        if let Some(live) = &mut self.liveness {
+            live.edges.push(Vec::new());
+            live.enabled.push(0);
+            for (k, property) in self.properties.iter().enumerate() {
+                live.p[k].push((property.p)(state));
+                live.q[k].push((property.q)(state));
             }
         }
-        graph.enabled[current as usize] = enabled;
-        if enabled == 0 {
-            let stuck: Vec<usize> =
-                (0..processes).filter(|&pid| !M::is_daemon(pid) && !M::is_done(&state, pid)).collect();
-            if !stuck.is_empty() {
-                println!("\nDEADLOCK: no process can take a step, and these have not finished:");
-                for pid in stuck {
-                    println!("  {} blocked at {}", M::process_name(pid), M::location(&state, pid));
-                }
-                print_trace::<M>(&graph, current);
+        id
+    }
+
+    fn run(mut self, options: &Options) -> Verdict {
+        let fair: Vec<String> = (0..self.processes).filter(|&p| M::is_fair(p)).map(M::process_name).collect();
+        println!(
+            "danger check {}: {} processes, {} invariants, {} liveness properties, {} refinements",
+            self.name,
+            self.processes,
+            self.invariants.len(),
+            self.properties.len(),
+            self.refinements.len()
+        );
+        if !self.properties.is_empty() {
+            println!("assuming weak fairness for: {}", fair.join(", "));
+        }
+        let init = M::init();
+        let init_fp = fingerprint(&init);
+        self.admit(&init, init_fp, ROOT, 0);
+        if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&init)) {
+            println!("\nINVARIANT VIOLATED: `{}` fails in the initial state", broken.name);
+            self.print_trace(0, None);
+            return Verdict::Fail;
+        }
+        for refinement in &self.refinements {
+            if let Err(why) = refinement.check_init(&init) {
+                println!("\nREFINEMENT VIOLATED: `{}`: {why}", refinement.name());
+                self.print_trace(0, None);
                 return Verdict::Fail;
             }
         }
-    }
-    println!(
-        "explored {} distinct states, {transitions} transitions; no invariant, assertion, deadlock or refinement violation",
-        graph.states.len()
-    );
 
-    let mut verdict = Verdict::Pass;
-    for property in &properties {
-        if !check_leads_to::<M>(&graph, property, processes) {
-            verdict = Verdict::Fail;
-        }
-    }
-    verdict
-}
-
-fn path_to_root(graph: &Graph<impl Sized>, mut at: u32) -> Vec<u32> {
-    let mut path = vec![at];
-    while graph.parent[at as usize].0 != NO_PARENT {
-        at = graph.parent[at as usize].0;
-        path.push(at);
-    }
-    path.reverse();
-    path
-}
-
-fn print_trace<M: Model>(graph: &Graph<M::State>, at: u32) {
-    let path = path_to_root(graph, at);
-    let steps: Vec<(u32, u16)> = path.windows(2).map(|w| (w[1], graph.parent[w[1] as usize].1)).collect();
-    print_behavior::<M>(graph, path[0], &steps, None);
-}
-
-fn print_behavior<M: Model>(graph: &Graph<M::State>, start: u32, steps: &[(u32, u16)], loop_from: Option<usize>) {
-    let mut previous = M::describe(&graph.states[start as usize]);
-    println!("\nCounterexample ({} steps). Initial state:", steps.len());
-    for (key, value) in &previous {
-        println!("    {key} = {value}");
-    }
-    let mut from = start;
-    for (number, &(to, pid)) in steps.iter().enumerate() {
-        if loop_from == Some(number) {
-            println!("  ---- the behavior repeats from here forever ----");
-        }
-        let pid = pid as usize;
-        println!(
-            "  {:>3}. {}  {}  ->  {}",
-            number + 1,
-            M::process_name(pid),
-            M::location(&graph.states[from as usize], pid),
-            M::location(&graph.states[to as usize], pid)
-        );
-        let current = M::describe(&graph.states[to as usize]);
-        for ((key, old), (_, new)) in previous.iter().zip(current.iter()) {
-            if old != new && !key.ends_with(".pc") {
-                println!("         {key}: {old}  ->  {new}");
+        let mut frontier: VecDeque<(u32, M::State)> = VecDeque::from([(0, init)]);
+        let mut transitions: u64 = 0;
+        while let Some((current, state)) = frontier.pop_front() {
+            if self.nodes.len() > options.max_states {
+                println!("stopped after {} states", self.nodes.len());
+                return Verdict::Incomplete;
             }
-        }
-        previous = current;
-        from = to;
-    }
-}
-
-fn check_leads_to<M: Model>(graph: &Graph<M::State>, property: &LeadsTo<M::State>, processes: usize) -> bool {
-    let count = graph.states.len();
-    let q: Vec<bool> = graph.states.iter().map(|s| (property.q)(s)).collect();
-    let mut pending_parent = vec![NO_PARENT; count];
-    let mut pending = vec![false; count];
-    let mut queue = VecDeque::new();
-    for (id, s) in graph.states.iter().enumerate() {
-        if !q[id] && (property.p)(s) {
-            pending[id] = true;
-            queue.push_back(id as u32);
-        }
-    }
-    let triggers = queue.len();
-    while let Some(at) = queue.pop_front() {
-        for edge in &graph.edges[at as usize] {
-            let to = edge.to as usize;
-            if !q[to] && !pending[to] {
-                pending[to] = true;
-                pending_parent[to] = at;
-                queue.push_back(edge.to);
+            let mut enabled = 0u64;
+            let mut waiting_on_lock = Vec::new();
+            for pid in 0..self.processes {
+                let (status, nexts) = match successors::<M>(&state, pid) {
+                    Ok(found) => found,
+                    Err((message, choices)) => {
+                        println!("\nASSERTION FAILED in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));
+                        if !choices.is_empty() {
+                            println!("  (nondeterministic choices in the failing step: {choices:?})");
+                        }
+                        self.print_trace(current, None);
+                        println!("  then {} fails in its next step", M::process_name(pid));
+                        return Verdict::Fail;
+                    }
+                };
+                if status == Status::BlockedOnLock {
+                    waiting_on_lock.push(pid);
+                }
+                if !nexts.is_empty() {
+                    enabled |= 1 << pid;
+                }
+                for (next, sender) in nexts {
+                    transitions += 1;
+                    let fp = fingerprint(&next);
+                    let target = match self.seen.get(&fp) {
+                        Some(&id) => id,
+                        None => {
+                            let id = self.admit(&next, fp, current, pid);
+                            if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&next)) {
+                                println!("\nINVARIANT VIOLATED: `{}`", broken.name);
+                                self.print_trace(id, None);
+                                return Verdict::Fail;
+                            }
+                            if self.nodes.len() % 1_000_000 == 0 {
+                                println!("  {} states, {} in the frontier", self.nodes.len(), frontier.len());
+                            }
+                            frontier.push_back((id, next.clone()));
+                            id
+                        }
+                    };
+                    for refinement in &self.refinements {
+                        if let Err(why) = refinement.check_step(&state, &next) {
+                            println!(
+                                "\nREFINEMENT VIOLATED: `{}`: {why}\n  (in the step {} takes from {})",
+                                refinement.name(),
+                                M::process_name(pid),
+                                M::location(&state, pid)
+                            );
+                            self.print_trace(current, Some((pid, fp)));
+                            return Verdict::Fail;
+                        }
+                    }
+                    if let Some(live) = &mut self.liveness {
+                        live.edges[current as usize].push(Edge { to: target, pid: pid as u16, sender });
+                    }
+                }
             }
-        }
-    }
-
-    let explain_prefix = |entry: u32| -> Vec<(u32, u16)> {
-        let mut tail = Vec::new();
-        let mut at = entry;
-        while pending_parent[at as usize] != NO_PARENT {
-            let before = pending_parent[at as usize];
-            let pid = graph.edges[before as usize].iter().find(|e| e.to == at).map_or(0, |e| e.pid);
-            tail.push((at, pid));
-            at = before;
-        }
-        tail.reverse();
-        let root_path = path_to_root(graph, at);
-        let mut steps: Vec<(u32, u16)> =
-            root_path.windows(2).map(|w| (w[1], graph.parent[w[1] as usize].1)).collect();
-        steps.extend(tail);
-        steps
-    };
-
-    for id in 0..count {
-        if pending[id] && graph.enabled[id] == 0 {
-            println!("\nLIVENESS VIOLATED: `{}`: the system halts before the goal holds", property.name);
-            let steps = explain_prefix(id as u32);
-            print_behavior::<M>(graph, 0, &steps, None);
-            println!("  (no process can move again)");
-            return false;
-        }
-    }
-
-    for component in strongly_connected(graph, &pending) {
-        let members: std::collections::HashSet<u32> = component.iter().copied().collect();
-        let mut stepped = 0u64;
-        let mut has_internal_edge = false;
-        let mut sometimes_disabled = 0u64;
-        for &s in &component {
-            sometimes_disabled |= !graph.enabled[s as usize];
-            for edge in &graph.edges[s as usize] {
-                if members.contains(&edge.to) {
-                    has_internal_edge = true;
-                    stepped |= 1 << edge.pid;
+            if let Some(live) = &mut self.liveness {
+                live.enabled[current as usize] = enabled;
+            }
+            if enabled == 0 {
+                let unfinished: Vec<usize> =
+                    (0..self.processes).filter(|&pid| !M::is_daemon(pid) && !M::is_done(&state, pid)).collect();
+                if !waiting_on_lock.is_empty() || !unfinished.is_empty() {
+                    println!("\nDEADLOCK: no process can take a step");
+                    for pid in waiting_on_lock.iter().chain(unfinished.iter().filter(|p| !waiting_on_lock.contains(p))) {
+                        println!("  {} is stuck at {}", M::process_name(*pid), M::location(&state, *pid));
+                    }
+                    self.print_trace(current, None);
+                    return Verdict::Fail;
                 }
             }
         }
-        if !has_internal_edge {
-            continue;
-        }
-        let starved = (0..processes)
-            .filter(|&pid| M::is_fair(pid) && stepped & (1 << pid) == 0 && sometimes_disabled & (1 << pid) == 0)
-            .count();
-        if starved > 0 {
-            continue;
-        }
         println!(
-            "\nLIVENESS VIOLATED: `{}`: a weakly fair behavior cycles forever without reaching the goal",
-            property.name
+            "explored {} distinct states, {transitions} transitions: no invariant, assertion, deadlock or refinement violation",
+            self.nodes.len()
         );
-        let entry = component[0];
-        let mut steps = explain_prefix(entry);
-        let loop_from = steps.len();
-        steps.extend(fair_cycle(graph, entry, &members, stepped));
-        print_behavior::<M>(graph, 0, &steps, Some(loop_from));
-        return false;
+        let mut verdict = Verdict::Pass;
+        for k in 0..self.properties.len() {
+            if !self.check_leads_to(k) {
+                verdict = Verdict::Fail;
+            }
+        }
+        verdict
     }
-    println!("liveness `{}` holds ({triggers} states where it is triggered)", property.name);
-    true
+
+    fn step_to(state: &M::State, pid: usize, target: u128) -> M::State {
+        let (_, nexts) = successors::<M>(state, pid).unwrap_or_else(|_| panic!("replay diverged"));
+        nexts.into_iter().map(|(s, _)| s).find(|s| fingerprint(s) == target).expect("replay diverged: the model is not deterministic")
+    }
+
+    fn path_from_root(&self, mut at: u32) -> Vec<(usize, u128)> {
+        let mut steps = Vec::new();
+        while self.nodes[at as usize].parent != ROOT {
+            let node = &self.nodes[at as usize];
+            steps.push((node.pid as usize, node.fingerprint));
+            at = node.parent;
+        }
+        steps.reverse();
+        steps
+    }
+
+    fn print_trace(&self, at: u32, extra: Option<(usize, u128)>) {
+        let mut steps = self.path_from_root(at);
+        steps.extend(extra);
+        self.print_behavior(&steps, None);
+    }
+
+    fn print_behavior(&self, steps: &[(usize, u128)], loop_from: Option<usize>) {
+        let mut state = M::init();
+        let mut previous = M::describe(&state);
+        println!("\nCounterexample, {} steps. Initial state:", steps.len());
+        for (key, value) in &previous {
+            println!("    {key} = {value}");
+        }
+        for (number, &(pid, target)) in steps.iter().enumerate() {
+            if loop_from == Some(number) {
+                println!("  ---- from here the behavior repeats forever ----");
+            }
+            let next = Self::step_to(&state, pid, target);
+            println!(
+                "  {:>3}. {:<14} {}\n         {:<14} -> {}",
+                number + 1,
+                M::process_name(pid),
+                M::location(&state, pid),
+                "",
+                M::location(&next, pid)
+            );
+            let current = M::describe(&next);
+            for ((key, old), (_, new)) in previous.iter().zip(current.iter()) {
+                if old != new && !key.ends_with(".pc") {
+                    println!("         {key}: {old} -> {new}");
+                }
+            }
+            previous = current;
+            state = next;
+        }
+    }
+
+    fn check_leads_to(&self, k: usize) -> bool {
+        let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
+        let name = &self.properties[k].name;
+        let (p, q) = (&live.p[k], &live.q[k]);
+        let count = self.nodes.len();
+        let mut reached_from = vec![ROOT; count];
+        let mut pending = vec![false; count];
+        let mut queue = VecDeque::new();
+        for id in 0..count {
+            if p[id] && !q[id] {
+                pending[id] = true;
+                queue.push_back(id as u32);
+            }
+        }
+        let triggers = queue.len();
+        while let Some(at) = queue.pop_front() {
+            for edge in &live.edges[at as usize] {
+                let to = edge.to as usize;
+                if !q[to] && !pending[to] {
+                    pending[to] = true;
+                    reached_from[to] = at;
+                    queue.push_back(edge.to);
+                }
+            }
+        }
+        let prefix_to = |entry: u32| -> Vec<(usize, u128)> {
+            let mut tail = Vec::new();
+            let mut at = entry;
+            while reached_from[at as usize] != ROOT {
+                let before = reached_from[at as usize];
+                let pid = live.edges[before as usize].iter().find(|e| e.to == at).map_or(0, |e| e.pid as usize);
+                tail.push((pid, self.nodes[at as usize].fingerprint));
+                at = before;
+            }
+            tail.reverse();
+            let mut steps = self.path_from_root(at);
+            steps.extend(tail);
+            steps
+        };
+
+        for id in 0..count {
+            if pending[id] && live.enabled[id] == 0 {
+                println!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
+                self.print_behavior(&prefix_to(id as u32), None);
+                println!("  (no process can move again)");
+                return false;
+            }
+        }
+        if let Some((component, members)) = self.fair_component(&pending) {
+            println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior cycles forever without reaching the goal");
+            let entry = component[0];
+            let mut steps = prefix_to(entry);
+            let loop_from = steps.len();
+            for (to, pid) in fair_cycle(&live.edges, entry, &members) {
+                steps.push((pid as usize, self.nodes[to as usize].fingerprint));
+            }
+            self.print_behavior(&steps, Some(loop_from));
+            return false;
+        }
+        println!("liveness `{name}` holds (triggered in {triggers} states)");
+        true
+    }
 }
 
-fn fair_cycle(graph: &Graph<impl Sized>, entry: u32, members: &std::collections::HashSet<u32>, stepped: u64) -> Vec<(u32, u16)> {
-    let shortest = |from: u32, goal: &dyn Fn(u32, Edge) -> bool| -> Vec<(u32, u16)> {
+impl<M: Model> Explorer<M> {
+    /// Finds a strongly connected set of `inside` states that a fair behavior can stay in forever:
+    /// weak fairness for each fair process, and strong fairness for receiving from each sender.
+    /// Streett-style: a component that starves some receive action loses the states where that
+    /// action is enabled, and what remains is searched again.
+    fn fair_component(&self, inside: &[bool]) -> Option<(Vec<u32>, HashSet<u32>)> {
+        let live = self.liveness.as_ref()?;
+        for component in strongly_connected(&live.edges, inside) {
+            let members: HashSet<u32> = component.iter().copied().collect();
+            let mut stepped = 0u64;
+            let mut sometimes_disabled = 0u64;
+            let mut taken: HashSet<(u16, u16)> = HashSet::new();
+            let mut offered: HashSet<(u16, u16)> = HashSet::new();
+            for &s in &component {
+                sometimes_disabled |= !live.enabled[s as usize];
+                for edge in &live.edges[s as usize] {
+                    if edge.sender != NO_SENDER {
+                        offered.insert((edge.pid, edge.sender));
+                    }
+                    if members.contains(&edge.to) {
+                        stepped |= 1 << edge.pid;
+                        if edge.sender != NO_SENDER {
+                            taken.insert((edge.pid, edge.sender));
+                        }
+                    }
+                }
+            }
+            if stepped == 0 {
+                continue;
+            }
+            let weakly_unfair = (0..self.processes)
+                .any(|pid| M::is_fair(pid) && stepped & (1 << pid) == 0 && sometimes_disabled & (1 << pid) == 0);
+            if weakly_unfair {
+                continue;
+            }
+            let starved: HashSet<(u16, u16)> = offered.difference(&taken).copied().collect();
+            if starved.is_empty() {
+                return Some((component, members));
+            }
+            let mut rest = vec![false; inside.len()];
+            for &s in &component {
+                let offers_starved = live.edges[s as usize]
+                    .iter()
+                    .any(|e| e.sender != NO_SENDER && starved.contains(&(e.pid, e.sender)));
+                rest[s as usize] = !offers_starved;
+            }
+            if let Some(found) = self.fair_component(&rest) {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
+fn fair_cycle(edges: &[Vec<Edge>], entry: u32, members: &HashSet<u32>) -> Vec<(u32, u16)> {
+    let shortest = |from: u32, goal: &dyn Fn(Edge) -> bool| -> Vec<(u32, u16)> {
         let mut parent: HashMap<u32, (u32, u16)> = HashMap::new();
         let mut queue = VecDeque::from([from]);
-        let mut seen = std::collections::HashSet::from([from]);
+        let mut seen = HashSet::from([from]);
         while let Some(at) = queue.pop_front() {
-            for &edge in &graph.edges[at as usize] {
+            for &edge in &edges[at as usize] {
                 if !members.contains(&edge.to) {
                     continue;
                 }
-                if goal(at, edge) {
+                if goal(edge) {
                     let mut path = vec![(edge.to, edge.pid)];
                     let mut cursor = at;
                     while cursor != from {
@@ -493,25 +594,29 @@ fn fair_cycle(graph: &Graph<impl Sized>, entry: u32, members: &std::collections:
         }
         Vec::new()
     };
+    let mut labels: Vec<(u16, u16)> = members
+        .iter()
+        .flat_map(|&s| edges[s as usize].iter().filter(|e| members.contains(&e.to)).map(|e| (e.pid, e.sender)))
+        .collect();
+    labels.sort();
+    labels.dedup();
     let mut cycle = Vec::new();
     let mut at = entry;
-    for pid in 0..64u16 {
-        if stepped & (1 << pid) != 0 {
-            let leg = shortest(at, &|_, e: Edge| e.pid == pid);
-            if let Some(&(end, _)) = leg.last() {
-                at = end;
-            }
-            cycle.extend(leg);
+    for (pid, sender) in labels {
+        let leg = shortest(at, &|e: Edge| e.pid == pid && e.sender == sender);
+        if let Some(&(end, _)) = leg.last() {
+            at = end;
         }
+        cycle.extend(leg);
     }
-    if at != entry || cycle.is_empty() {
-        cycle.extend(shortest(at, &|_, e: Edge| e.to == entry));
+    if at != entry {
+        cycle.extend(shortest(at, &|e: Edge| e.to == entry));
     }
     cycle
 }
 
-fn strongly_connected(graph: &Graph<impl Sized>, inside: &[bool]) -> Vec<Vec<u32>> {
-    let count = graph.states.len();
+fn strongly_connected(edges: &[Vec<Edge>], inside: &[bool]) -> Vec<Vec<u32>> {
+    let count = edges.len();
     let mut index = vec![u32::MAX; count];
     let mut low = vec![0u32; count];
     let mut on_stack = vec![false; count];
@@ -529,9 +634,9 @@ fn strongly_connected(graph: &Graph<impl Sized>, inside: &[bool]) -> Vec<Vec<u32
         stack.push(root as u32);
         on_stack[root] = true;
         while let Some(&mut (v, ref mut next_edge)) = work.last_mut() {
-            let edges = &graph.edges[v as usize];
-            if *next_edge < edges.len() {
-                let w = edges[*next_edge].to as usize;
+            let out = &edges[v as usize];
+            if *next_edge < out.len() {
+                let w = out[*next_edge].to as usize;
                 *next_edge += 1;
                 if !inside[w] {
                     continue;

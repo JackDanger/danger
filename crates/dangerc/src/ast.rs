@@ -8,7 +8,7 @@ pub enum Only {
     Native,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Program {
     pub rust_items: Vec<RustItem>,
     pub shared: Vec<Shared>,
@@ -19,7 +19,17 @@ pub struct Program {
     pub refinements: Vec<Refines>,
 }
 
-#[derive(Debug)]
+impl Program {
+    /// The program as one build sees it: items and processes marked for the other build are gone.
+    pub fn for_build(&self, build: Only) -> Program {
+        let mut program = self.clone();
+        program.rust_items.retain(|i| i.only.is_none_or(|only| only == build));
+        program.procs.retain(|p| p.only.is_none_or(|only| only == build));
+        program
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct RustItem {
     pub attrs: Tokens,
     pub body: Tokens,
@@ -35,7 +45,7 @@ pub enum SharedKind {
     Mutex { inner: Tokens },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Shared {
     pub name: String,
     pub ty: Tokens,
@@ -44,7 +54,7 @@ pub struct Shared {
     pub line: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GhostGlobal {
     pub name: String,
     pub ty: Tokens,
@@ -52,37 +62,38 @@ pub struct GhostGlobal {
     pub line: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Proc {
     pub name: String,
     pub index: Option<(String, Tokens, Tokens)>,
     pub daemon: bool,
     pub unfair: bool,
     pub unordered: bool,
+    pub only: Option<Only>,
     pub body: Vec<Stmt>,
     pub line: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Invariant {
     pub name: String,
     pub expr: Tokens,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Temporal {
     LeadsTo { p: Tokens, q: Tokens },
     AlwaysEventually { p: Tokens },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Property {
     pub name: String,
     pub forall: Option<(String, Tokens)>,
     pub formula: Temporal,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Refines {
     pub name: String,
     pub abstract_type: Tokens,

@@ -32,16 +32,15 @@ struct Lowerer<'a> {
     blocks: Vec<Block>,
     locks: Vec<String>,
     loops: Vec<(usize, usize)>,
-    unordered: bool,
 }
 
-pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], name: &str) -> Result<String> {
+pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], name: &str, fine: bool) -> Result<String> {
     let mut out = String::from(gen::LINT_ALLOWS);
     out.push_str("use danger_rt::{Invariant, LeadsTo, Refinement, RefinementOf, Status};\n");
     out.push_str("macro_rules! log { ($($t:tt)*) => {} }\n\n");
     out.push_str(&gen::rust_items(program, Only::Model));
     out.push_str(&gen::pid_module(program));
-    writeln!(out, "const DONE: u32 = {DONE};\n").unwrap();
+    writeln!(out, "const DONE: u32 = {DONE};\nconst FINE: bool = {fine};\n").unwrap();
 
     out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct Globals {\n");
     for s in &program.shared {
@@ -66,6 +65,12 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], name: 
         writeln!(out, "            {}: {},", g.name, render(&g.init)).unwrap();
     }
     out.push_str("        }\n    }\n}\n\n");
+
+    out.push_str("fn __unlock(g: &mut Globals, lock: usize) {\n    match lock {\n");
+    for (k, name) in symbols.mutexes.keys().enumerate() {
+        writeln!(out, "        {k} => g.{name}__owner = None,").unwrap();
+    }
+    out.push_str("        _ => unreachable!(),\n    }\n}\n\n");
 
     out.push_str("fn __unordered(pid: usize) -> bool {\n");
     for proc in &program.procs {
@@ -107,14 +112,18 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], name: 
 }
 
 fn process(proc: &Proc, info: &ProcInfo, symbols: &Symbols) -> Result<String> {
-    let mut lowerer = Lowerer { symbols, blocks: Vec::new(), locks: Vec::new(), loops: Vec::new(), unordered: proc.unordered };
+    let mut lowerer = Lowerer { symbols, blocks: Vec::new(), locks: Vec::new(), loops: Vec::new() };
     let entry = lowerer.new_block(proc.line, "start".into(), true);
     let end = lowerer.lower(&proc.body, entry)?;
     lowerer.blocks[end].term = Term::Done;
 
     let n = &proc.name;
     let mut out = String::new();
-    writeln!(out, "#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]\npub struct {n}Locals {{\n    pub pc: u32,").unwrap();
+    writeln!(
+        out,
+        "#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]\npub struct {n}Locals {{\n    pub pc: u32,\n    pub __pending: Vec<danger_rt::Pending<Msg>>,"
+    )
+    .unwrap();
     for h in &info.hoisted {
         writeln!(out, "    pub {}: {},", h.name, h.ty).unwrap();
     }
@@ -151,6 +160,9 @@ fn process(proc: &Proc, info: &ProcInfo, symbols: &Symbols) -> Result<String> {
         "fn step_{n}(L: &mut {n}Locals, __g: &mut Globals, __net: &mut danger_rt::Net<Msg>, me: usize, __o: &mut danger_rt::Oracle) -> Status {{"
     )
     .unwrap();
+    out.push_str(
+        "    if !L.__pending.is_empty() {\n        match L.__pending.remove(0) {\n            danger_rt::Pending::Send(to, message) => __net.send(to, me, message, __unordered(to)),\n            danger_rt::Pending::Unlock(lock) => __unlock(__g, lock),\n        }\n        return Status::Ran;\n    }\n",
+    );
     out.push_str("    if L.pc == DONE { return Status::Done; }\n    let mut __pc = L.pc;\n");
     for h in &info.hoisted {
         writeln!(out, "    let mut {0}: {1} = std::mem::take(&mut L.{0});", h.name, h.ty).unwrap();
@@ -253,8 +265,8 @@ impl Lowerer<'_> {
                     place_model(p)
                 )
             }
-            Op::Recv => format!("__net.receive(me, {}, __o)", self.unordered),
-            Op::RecvTimeout => format!("__net.receive_or_timeout(me, {}, __o)", self.unordered),
+            Op::Recv => "__net.receive(me, __o)".to_string(),
+            Op::RecvTimeout => "__net.receive_or_timeout(me, __o)".to_string(),
             Op::Choose(range) => format!("__o.choose_range({})", render(range)),
         }
     }
@@ -297,13 +309,16 @@ impl Lowerer<'_> {
                 }
                 StmtKind::Lock { name, body } => {
                     let head = format!(
-                        "if __g.{name}__owner.is_some() {{ break 'run Status::Blocked; }} __g.{name}__owner = Some(me);"
+                        "if __g.{name}__owner.is_some() {{ break 'run Status::BlockedOnLock; }} __g.{name}__owner = Some(me);"
                     );
                     self.locks.push(name.clone());
                     let acquired = self.boundary(cur, s, head);
                     let last = self.lower(body, acquired)?;
                     self.locks.pop();
-                    self.blocks[last].code.push(format!("__g.{name}__owner = None;"));
+                    let index = self.symbols.mutexes.keys().position(|m| m == name).expect("sema checked the lock");
+                    self.blocks[last]
+                        .code
+                        .push(format!("if FINE {{ L.__pending.push(danger_rt::Pending::Unlock({index})); }} else {{ __g.{name}__owner = None; }}"));
                     cur = last;
                 }
                 StmtKind::If { cond, then, otherwise } => {
@@ -432,7 +447,7 @@ impl Lowerer<'_> {
             StmtKind::Assign { name, op } => format!("{name} = {};", self.op_expr(op)),
             StmtKind::OpStmt(op) => format!("let _ = {};", self.op_expr(op)),
             StmtKind::Send { lossy, dest, message } => {
-                let deliver = "__net.send(__to, __message, __unordered(__to));";
+                let deliver = "if FINE { L.__pending.push(danger_rt::Pending::Send(__to, __message)); } else { __net.send(__to, me, __message, __unordered(__to)); }";
                 let deliver = if *lossy { format!("if __o.choose(2) == 0 {{ {deliver} }}") } else { deliver.to_string() };
                 format!("{{ let __to: usize = {}; let __message: Msg = {}; {deliver} }}", render(dest), render(message))
             }
@@ -521,7 +536,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo]) -> Strin
     out.push_str("    }\n\n    fn is_fair(pid: usize) -> bool {\n");
     out.push_str(&dispatch(&|p| format!("return {};", !p.unfair)));
     out.push_str("    }\n\n    fn is_done(s: &State, pid: usize) -> bool {\n");
-    out.push_str(&dispatch(&|p| format!("return s.{}[k].pc == DONE;", p.name)));
+    out.push_str(&dispatch(&|p| format!("return s.{0}[k].pc == DONE && s.{0}[k].__pending.is_empty();", p.name)));
     out.push_str("    }\n\n    fn location(s: &State, pid: usize) -> String {\n");
     out.push_str(&dispatch(&|p| format!("return location_{0}(s.{0}[k].pc).to_string();", p.name)));
     out.push_str("    }\n\n    fn step(s: &mut State, pid: usize, o: &mut danger_rt::Oracle) -> Status {\n");
@@ -553,6 +568,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo]) -> Strin
         };
         writeln!(out, "            let who = {prefix};").unwrap();
         writeln!(out, "            d.push((format!(\"{{who}}.pc\"), location_{}(l.pc).to_string()));", proc.name).unwrap();
+        out.push_str("            if FINE { d.push((format!(\"{who} pending\"), format!(\"{:?}\", l.__pending))); }\n");
         for h in &info.hoisted {
             if h.name.starts_with("__") || proc.index.as_ref().is_some_and(|(v, _, _)| *v == h.name) {
                 continue;
@@ -563,7 +579,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo]) -> Strin
         out.push_str("        }\n");
     }
     if symbols.message_type_declared {
-        out.push_str("        for (p, b) in s.net.boxes.iter().enumerate() { d.push((format!(\"mailbox of {}\", Self::process_name(p)), format!(\"{:?}\", b))); }\n");
+        out.push_str("        for p in 0..s.net.boxes.len() { d.push((format!(\"mailbox of {}\", Self::process_name(p)), format!(\"{:?}\", s.net.messages(p)))); }\n");
     }
     out.push_str("        d\n    }\n\n");
 
