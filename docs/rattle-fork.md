@@ -63,6 +63,27 @@ The fork's CI must run on that host, since nothing smaller can run the gate.
    - `rattle check` and `rattle test` are separate driver commands, and their work is queries,
      so an unchanged item is not re-lowered.
 
+## What Rust has that the fork gives up
+
+Rattle's [GUIDE](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md#what-is-missing)
+lists what it lacks. Each gap that matters to Danger, and what the fork does about it:
+
+| Rust has | Rattle | Danger on the fork |
+|---|---|---|
+| Speed from LLVM's optimizer | Its own O3 code generator; generics may run through witness tables unless specialized | Unmeasured. F2's gate compares against rustc, and a miss sends the native build to the LLVM fallback in [roadmap.md](roadmap.md) for release builds. |
+| Many targets (AArch64, macOS, Windows, embedded) | x86-64 Linux only | Inherited. ARM is where weak memory orderings cost the most, so adding it is also when `Relaxed` and acquire/release become worth modeling. |
+| `Relaxed` atomics | Strengthened to acquire/release | No loss today: Danger's shared operations are SeqCst. On x86-64 only SeqCst stores cost more than release stores (an `xchg`). |
+| Unwinding, `catch_unwind`, destructors on panic | Panics abort | Matches Danger's model, where a panic is an assertion failure and ends the run. |
+| Run-time overflow and bounds checks | Proof obligations in plain Rattle; run-time checks in the Rust dialect | Process bodies are written in the Rust dialect until Danger's steps carry contracts. |
+| Compile-time errors for types that are too large or recursive | Some abort at run time in generic code | Inherited. The checker reports such an abort as an assertion failure, but only within the model's bounds. |
+| crates.io, Cargo, build scripts, procedural macros | None | Inherited. A Danger program can use only Rattle's standard library and what is vendored as source. |
+| `static mut`, `union`, `repr(packed)`, `asm!`, `include_bytes!` | Missing | Inherited. Danger's `shared` state never needed `static mut`. |
+| Line tables and unwind tables for debuggers and profilers | Function names only | Inherited, so a native-side failure has no source line. The model side is unaffected: its traces name source lines. |
+| Maintenance, tooling, community | A research preview, unmaintained | The fork carries Rattle alone. Keeping the back ends byte-identical keeps upstream fixes mergeable if any arrive. |
+
+The prototype, which emits Rust, has every row's Rust column. The fork trades those for Rattle's
+compile speed, its proofs and its more permissive borrow checker.
+
 ## Open decisions
 
 These need answers before F1, because they shape the grammar.
@@ -135,7 +156,10 @@ These need answers before F1, because they shape the grammar.
   rustc.
 - **Gate:**
   - `rattle run` on every example gives the native output the prototype gives.
-  - The MPMC queue benchmark matches hand-written Rattle.
+  - The MPMC queue benchmark, built at O3, is within 10% of the hand-written Rust in
+    `bench/mpmc_handwritten.rs` built by rustc with `-O`. Rattle has its own optimizer, not
+    LLVM's, so this gate measures the requirement that Danger run as fast as Rust; matching
+    hand-written Rattle would not.
 
 ### F3: the explorer
 
