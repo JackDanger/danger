@@ -1,0 +1,117 @@
+# Danger
+
+Danger is a design for a Rust-like systems language whose specification includes the formal
+modeling of **TLA+** (state machines, invariants, temporal logic, fairness, refinement) and the **P
+language** (communicating state machines, message passing, systematic exploration of the real
+implementation). Its other goals are Rust's compile-time guarantees, Rust's runtime performance,
+and the compile speed of Anthropic's [Rattle](https://github.com/anthropics/rattle).
+
+**The program you ship is the model you checked.** Every Danger program has two meanings defined
+together in the spec: what the binary does on real threads, and a TLA+-style transition system
+derived from the same code. `danger check` explores the second one. There is no separate `.tla`
+file to drift out of date and no hand-written P harness.
+
+This repository holds:
+
+| | |
+|---|---|
+| [DESIGN.md](DESIGN.md) | The language design. Section 2 gives the step semantics, the mover table and the reduction theorem, section 3 the language layers, section 6 the compile-time architecture. |
+| [docs/design-review.md](docs/design-review.md) | A critical review of design v1 by Claude Fable 5.2. It found real soundness bugs, and the design and the prototype were both changed to fix them. |
+| [PROTOTYPE.md](PROTOTYPE.md) | The language reference for the working prototype. |
+| `crates/dangerc` | The prototype compiler (the `danger` command). |
+| `crates/danger-rt` | The native runtime and the model checker. |
+| `examples/` | Four hard concurrent programs, each with bugs injected behind `--feature` flags. |
+
+## What the prototype is, honestly
+
+`dangerc` implements the modeling half of the design for real. It parses `.dg` files and enforces
+Danger's own static rules:
+
+* shared state only through atomic operations or a lock;
+* no ghost-to-real information flow;
+* typed state that lives across interleaving points.
+
+From each program it emits two Rust programs:
+
+* **native**: every process becomes an ordinary function on an OS thread. Atomics are `std` atomics,
+  locks are `std` mutexes, and ghost code is erased.
+* **model**: every process becomes a resumable state machine. Step boundaries are placed by the
+  Lipton mover rule. The explorer in `danger-rt` checks the result exhaustively.
+
+`rustc` type-checks and borrow-checks both, so the memory-safety guarantees are Rust's own, not
+an imitation. What the prototype does **not** have is Danger's own compiler back end. The
+design's compile-speed architecture (section 6: Swift-style polymorphic generics in debug,
+function-granularity incremental queries, a copy-and-patch back end, the modeling firewall) is a
+design, not something built here. Measured today: the Danger front end takes 0.1–0.3 ms per
+example, and rustc then takes 0.2–0.6 s.
+
+## The four programs
+
+Every row below is checked by `scripts/verify.sh`. It runs each variant in the default atomicity
+and again with `--fine`, where every send and unlock is its own transition, and both modes must
+give the expected verdict. That agreement is the prototype's empirical check that its reduction
+is sound.
+
+| Program | What is checked | Correct version | Injected bug: what the checker finds |
+|---|---|---|---|
+| [mpmc_queue.dg](examples/mpmc_queue.dg): Vyukov's bounded MPMC queue, the algorithm under crossbeam's `ArrayQueue` | Linearizability with ghost state: no item lost, duplicated or torn; per-producer FIFO; "empty" only when no completed enqueue is pending | **Original Vyukov fails.** In 12 steps: producer 0 claims slot 0, producer 1 claims and publishes slot 1, then `try_dequeue` reports empty although producer 1's enqueue has returned. Crossbeam's fix passes over 34,810 states, including the liveness property `consumer_finishes`. | `publish_first`: storing the sequence number before the item gives a torn read in 10 steps |
+| [paxos.dg](examples/paxos.dg): single-decree Paxos with 3 acceptors and 2 proposers. Proposers time out at any moment and retry at higher ballots; links interleave arbitrarily. | `agreement` invariant, plus **refinement to TLA+'s `Consensus` spec**, checked on every transition | Passes over **15,141,015 states and 77.6M transitions** (140 s) | `own_value` (ignore the promises' values): 16 steps. `first_promise` (adopt the first promised value, not the highest-ballot one): 25 steps, found in 34 s. In that trace 100 is accepted by one acceptor at ballot 1, 101 is chosen at ballot 2, and the retry at ballot 3 hears about 100 first and gets it chosen as well. |
+| [termination.dg](examples/termination.dg): Safra's termination detection (Dijkstra, EWD998) on a 3-node ring, with work messages and a budget in shared memory | Safety (`no_false_alarm`) and **liveness** (`detected`: quiescence leads to announcement) | Both hold, over 216,638 states | `no_blacken`: false alarm in 17 steps. `no_counters`: false alarm in 12 steps. `never_whiten`: liveness fails, shown as a lasso in which the token circles forever. |
+| [epoch_reclamation.dg](examples/epoch_reclamation.dg): epoch-based memory reclamation (crossbeam-epoch's scheme), modeled at the `unsafe` level | No use after free: a ghost generation counter per slot catches any reader that touches a slot after it was freed or reused | Passes, with liveness, over 247,175 states | `lag_one`: free one epoch early, 19 steps. `load_before_pin`: read `head` before announcing the pin, 27 steps. `skip_stale`: advance past a stale pin, 27 steps. |
+
+Run any of them:
+
+```
+./danger check examples/paxos.dg --feature first_promise
+./danger check examples/mpmc_queue.dg --feature crossbeam_fix
+./danger run   examples/epoch_reclamation.dg
+scripts/verify.sh            # all variants, both atomicity modes (Paxos's full pass takes a few minutes)
+```
+
+### Why these would be hard anywhere else
+
+* **Tests and fuzzing** rarely hit bugs like these, because each needs one specific interleaving
+  among millions. The Paxos `first_promise` bug needs three ballots, a value accepted by a single
+  acceptor, a promise order and a timeout, all lined up. Exhaustive search finds a shortest trace.
+* **TLA+** would find them in a hand-written spec of the algorithm, not in the code. Danger's model
+  *is* the code: the `native` binary and the checked model come from the same source, and `rustc`
+  checks both.
+* **loom** explores real Rust code too, but it cannot do liveness, refinement mappings or message
+  passing. It also has to split at every atomic access, because Rust code can't prove which
+  accesses are shared. Danger's type rules guarantee that shared state is reachable only through
+  modeled operations, which is what justifies merging local code into larger steps.
+* **P** checks message passing but has no shared memory, no refinement mappings and no
+  borrow checker. The termination example mixes both kinds of concurrency: messages carry the
+  work, and an atomic budget in shared memory bounds it.
+* **Liveness** needed both fairness kinds. The first liveness run of the correct Safra algorithm
+  reported a violation: node 0 kept taking the token while a work message sat behind it forever.
+  Weak fairness per process allows that. The checker now treats receiving from each sender as
+  strongly fair, as a real FIFO network is, and the correct algorithm passes.
+
+## Native performance
+
+Danger's native output is the code a person would write: straight-line Rust over `std` atomics,
+with ghost state erased. [bench/mpmc_handwritten.rs](bench/mpmc_handwritten.rs) is the same queue
+written by hand. It runs 2 producers and 1 consumer moving 4M items with SeqCst, 5 runs each on
+this machine:
+
+| | runs (ms) |
+|---|---|
+| hand-written Rust | 527, 552, 562, 596, 614 |
+| Danger native | 555, 573, 606, 617, 618 |
+
+The two are indistinguishable within noise. The prototype is SeqCst-only. The design's position
+on weaker orderings is in DESIGN.md section 2.8.
+
+## How the design changed under review
+
+Claude Fable reviewed design v1 critically and found, among other things:
+
+* **Folding a `send` into the preceding step is unsound** when each receiver has a single FIFO
+  mailbox, because two senders' messages to the same queue don't commute. The prototype now
+  models mailboxes as FIFO per sender (where a send is a left mover) and has `--fine` mode.
+* **`R* N? L*` steps can hide lock-order deadlocks.** A blocking operation must begin its step.
+* **Observers** (`try_lock` and similar) destroy mover-ness, and silently treating `Relaxed`
+  atomics as SeqCst is unsound. Neither is in v1.
+
+The full ranked list, with open questions, is in [docs/design-review.md](docs/design-review.md).

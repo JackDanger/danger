@@ -663,11 +663,20 @@ semantics without claiming Danger's compile speed. Per program it emits two Rust
   traces.
 
 The prototype covers a subset: SC atomics, mutexes, mailboxes, `choose`, ghost state, invariants,
-`leads_to` and refinement. Where it implements a feature, §2–§3 are normative for it; in particular
-blocking-first (§2.3), the classification of `send` by mailbox discipline (§2.4, §3.5), anchored
-shared ghost and visibility (§2.5, §3.3), and explicit fairness (§3.7). A `fine` atomicity mode is the
-prototype's own check that its step placement is sound: both modes must give the same verdict on
-every example.
+`leads_to` and refinement. Where it implements a feature, §2–§3 are normative for it. Where it
+diverges, the divergence is deliberate and reported:
+
+* Mailboxes default to the `pairwise` discipline (per-sender FIFO), so a `send` is a left mover;
+  `unordered` mailboxes are `bag`s. There is no exact `fifo` discipline yet.
+* Fairness is not declared per action (§3.7). Every process is weakly fair unless marked `unfair`,
+  receiving from each sender is strongly fair, and each run prints the assumption. Liveness
+  checking is Streett-style SCC decomposition over the explored graph.
+* Predicates cannot read mailboxes, which satisfies the visibility rule (§2.5) by exclusion.
+  Anchoring shared ghost writes (§3.3) is not enforced yet.
+* `--fine` atomicity defers every send and unlock to its own transition, taken by the same
+  process before its next step. That is exactly the semantics in which they are not folded into
+  the preceding step. `scripts/verify.sh` requires both modes to give the same verdict on every
+  example variant, which is the prototype's empirical check that its step placement is sound.
 
 See `PROTOTYPE.md` for the prototype's syntax and `examples/` for programs where the checker
 finds bugs that are very hard to find any other way. `docs/design-review.md` records the review that

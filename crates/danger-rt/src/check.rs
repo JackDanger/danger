@@ -122,21 +122,19 @@ impl Hasher for FoldHasher {
         }
     }
 
-    fn write_u128(&mut self, value: u128) {
-        self.0 = (value as u64) ^ ((value >> 64) as u64);
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
     }
 }
 
-type Fingerprints = HashMap<u128, u32, BuildHasherDefault<FoldHasher>>;
+type Fingerprints = HashMap<u64, u32, BuildHasherDefault<FoldHasher>>;
 
-fn fingerprint<S: Hash>(s: &S) -> u128 {
-    let mut a = std::collections::hash_map::DefaultHasher::new();
-    0xd4u8.hash(&mut a);
-    s.hash(&mut a);
-    let mut b = std::collections::hash_map::DefaultHasher::new();
-    0x5au8.hash(&mut b);
-    s.hash(&mut b);
-    ((a.finish() as u128) << 64) | b.finish() as u128
+/// A 64-bit fingerprint, as in TLC: with n distinct states the chance that two collide (and one
+/// is wrongly treated as already explored) is about n²/2⁶⁵, around 1e-4 at fifty million states.
+fn fingerprint<S: Hash>(s: &S) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// A transition in the explored graph. `sender` is set when the step received a message from a
@@ -152,12 +150,11 @@ const NO_SENDER: u16 = u16::MAX;
 
 const ROOT: u32 = u32::MAX;
 
-/// What the explorer remembers about each distinct state: how it was first reached and its
-/// fingerprint. Counterexample states are rebuilt by replaying the steps from the initial state.
+/// What the explorer remembers about each distinct state besides its fingerprint: how it was first
+/// reached. Counterexample states are rebuilt by replaying the steps from the initial state.
 struct Node {
     parent: u32,
     pid: u16,
-    fingerprint: u128,
 }
 
 struct Liveness {
@@ -201,8 +198,18 @@ pub fn check<M: Model>(name: &str, options: Options) {
     std::process::exit(code)
 }
 
+/// A step that panicked: the message and the nondeterministic choices that led to it.
+struct StepPanic {
+    message: String,
+    choices: Vec<usize>,
+}
+
+/// How a process's step attempt ended, and the successor states (with the sender each received
+/// from) along every path through its choices.
+type Successors<S> = Result<(Status, Vec<(S, u16)>), StepPanic>;
+
 /// Every way process `pid` can step from `state`: one successor per path through its choices.
-fn successors<M: Model>(state: &M::State, pid: usize) -> Result<(Status, Vec<(M::State, u16)>), (String, Vec<usize>)> {
+fn successors<M: Model>(state: &M::State, pid: usize) -> Successors<M::State> {
     let mut found = Vec::new();
     let mut prefix = Vec::new();
     loop {
@@ -211,7 +218,7 @@ fn successors<M: Model>(state: &M::State, pid: usize) -> Result<(Status, Vec<(M:
         match catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle))) {
             Err(_) => {
                 let message = PANIC_MESSAGE.lock().unwrap().take().unwrap_or_default();
-                return Err((message, oracle.choices_made().to_vec()));
+                return Err(StepPanic { message, choices: oracle.choices_made().to_vec() });
             }
             Ok(Status::Ran) => found.push((successor, oracle.received_from.map_or(NO_SENDER, |s| s as u16))),
             Ok(other) => return Ok((other, found)),
@@ -257,10 +264,10 @@ impl<M: Model> Explorer<M> {
         }
     }
 
-    fn admit(&mut self, state: &M::State, fingerprint: u128, parent: u32, pid: usize) -> u32 {
+    fn admit(&mut self, state: &M::State, fingerprint: u64, parent: u32, pid: usize) -> u32 {
         let id = self.nodes.len() as u32;
         self.seen.insert(fingerprint, id);
-        self.nodes.push(Node { parent, pid: pid as u16, fingerprint });
+        self.nodes.push(Node { parent, pid: pid as u16 });
         if let Some(live) = &mut self.liveness {
             live.edges.push(Vec::new());
             live.enabled.push(0);
@@ -313,7 +320,7 @@ impl<M: Model> Explorer<M> {
             for pid in 0..self.processes {
                 let (status, nexts) = match successors::<M>(&state, pid) {
                     Ok(found) => found,
-                    Err((message, choices)) => {
+                    Err(StepPanic { message, choices }) => {
                         println!("\nASSERTION FAILED in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));
                         if !choices.is_empty() {
                             println!("  (nondeterministic choices in the failing step: {choices:?})");
@@ -341,7 +348,7 @@ impl<M: Model> Explorer<M> {
                                 self.print_trace(id, None);
                                 return Verdict::Fail;
                             }
-                            if self.nodes.len() % 1_000_000 == 0 {
+                            if self.nodes.len().is_multiple_of(1_000_000) {
                                 println!("  {} states, {} in the frontier", self.nodes.len(), frontier.len());
                             }
                             frontier.push_back((id, next.clone()));
@@ -356,7 +363,7 @@ impl<M: Model> Explorer<M> {
                                 M::process_name(pid),
                                 M::location(&state, pid)
                             );
-                            self.print_trace(current, Some((pid, fp)));
+                            self.print_trace(current, Some((pid, target)));
                             return Verdict::Fail;
                         }
                     }
@@ -394,29 +401,33 @@ impl<M: Model> Explorer<M> {
         verdict
     }
 
-    fn step_to(state: &M::State, pid: usize, target: u128) -> M::State {
-        let (_, nexts) = successors::<M>(state, pid).unwrap_or_else(|_| panic!("replay diverged"));
-        nexts.into_iter().map(|(s, _)| s).find(|s| fingerprint(s) == target).expect("replay diverged: the model is not deterministic")
+    fn step_to(&self, state: &M::State, pid: usize, target: u32) -> M::State {
+        let Ok((_, nexts)) = successors::<M>(state, pid) else { panic!("replay diverged") };
+        nexts
+            .into_iter()
+            .map(|(s, _)| s)
+            .find(|s| self.seen.get(&fingerprint(s)) == Some(&target))
+            .expect("replay diverged: the model is not deterministic")
     }
 
-    fn path_from_root(&self, mut at: u32) -> Vec<(usize, u128)> {
+    fn path_from_root(&self, mut at: u32) -> Vec<(usize, u32)> {
         let mut steps = Vec::new();
         while self.nodes[at as usize].parent != ROOT {
             let node = &self.nodes[at as usize];
-            steps.push((node.pid as usize, node.fingerprint));
+            steps.push((node.pid as usize, at));
             at = node.parent;
         }
         steps.reverse();
         steps
     }
 
-    fn print_trace(&self, at: u32, extra: Option<(usize, u128)>) {
+    fn print_trace(&self, at: u32, extra: Option<(usize, u32)>) {
         let mut steps = self.path_from_root(at);
         steps.extend(extra);
         self.print_behavior(&steps, None);
     }
 
-    fn print_behavior(&self, steps: &[(usize, u128)], loop_from: Option<usize>) {
+    fn print_behavior(&self, steps: &[(usize, u32)], loop_from: Option<usize>) {
         let mut state = M::init();
         let mut previous = M::describe(&state);
         println!("\nCounterexample, {} steps. Initial state:", steps.len());
@@ -427,7 +438,7 @@ impl<M: Model> Explorer<M> {
             if loop_from == Some(number) {
                 println!("  ---- from here the behavior repeats forever ----");
             }
-            let next = Self::step_to(&state, pid, target);
+            let next = self.step_to(&state, pid, target);
             println!(
                 "  {:>3}. {:<14} {}\n         {:<14} -> {}",
                 number + 1,
@@ -472,13 +483,13 @@ impl<M: Model> Explorer<M> {
                 }
             }
         }
-        let prefix_to = |entry: u32| -> Vec<(usize, u128)> {
+        let prefix_to = |entry: u32| -> Vec<(usize, u32)> {
             let mut tail = Vec::new();
             let mut at = entry;
             while reached_from[at as usize] != ROOT {
                 let before = reached_from[at as usize];
                 let pid = live.edges[before as usize].iter().find(|e| e.to == at).map_or(0, |e| e.pid as usize);
-                tail.push((pid, self.nodes[at as usize].fingerprint));
+                tail.push((pid, at));
                 at = before;
             }
             tail.reverse();
@@ -487,8 +498,8 @@ impl<M: Model> Explorer<M> {
             steps
         };
 
-        for id in 0..count {
-            if pending[id] && live.enabled[id] == 0 {
+        for (id, &is_pending) in pending.iter().enumerate() {
+            if is_pending && live.enabled[id] == 0 {
                 println!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
                 self.print_behavior(&prefix_to(id as u32), None);
                 println!("  (no process can move again)");
@@ -501,7 +512,7 @@ impl<M: Model> Explorer<M> {
             let mut steps = prefix_to(entry);
             let loop_from = steps.len();
             for (to, pid) in fair_cycle(&live.edges, entry, &members) {
-                steps.push((pid as usize, self.nodes[to as usize].fingerprint));
+                steps.push((pid as usize, to));
             }
             self.print_behavior(&steps, Some(loop_from));
             return false;

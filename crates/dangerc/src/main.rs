@@ -6,6 +6,8 @@ mod model;
 mod native;
 mod parser;
 mod sema;
+#[cfg(test)]
+mod tests;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
