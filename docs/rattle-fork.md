@@ -23,6 +23,20 @@ Paths below are relative to `rattle/` in the fork.
 
 The fork's CI must run on that host, since nothing smaller can run the gate.
 
+**The build host is CT 222, `danger-lang`, on diligence.**
+- **Resources:** 16 cores, 36 GiB of memory, 100 GB of disk, Debian 13.
+- **The checkout:** user `builder` owns it at `~/rattle`. The `fork` remote is the private repo,
+  and rustup supplies the toolchain that `antt/rust-toolchain.toml` pins.
+- **The bootstrap runs as a transient unit:**
+  - `systemd-run --unit=rattle-bootstrap --uid=builder`, with `JOBS=5`, `MemoryHigh=30G` and
+    `RuntimeMaxSec=14h`, logging to `~/bootstrap.log`.
+  - The memory cap is below diligence's free memory, so the build slows under pressure instead of
+    squeezing the node's other guests.
+- **The network workaround:**
+  - `lab-advmss.service` advertises an MSS of 1340 on the default route. Without it, TLS
+    handshakes with GitHub stall after the client hello on the lab's egress path through neurotic.
+  - Large records are lost on that path and path-MTU discovery does not recover them.
+
 ## Principles
 
 1. **Never fork the back ends.**
