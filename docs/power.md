@@ -60,6 +60,9 @@ checked by AnTT in CI. [proofs/README.md](../proofs/README.md) states each one p
 - **Reduction** (`Reduction.antt`, `Finishing.antt`): every fine run that reaches a state is
   matched by an interleaving of whole `(R|N) L*` steps that reaches the same state, once a coarse
   trace that stops partway through a step is finished.
+- **What a property sees** (`Stuttering.antt`): with left movers invisible to properties, a fine
+  run and its coarse reordering differ only by repeated states, so finite leads-to and
+  refinement checks agree.
 - **Commutation** (`Mailboxes.antt`, `Locks.antt`, `World.antt`): sends and unlocks are left
   movers over the product of channels and locks.
 - **Memory orderings** (`AcquireOrder.antt`, `LoadBuffering.antt`): from the ARMv8 model's
@@ -73,9 +76,16 @@ checked by AnTT in CI. [proofs/README.md](../proofs/README.md) states each one p
 
 These are trusted, and each is named here so nobody mistakes it for proved:
 
-- Liveness, refinement and `model` constraints over coarse steps. The reduction proofs cover
-  reachable states only. `danger test` runs every expectation in both atomicity modes as a
-  cross-check.
+- Liveness and refinement on infinite runs, and `model` constraints, over coarse steps.
+  `Stuttering.antt` proves the finite part. If no left mover changes what a property sees, a
+  fine run and its coarse reordering show the same states once repeats are merged. So every
+  leads-to and refinement check on a finite run gives the same answer in both modes, and so do the
+  pending left movers that weak fairness makes a step finish. A property that sees a left mover's
+  effect can disagree (`a_seen_mover_changes_the_view`). Today no property can name a mailbox or
+  a lock's owner, and the checker must keep it so. Not proved: the step to infinite runs, which
+  needs every coarse run to be the limit of its coarsened prefixes (no process takes infinitely
+  many left movers in a row), and `model` constraints. `danger test` runs every expectation in
+  both atomicity modes as a cross-check.
 - That sends always complete. The prototype's native network panics past 32 queued messages,
   where the proofs assume a send never blocks.
 - That the prototype's step semantics is an instance of RC11, which its DRF-SC refusal relies
