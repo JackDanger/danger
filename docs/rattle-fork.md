@@ -203,10 +203,14 @@ runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each 
 #### Design
 
 **Where the lowering runs.**
-- A `.dg` file is its own extension in the driver. After `expansion::erase_in_file` has erased its
-  `cfg`s, `expansion::lower_danger` reads the proved parser's tree of the file and of each body,
-  and writes the same file as plain Rattle in the Rust dialect. The driver parses that text afresh,
-  as it does after erasing.
+- A `.dg` file is its own extension in the driver. `expansion::lower_danger` reads the proved
+  parser's tree of the file and of each body, and writes the same file as plain Rattle in the Rust
+  dialect; the driver then erases its `cfg`s and parses that text afresh, as for any file. It runs
+  before erasure so that a top-level `invariant`, `property` or `expect` the parser cannot read
+  yet, such as one with `forall` or the verdict `overflow`, is erased like the others, since the
+  native program never evaluates it; the model build still has to read it. Any other unreadable
+  text is left for the parser to report. The file's stem names the program in the line `main`
+  prints at the end, as the prototype's does.
   - No pass from `resolve` on knows Danger, the parser's theorem covers the tree they read, and
     the MIR is ordinary MIR that calls `std::danger`.
   - Each item and statement is rewritten in place. Its own text and its children's keep their
@@ -293,6 +297,10 @@ are those of the lowered text; `shared` items are fields of one leaked struct, a
 prototype, not statics, so functions cannot reach them and the explorer sees one block; levels are
 not followed through calls; and integer `as` keeps the Rust dialect's truncation, which the Danger
 dialect will make a checked conversion.
+
+**The check:** `scripts/fork-native.sh` builds every example with the fork twice, from its `.dg`
+and from the Rust `danger emit` writes, runs both with no variant and with each variant, and
+compares exit status and observable output.
 
 ### F3: the explorer
 
