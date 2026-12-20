@@ -672,6 +672,18 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    machine gains `Weak`'s relaxed mode, or relaxed stores become `stlr`
    (`MP2W+stlr+ldaprs.litmus`). `docs/proof-track.md` states both forms.
 
+   For the second form, `proofs/src/Replay.antt` proves that loads as `ldapr` or `ldar` and stores
+   as `stlr` refine today's machine. Every `aarch64.cat`-consistent execution of them, given
+   decidable `po` and `rf`, has an execution order in which each step is legal on the machine
+   (`every_ra_execution_replays_on_the_machine`). The proof defines the machine's views by
+   `learn` and `record_access` and shows that what a thread has seen happens before its next step.
+   So a read passes only messages it hasn't seen and a write goes after every write its thread has
+   seen. A read-modify-write must be `acq_rel`. After a plain `str`, herd7 shows stale data behind
+   a flag set by `swpa` or `ldadda` (`MP+str-swpa+ldaprs`, `MP+str-ldadda+ldaprs`: Sometimes),
+   and never behind `swpal` or `ldaddal`. `dmb ish` gives the machine's global fence what it
+   needs (`SB+dmb.ishs`, `IRIW+dmb.ishs`: Never). The replay covers loads and stores, not
+   read-modify-writes, fences or plain accesses.
+
    herd7 7.56.3 checked each verdict on the tests in `proofs/litmus/`, built from source on the
    build host with `herd.exe -set-libdir herd/libdir -model aarch64.cat T.litmus`:
    - `LB`: Sometimes. `LB+ctrls`, `LB+ldaprs` and `LB+stlrs`: Never.

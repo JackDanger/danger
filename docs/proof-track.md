@@ -183,10 +183,26 @@ mir-llvm lowers `relaxed_*` this way only once both theorems hold:
      execution with such an order and such views replays as a run of `Weak`. The fork's machine
      fence is the global `after_fence`, not C11's acquire and release fences, so the relaxed mode
      needs C11's fences beside it.
-   - **Without `Weak`.** Lower relaxed stores to `stlr`, so that the machine's `acquire_release`
-     step is what runs. herd7 forbids the outcome then (`MP2W+stlr+ldaprs.litmus`). The open
-     lemma is that every such execution replays as a run of today's machine. It costs `stlr`
-     wherever `str` would do.
+   - **Without `Weak`.** Lower loads to `ldapr` or `ldar`, stores to `stlr`, and read-modify-writes
+     to `acq_rel` (`swpal`, `ldaddal`, `casal`), so that the machine's `acquire_release` step is
+     what runs. For loads and stores this is proved: every `aarch64.cat`-consistent execution, with
+     decidable `po` and `rf`, has an execution order in which each step is legal on the machine
+     ([`proofs/src/Replay.antt`](../proofs/src/Replay.antt),
+     `every_ra_execution_replays_on_the_machine`). The machine's views (`learn`, `record_access`)
+     only hold accesses that happen before the thread's next step. So a read passes only unseen
+     messages (`message_at_age`) and a write goes after every write its thread has seen
+     (`insert_message`), from irreflexive `hb ; fr` and `hb ; co` with `hb = (po ∪ rf)+`. That needs
+     coherence per location, `rfe`, `coe` and `fre` in an acyclic `ob`, `[A|Q]; po` and `po; [L]`,
+     each with a herd7 test. `MP2W+stlr+ldaprs` is the positive control: the machine forbids exactly
+     the outcomes herd7 forbids (`the_machine_forbids_exactly_what_herd_forbids_after_stlr`).
+     A read-modify-write's write must release: after a plain `str`, herd7 shows stale data behind
+     a flag set by `swpa` or `ldadda` (`MP+str-swpa+ldaprs`, `MP+str-ldadda+ldaprs`), and never
+     behind `swpal` or `ldaddal`. Open: the replay with read-modify-writes, fences and plain
+     accesses. An `acq_rel` read-modify-write is two `aarch64.cat` events but one machine step, and
+     `ob` over the merged event can have a cycle that the two events do not have. So the lemma needs
+     the read and write split, with the machine's `is_update` rule. `dmb ish` gives the machine's
+     global fence (`after_fence`) its orderings in `SB+dmb.ishs` and `IRIW+dmb.ishs`, but no
+     replay covers fences yet. This form costs `stlr` wherever `str` would do.
 
 Core's `relaxed_load`, `relaxed_store` and `relaxed_fetch_*` come with that change: each calls its
 method with `Ordering::Relaxed` and promises only `relaxed_row`.
