@@ -24,6 +24,7 @@ This repository holds:
 | [docs/roadmap.md](docs/roadmap.md) | The fallback: a standalone compiler on LLVM. |
 | `crates/dangerc` | The prototype compiler (the `danger` command). |
 | `crates/danger-rt` | The native runtime and the model checker. |
+| `scripts/` | `verify.sh` checks every example's expectations; `backends.sh` runs every example on every back end; `rattle-build.sh` builds with the Rattle fork on its build host. |
 | `examples/` | Six concurrent programs, each with bugs injected behind variants and the expected verdicts stated in the file. |
 
 ## What the prototype is, honestly
@@ -44,7 +45,8 @@ From each program it emits two Rust programs:
   Lipton mover rule. The explorer in `danger-rt` checks the result exhaustively.
 
 `rustc` type-checks and borrow-checks both, so the memory-safety guarantees are Rust's own, not
-an imitation. What the prototype does **not** have is Danger's own compiler back end. The
+an imitation. The native program also compiles unchanged with the Rattle fork, through Rattle's
+own back end and through the LLVM one (see [Back ends](#back-ends)). What the prototype does **not** have is Danger's own compiler back end. The
 design's compile-speed architecture (section 6: Swift-style polymorphic generics in debug,
 function-granularity incremental queries, a copy-and-patch back end, the modeling firewall) is a
 design, not something built here. Measured today: the Danger front end takes 0.1–0.3 ms per
@@ -113,6 +115,58 @@ slots are `relaxed` and its positions are on separate cache lines:
 The two are indistinguishable within noise on x86-64, where a `relaxed` store and a `SeqCst` load
 compile to the same instructions as before; the gain from `relaxed` is on weakly ordered hardware.
 The ordering rules are in [docs/syntax-v3.md](docs/syntax-v3.md#atomics-and-memory-orderings).
+
+## Back ends
+
+The native program is one Rust file: the generated code, with `danger-rt`'s native runtime
+spliced in as a module. rustc and the [Rattle fork](docs/rattle-fork.md) compile that same file,
+since Rattle reads `.rs` files as its Rust dialect:
+
+```
+./danger build examples/paxos.dg --backend rustc|rattle|rattle-o3|llvm [--target aarch64] [--variant NAME]...
+./danger run   examples/paxos.dg --backend rattle-o3
+scripts/backends.sh                   # every example on every back end, compared with rustc
+scripts/backends.sh --rounds 11 --variant crossbeam_fix examples/mpmc_queue.dg    # with timings
+```
+
+| Back end | What compiles the file | Where |
+|---|---|---|
+| `rustc` | `rustc -O`, edition 2021 | here |
+| `rattle` | `rattle build`, Rattle's own back end, unoptimized | the build host |
+| `rattle-o3` | `rattle build -O3` | the build host |
+| `llvm` | `rattle mir`, then the fork's `tools/mir-llvm`, `clang-19 -O3` and `lld`; x86-64 or AArch64 | the build host |
+
+The Rattle back ends run on the build host, CT 222 on diligence, which keeps `build/rattle`.
+`danger build` pipes a bash script to `DANGER_BUILD_HOST`, a shell command that runs its standard
+input there, and reads the executable back from its standard output. The default is
+`ssh -o BatchMode=yes diligence "pct exec 222 -- su - builder -c 'bash -s'"`; on the host itself,
+set it to `bash -s`. The script runs [scripts/rattle-build.sh](scripts/rattle-build.sh), whose
+`--help` lists the host's paths: the compiler at `~/rattle/rattle/build/rattle`, its library in
+`bazel-bin/library`, and a copy of the fork's `tools/mir-llvm` at `~/dg/mir-llvm`.
+
+`scripts/backends.sh` runs every build on the build host, AArch64 under `qemu-aarch64`, and
+compares each one's exit status and sorted standard output with the rustc build's. All six
+examples agree on all five builds. Two examples print what depends on the schedule, so the
+script compares less there:
+- **Paxos:** which value is chosen, and at which ballot. Each run's proposers must agree.
+- **Epoch reclamation:** the newest version a reader saw before it finished.
+
+**Timing.** `mpmc_queue.dg` with `crossbeam_fix`: 2 producers and 1 consumer move 4M items, 11
+interleaved rounds, wall time from the program's own clock, on the build host (16 vCPUs, load
+average about 6 from other work):
+
+| Back end | Median (ms) | Min | Max | vs rustc |
+|---|---|---|---|---|
+| `rustc -O` | 545.1 | 489.5 | 591.5 | |
+| Rattle dev | 568.3 | 531.8 | 610.0 | +4.3% |
+| Rattle O3 | 559.9 | 490.4 | 597.0 | +2.7% |
+| LLVM, x86-64 (`-march=x86-64-v3`) | 597.6 | 532.5 | 636.7 | +9.6% |
+| LLVM, AArch64 under qemu | 584.2 | 426.1 | 624.8 | emulated; not a speed |
+
+All four native builds are within 10% of rustc. As in
+[docs/llvm-backend.md](docs/llvm-backend.md#benchmark-the-f2-gate), the queue is bound by
+contention, not code generation, so this does not rank the back ends. Rattle runs `relaxed` as
+acquire and release, and so does the LLVM back end, which reads Rattle's MIR.
 
 ## How the design changed under review
 

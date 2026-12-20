@@ -155,6 +155,10 @@ runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each 
     `bench/mpmc_handwritten.rs` built by rustc with `-O`. Rattle has its own optimizer, not
     LLVM's, so this gate measures the requirement that Danger run as fast as Rust; matching
     hand-written Rattle would not.
+- **The prototype's route to the same back ends:** `danger build --backend rattle|rattle-o3|llvm`
+  compiles the prototype's emitted native Rust with the fork, and `scripts/backends.sh` compares
+  every example with the rustc build. That measures the gate's back ends before the desugaring
+  exists, but Rattle then checks the emitted Rust, not Danger's syntax.
 
 ### F3: the explorer
 
