@@ -70,10 +70,13 @@ are never used, so LLVM cannot pick a different layout. `SROA` and `mem2reg` tur
 back into registers. A `bool` is `i1` in registers and `i8` in memory. Enum tags are read and
 written with Rattle's tag plan, including niche-encoded tags.
 
-**Open question for the proof track.** The emitter adds no `inbounds`, `noalias` or `nonnull`.
-Each would let LLVM optimize more. Each is also a claim that some MIR fault can't happen, so each
-needs a lemma tying it to `logic/semantics` before it is added. `nsw` and `nuw` are the one case
-added so far (see "Checked arithmetic").
+**Open question for the proof track.** The emitter adds no `inbounds`. Each attribute is a claim
+that some MIR fault can't happen, so each needs a lemma tying it to `logic/semantics`. Two cases are
+added:
+
+- `nsw` and `nuw` (see "Checked arithmetic")
+- `noalias` on slice parameters (see "Calls and ABI"), which rests on Rust's aliasing rules rather
+  than on MIR's semantics
 
 ## Calls and ABI
 
@@ -83,9 +86,44 @@ reserved registers: r14 holds the thread-local offset and r15 the stack limit (s
 compiled whole by exactly one back end, std included. So the LLVM path does not reproduce it.
 
 - **Scalars** are passed and returned by value.
-- **Aggregates** are passed by pointer to a caller-owned copy and returned through an `sret`
+- **Slices** (`core::slice::RefSlice<T>` and `MutSlice<T>`) are passed as rustc passes them: the
+  start as a `ptr`, then the length as an `i64`.
+- **Other aggregates** are passed by pointer to a caller-owned copy and returned through an `sret`
   pointer.
 - **Unit and zero-sized values** are dropped from signatures.
+
+Every function is `nounwind`, since a Rattle panic aborts and nothing unwinds. That matches rustc
+with `panic=abort`.
+
+**`noalias`, following Rust's rules.** A slice's start pointer gets the attributes rustc gives it:
+
+| Parameter | Attributes |
+|---|---|
+| `&mut [T]` | `noalias nonnull noundef align(T)` |
+| `&[T]`, where `T` holds no `UnsafeCell` outside its pointers (Rust's `Freeze`) | `noalias readonly nonnull noundef align(T)` |
+| `&[T]` otherwise | `nonnull noundef align(T)` |
+
+The emitter decides `Freeze` per monomorphized instance, by walking the concrete type for
+`core::cell::UnsafeCell`, through which Rattle's `Cell`, `RefCell` and atomics all go.
+`mir-llvm emit --no-alias-attributes` (and `compile.sh --no-alias-attributes`) leaves them off,
+for measurement.
+
+**The price:** `unsafe` code must obey Rust's aliasing rules (Tree Borrows). Code that writes
+through a `&[T]`, or reaches a `&mut [T]`'s elements through another pointer during the call, is
+undefined behavior on this path. MIR's semantics does not forbid it, and neither the interpreter,
+the checker nor Rattle's back end detects it. Rattle's standard library was written against
+Rattle's model, not Tree Borrows. So its `unsafe` code is checked for this only by the
+differential tests. **Open item for the proof track:** state Tree Borrows' rule for function
+arguments as a MIR-level obligation on `unsafe` code, and prove the library meets it, or find
+where it does not.
+
+**Thin references get no attributes yet.** MIR erases `&T` and `&mut T` to `NonNull` before the
+emitter sees them (`compiler/lower/src/erasure/forms.rt`). A new field in `mir::Function` would
+carry the reference kind. But it would change the struct literals in `compiler/backend`'s own
+tests, which must stay byte-identical. The prover crates build `Function`s too. The way through
+is a side file that `rattle mir` writes beside the `.rtm`, giving each parameter's reference
+kind and pointee type. None of the benchmarks below passes a thin reference where aliasing
+matters.
 
 The C ABI appears only at the runtime edge (`runtime.c`), which uses plain C signatures.
 `CFunctionPointer` and foreign calls are not supported yet. Supporting them means emitting the
@@ -167,25 +205,14 @@ drops the flags for measurement.
    and `trunc nsw` would be justified on the same grounds. They are not emitted yet.
 3. *Not done:* `llvm.assume` from range facts. No lemma yet gives a range LLVM cannot already see.
 
-**How much the checks cost, and how much LLVM removes.** The dialect checks every `+`, `-` and
-`*` (`compiler/elaborate/src/walk/operations.rt`), and those checks stay. In `bench/collatz.rs`,
-all four checked operations of the hot loop survive `opt -O3`: `3 * n` (`jo`), `+ 1` (compare
-with -1), the step counter and the running total. LLVM's optimizer removes none of them. The
-flags make no measurable difference: with the loop at the same address, both builds run in the
-same time (784 against 783 ms). The flags give LLVM a fact it could already derive from the
-checks right before each operation.
-
-Benchmark results (below) show the gap left to `rustc -O`:
-
-- With the checks written out of the source, as `wrapping_*` in `bench/collatz_wrapping.rs`,
-  the LLVM build is 7% faster than `rustc -O`.
-- With the checks kept, collatz is 1.52 times `rustc -O` and the same speed as `rustc -C
-  overflow-checks=on`.
-- On the sieve, the overflow checks on `p * p` and `multiple += p` cost about 4%.
-
-So the CPU-bound gap that remains is the checks themselves. Removing them is the job of proofs
-(syntax-v3: "checks stay until a proof removes them"), for example a loop invariant that
-bounds `n` in collatz.
+**Release builds wrap, as Rust's do.** In a crate built with `--no-debug-assertions`, which
+`danger build --release` passes, the fork's elaborator
+(`compiler/elaborate/src/emit/arithmetic.rt`) emits the Rust dialect's checked `+`, `-` and `*`
+as the wrapping intrinsics. It takes `<<` and `>>` amounts modulo the width, and keeps the checks
+on `/`, `%` and indices, as rustc does. The LLVM path and Rattle O3 compile that same MIR. Before
+this, every build kept the checks. In `bench/collatz.rs` LLVM's optimizer removed none of the
+four checks in the hot loop, and checked collatz ran 1.52 times as long as under `rustc -O`. The
+`nsw`/`nuw` flags made no measurable difference there.
 
 ## Runtime and the `os` layer
 
@@ -393,38 +420,42 @@ Setup:
   cores. The same binary runs about 1.5 times slower on an efficiency core. So every run is pinned
   to the container's performance cores with `taskset`.
 - 11 interleaved rounds, giving medians. Wall time is taken from the program's own `Instant`.
-- LLVM builds use `-march=x86-64-v3`. The `rustc -O` rows use `-C target-cpu=x86-64-v3` too
-  (5 rounds, run on one performance core), so both may use AVX2.
+- Every build targets `x86-64-v3`: LLVM with `-march`, rustc with `-C target-cpu`, so both may
+  use AVX2. `danger build --target-cpu NAME` passes the same choice to every back end.
+- "Release" is what `danger build --release` builds: overflow wraps (`--no-debug-assertions` for
+  Rattle, `-C overflow-checks=off` for rustc) and bounds checks stay.
 
-| Benchmark | Rattle O3 | LLVM | LLVM without `nsw`/`nuw` | `rustc -O` | `rustc -O`, overflow checks on |
-|---|---|---|---|---|---|
-| `collatz.rs` | 623 ms | 779 ms* | 614 ms* | 399 ms | 618 ms |
-| `collatz_wrapping.rs` | 422 ms | 374 ms | 374 ms | 400 ms | 399 ms |
-| `sieve_matmul.rs` | 63.2 ms | 54.2 ms | 54.2 ms | 51.5 ms | 56.7 ms |
-| `mpmc_handwritten.rs` | 508 ms | 517 ms | 554 ms | 535 ms† | 532 ms† |
+| Benchmark | Rattle O3 release | LLVM release | LLVM release, no `noalias` | LLVM, checks on | `rustc -O` | `rustc -O`, checks on |
+|---|---|---|---|---|---|---|
+| `collatz.rs` | 427 ms | **376 ms** | 377 ms | 797 ms* | 402 ms | 621 ms |
+| `collatz_wrapping.rs` | 426 ms | **376 ms** | 376 ms | 376 ms | 404 ms | 402 ms |
+| `sieve_matmul.rs` | 66.6 ms | 55.3 ms | 56.0 ms | 56.1 ms | **54.7 ms** | 57.9 ms |
+| `alias_kernel.rs` | 321 ms | **191 ms** | 195 ms | 192 ms | 204 ms | 205 ms |
+| `mpmc_handwritten.rs` | 555 ms† | **536 ms**† | 566 ms† | 576 ms† | 574 ms† | 561 ms† |
 
-\* The two collatz LLVM builds have identical instructions. Only the loop's address differs, by 16
-bytes. Built with `-falign-loops=64`, both run in 784 ms. With
-`-mbranches-within-32B-boundaries` (the mitigation for Intel's jump-conditional-code erratum),
-the time moves but stays sensitive to placement. Treat about ±25% on a tight loop as
-code-placement noise on this CPU, not a difference between back ends.
+\* Checked collatz is sensitive to code placement: two builds with identical instructions, 16 bytes
+apart, ran in 614 and 779 ms. Treat about ±25% on a tight loop as placement noise on this CPU.
 
-† Baseline `x86-64` rustc. The queue is bound by contention: the four builds span 508 to 554 ms
-with runs from 418 to 670 ms, so it does not discriminate between back ends. All are within F2's
-10% of `rustc -O`.
+† The queue is bound by contention, with runs from 467 to 662 ms. It does not discriminate between
+back ends.
 
-`sieve_matmul.rs` prints its two phases (performance core):
+`alias_kernel.rs` passes `&mut [u32]` and `&[u32]` slices to two `#[inline(never)]` kernels.
+The parameters carry `noalias` and `noalias readonly` in the IR, and they are worth 2% here.
+Without them LLVM still leads rustc. Why it leads is not yet examined.
+
+`sieve_matmul.rs` prints its two phases (performance core, 5 runs):
 
 | | sieve to 20,000,000 | 256×256 `u32` matmul ×4 |
 |---|---|---|
-| LLVM | 49.8 ms | 3.8 ms |
-| `rustc -O`, `x86-64-v3` | 47.8 ms | 4.0 to 4.4 ms |
-| Rattle O3 | 46.1 ms | 15.9 ms |
+| LLVM release | 49 to 55 ms | 3.7 to 5.2 ms |
+| `rustc -O` | 48 to 51 ms | 4.0 to 5.7 ms |
 
-Both sides check bounds, so the bounds checks cost nothing that `rustc -O` does not also pay.
-LLVM vectorizes the multiply (`vpmulld`), and the multiply ties. The sieve's 4% is the overflow
-checks on `p * p` and `multiple += p`. Rattle O3 has the fastest sieve but does not vectorize the
-multiply.
+LLVM vectorizes the multiply (`vpmulld`) and wins it. The sieve keeps a bounds check in its inner
+loop that rustc's loop lacks. `vec![false; 20_000_001]` is 20 MB, so `std::vec::from_zero` takes
+its `heap::has_kept` branch at run time, and LLVM no longer sees the length as the constant it
+is. A higher inline threshold (500, 1000, 3000) does not remove it. Across 21 interleaved runs
+measuring CPU time, the whole benchmark takes 55.1 ms under LLVM and 54.4 ms under rustc. That
+is the one place left where `rustc -O` is ahead (see Next).
 
 Compile times for collatz, measured once: `mir-llvm emit` 84 ms, `clang -O3` 1,071 ms, Rattle O3
 127 ms, Rattle dev 22 ms, `rustc -O` 183 ms for collatz. Binary sizes: LLVM 76 KB, Rattle O3
@@ -451,6 +482,8 @@ proved.
 | `mir-llvm` encoder and ops test | ~1,100 lines of Rust | test-only; trusted to build the MIR the ops test means (the round trip checks the encoder) |
 | LLVM 19 (`opt`, `llc` via clang) | | optimizer and code generator |
 | `ld.lld` | | linker |
+| `wrapping_overflow` in the fork's elaborator | ~90 lines of Rattle | release overflow wraps; `emit/arithmetic.rt` writes the wrapping intrinsics in place of a checked operator. Its contracts are copied from the checked forms, but the bootstrap from the seed checks no theorems, so they are not yet checked |
+| `noalias`, `readonly` and `align` on slice parameters | ~120 lines of Rust | correct only for programs that obey Rust's aliasing rules (Tree Borrows) |
 | `runtime.c` | ~600 lines of C | syscalls, threads, futex, TLS, guard pages and the overflow handler, `fmod`, 128-bit division, bit operations and SHA-256 steps, outside `logic/semantics` |
 | `qemu-aarch64` | | AArch64 evidence so far comes from emulation, not hardware |
 | kernel syscall tables | | `system_calls.rs` is generated from the host's headers |
@@ -466,8 +499,9 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    abort point, closed-world tables, and user `SeqCst` RMWs on local memory.
 2. **Port the tool into the fork as `compiler/llvm`, in Rattle,** behind a `rattle llvm` step,
    keeping this Rust version as the oracle until they agree.
-3. **Proof-driven check removal.** The remaining CPU gap to `rustc -O` is the overflow checks.
-   Each removal needs a lemma, such as a range invariant, that the front end can carry into MIR.
+3. **The sieve's bounds check.** `std::vec::from_zero` should return its length on a path LLVM
+   can fold, so a `vec![x; N]` keeps the constant `N`. That is a library change and needs a
+   trusted rebuild. It is the one benchmark where `rustc -O` still leads.
 4. **The last two table shapes** (generic arguments and constants read from a runtime table) and a
    C-ABI `extern "C"` path.
 5. **Danger `relaxed`:** once MIR has it, emit `monotonic` on x86-64 and `acquire` on AArch64,
@@ -475,3 +509,10 @@ its own test, comparing `size_of` and tag placement for every type in std agains
 6. **A layout test** that compares `size_of` and tag placement for every std type against
    `compiler/backend/abi/layout`.
 7. **Real AArch64 hardware** for timing. qemu gives correctness, not speed.
+8. **`noalias` on thin references.** MIR erases `&T` and `&mut T` to `NonNull`, so only slices,
+   whose named types survive, get the attributes. `rattle mir` should write a side file naming
+   the reference parameters, rather than adding a field to `mir::Function` in the backend.
+9. **PGO is not cheap.** compiler-rt's profile runtime needs libc, and the runtime is
+   freestanding. It needs a freestanding profile writer first.
+10. **128-bit `+`, `-` and `*` still panic on overflow in release.** They call library methods,
+   which Rust's rule allows, but rustc wraps them.
