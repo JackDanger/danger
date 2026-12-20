@@ -113,8 +113,11 @@ lines) is unchanged. The rest is the architecture-specific code.
     (`combined_lut.rs`, `packed_lut.rs`, `ht_matchfinder.rs`, `width_ring.rs`).
   - Two static asserts on const generics are deleted (`huffman_short_bits_cached.rs`,
     `huffman_symbols_per_length.rs`).
-  - `io::Error::last_os_error` and the signal handler's `extern "C" fn` cast are replaced
-    (`fd_vectored_write.rs`, `main.rs`).
+  - `io::Error::last_os_error` is replaced (`fd_vectored_write.rs`).
+  - The signal handler becomes a thread that takes SIGINT, SIGTERM and SIGHUP from
+    `std::signal::Signals`, removes the partial output and exits with 128 plus the signal's
+    number (`main.rs`). A shell sees the same status, but `waitpid` sees an exit and not a death
+    by the signal, since the back end's theorem has no run that ends by the program's own signal.
   - The `thiserror` derive becomes four hand-written impls (`error.rs`).
 - **Dependencies become stub crates** with the API gzippy uses, written against Danger's `std`:
   - `Mmap` reads the file;
