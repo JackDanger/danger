@@ -1049,9 +1049,17 @@ fork's parser takes these items (each refused by `resolve` until it is lowered):
 - `invariant` and `transition`;
 - `proc`, with its index, `daemon`, `unfair`, `dormant`, `mailbox<M, reply R>(disciplines)`,
   clauses and body;
+- `machine`, with `var`, `ghost` laws and `start`/`hot` states holding `entry`, `on .. from .. if`,
+  `defer` and `else after`;
+- `spec`, with `var`, `action` (`fair`, `fair strong`, bindings and `when`), `invariant` and
+  `property`, and `monitor .. observes`;
 - `property` in its four temporal forms, with `for i in range`;
 - `fair weak` and `fair strong` on an action path;
 - `refines`, `model` and `expect`.
+
+It also takes the atomics `load`, `store`, `swap`, `fetch`, `cas`, `cas_weak` and `fence` with
+their orderings, as expressions. `typeck` refuses them, because `resolve` does not read
+expressions.
 
 The changes, and why:
 - **`proc` and `machine` modifiers come in a fixed order:** the words `daemon`, `unfair` and
@@ -1075,6 +1083,19 @@ The changes, and why:
 - **A `model` block lists its assignments before its constraints.** Each list in the tree holds one
   kind of node, and `NAME = EXPR;` and `constraint EXPR;` differ. `constraint = 3;` is an
   assignment to a `param` named `constraint`.
+- **`store`, `swap` and `fetch` read `PLACE = EXPR` or `PLACE op= EXPR` as one assignment
+  expression,** which the pass that lowers them checks for a place on the left, `=` for `store` and
+  `swap`, and one of the five operators for `fetch`. The parser would otherwise need a step that
+  decides on the operator after reading the place, and the assignment grammar already reads all
+  six.
+- **A place is any operand without binary operators** (`*p`, `a.b[i]`, a call), and an ordering
+  any identifier. The lowering pass refuses what is not a place or one of the five orderings.
+- **`load PLACE until |v| COND` reads `|v| COND` as a closure,** which it is in Rattle's grammar.
+- **`fence` is recognized by `fence ;` in every file,** where the table above says `.dg` only. The
+  parser does not know which kind of file it reads. A statement that is only a variable named
+  `fence` changes meaning, and does nothing either way.
+- **A machine's `entry`, handler and timeout bodies are kept as text,** as a function's body is,
+  and read with the block grammar when a pass asks for them. `goto` is a statement of that grammar.
 
 ## Risks and open questions
 
