@@ -2,7 +2,8 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::gen;
-use crate::lexer::render;
+use crate::lexer::{render, Token};
+use crate::sema::Symbols;
 
 fn atomic_type(prim: &str) -> String {
     let mut chars = prim.chars();
@@ -10,18 +11,29 @@ fn atomic_type(prim: &str) -> String {
     format!("std::sync::atomic::Atomic{first}{}", chars.as_str())
 }
 
-pub fn generate(program: &Program, name: &str) -> String {
+pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
     let mut out = String::from(gen::LINT_ALLOWS);
-    out.push_str("use std::sync::atomic::Ordering::SeqCst;\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n\n");
+    out.push_str("use danger_rt::{Pid, Sender};\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n");
+    out.push_str("fn __dg_choose<T: TryFrom<u128> + TryInto<u128> + Copy>(range: std::ops::Range<T>) -> T { danger_rt::native::choose_range(range) }\n\n");
     out.push_str(&gen::rust_items(program, Only::Native));
+    out.push_str(&gen::envelope(program, symbols));
     out.push_str(&gen::pid_module(program));
 
+    for s in &program.shared {
+        if let Some(align) = s.align {
+            writeln!(out, "#[repr(align({align}))]\npub struct __Aligned_{}<T>(pub T);", s.name).unwrap();
+        }
+    }
     out.push_str("\npub struct Globals {\n");
     for s in &program.shared {
         let ty = match &s.kind {
             SharedKind::Atomic { prim } => atomic_type(prim),
             SharedKind::AtomicArray { prim, len } => format!("[{}; {}]", atomic_type(prim), render(len)),
             SharedKind::Mutex { inner } => format!("std::sync::Mutex<{}>", render(inner)),
+        };
+        let ty = match s.align {
+            Some(_) => format!("__Aligned_{}<{ty}>", s.name),
+            None => ty,
         };
         writeln!(out, "    pub {}: {ty},", s.name).unwrap();
         if matches!(s.kind, SharedKind::Mutex { .. }) {
@@ -33,10 +45,17 @@ pub fn generate(program: &Program, name: &str) -> String {
         let init = render(&s.init);
         let value = match &s.kind {
             SharedKind::Atomic { prim } => format!("{}::new({init})", atomic_type(prim)),
+            SharedKind::AtomicArray { prim, .. } if s.init_by_index() => {
+                format!("std::array::from_fn(|__k| {}::new(({init})(__k)))", atomic_type(prim))
+            }
             SharedKind::AtomicArray { prim, len } => {
                 format!("{{ let values: [{prim}; {}] = {init}; values.map({}::new) }}", render(len), atomic_type(prim))
             }
             SharedKind::Mutex { .. } => format!("std::sync::Mutex::new({init})"),
+        };
+        let value = match s.align {
+            Some(_) => format!("__Aligned_{}({value})", s.name),
+            None => value,
         };
         writeln!(out, "            {}: {value},", s.name).unwrap();
         if matches!(s.kind, SharedKind::Mutex { .. }) {
@@ -45,16 +64,20 @@ pub fn generate(program: &Program, name: &str) -> String {
     }
     out.push_str("        }\n    }\n}\n\n");
 
+    let aligned: Vec<String> = program.shared.iter().filter(|s| s.align.is_some()).map(|s| s.name.clone()).collect();
     for proc in &program.procs {
         let index = proc.index.as_ref().map(|(var, _, _)| format!(", {var}: usize")).unwrap_or_default();
         writeln!(
             out,
-            "fn proc_{}(__g: &'static Globals, __mailboxes: &'static danger_rt::native::Mailboxes<Msg>, me: usize{index}) {{",
+            "fn proc_{}(__g: &'static Globals, __mailboxes: &'static danger_rt::native::Mailboxes<__Message>, __gates: &'static danger_rt::native::Gates, __me: usize{index}) {{",
             proc.name
         )
         .unwrap();
-        let procs = program.procs.iter().map(|p| (p.name.clone(), p.index.is_some())).collect();
-        let mut emitter = Emitter { out: String::new(), depth: 1, procs, name: proc.name.clone() };
+        if proc.dormant {
+            out.push_str("    __gates.wait(__me);\n");
+        }
+        writeln!(out, "    let me = Pid::<{}>::new(__me);", gen::message_type(proc)).unwrap();
+        let mut emitter = Emitter { out: String::new(), depth: 1, symbols, proc, aligned: &aligned, fresh: 0 };
         emitter.stmts(&proc.body);
         out.push_str(&emitter.out);
         out.push_str("}\n\n");
@@ -62,66 +85,93 @@ pub fn generate(program: &Program, name: &str) -> String {
 
     out.push_str("fn main() {\n    let started = std::time::Instant::now();\n");
     out.push_str("    let globals: &'static Globals = Box::leak(Box::new(Globals::new()));\n");
-    out.push_str("    let mailboxes: &'static danger_rt::native::Mailboxes<Msg> = Box::leak(Box::new(danger_rt::native::Mailboxes::new(pid::total())));\n");
-    out.push_str("    let mut waited_for = Vec::new();\n");
+    out.push_str("    let mailboxes: &'static danger_rt::native::Mailboxes<__Message> = Box::leak(Box::new(danger_rt::native::Mailboxes::new(pid::total())));\n");
+    out.push_str("    let gates: &'static danger_rt::native::Gates = Box::leak(Box::new(danger_rt::native::Gates::new(pid::total())));\n");
+    out.push_str("    let mut waited_for = Vec::new();\n    let mut dormant: Vec<(usize, std::thread::JoinHandle<()>)> = Vec::new();\n");
     for proc in &program.procs {
         let n = &proc.name;
         let start = gen::index_start(proc);
         let call = if proc.index.is_some() {
-            format!("proc_{n}(globals, mailboxes, pid::base_{n}() + k, {start} + k)")
+            format!("proc_{n}(globals, mailboxes, gates, pid::base_{n}() + k, {start} + k)")
         } else {
-            format!("proc_{n}(globals, mailboxes, pid::base_{n}())")
+            format!("proc_{n}(globals, mailboxes, gates, pid::base_{n}())")
         };
         writeln!(out, "    for k in 0..pid::count_{n}() {{").unwrap();
         writeln!(out, "        let handle = std::thread::Builder::new().name(format!(\"{n}[{{k}}]\")).spawn(move || {call}).unwrap();").unwrap();
-        if !proc.daemon {
+        if proc.dormant && !proc.daemon {
+            writeln!(out, "        dormant.push((pid::base_{n}() + k, handle));").unwrap();
+        } else if !proc.daemon {
             out.push_str("        waited_for.push(handle);\n");
         }
         out.push_str("    }\n");
     }
-    writeln!(out, "    for handle in waited_for {{ handle.join().expect(\"a process panicked\"); }}").unwrap();
+    out.push_str("    for handle in waited_for { handle.join().expect(\"a process panicked\"); }\n");
+    out.push_str("    while let Some(at) = dormant.iter().position(|(pid, _)| gates.is_open(*pid)) {\n        dormant.swap_remove(at).1.join().expect(\"a process panicked\");\n    }\n");
     writeln!(out, "    eprintln!(\"{name}: all non-daemon processes finished in {{:?}}\", started.elapsed());").unwrap();
     out.push_str("    std::process::exit(0);\n}\n");
     out
 }
 
-struct Emitter {
+struct Emitter<'a> {
     out: String,
     depth: usize,
-    procs: std::collections::BTreeMap<String, bool>,
-    name: String,
+    symbols: &'a Symbols,
+    proc: &'a Proc,
+    aligned: &'a [String],
+    fresh: usize,
 }
 
-pub fn place_native(place: &Place) -> String {
-    match &place.index {
-        Some(index) => format!("__g.{}[({}) as usize]", place.name, render(index)),
-        None => format!("__g.{}", place.name),
-    }
-}
-
-/// `load S until COND`: spins, then yields, until a load satisfies `COND`. Every store is visible to
-/// the next load, so no wake-up can be lost.
-fn load_until(name: &str, place: &Place, cond: &[crate::lexer::Token]) -> String {
-    format!(
-        "{{ let mut __attempt = 0u32; loop {{ let {name} = {}.load(SeqCst); if {} {{ break {name}; }} danger_rt::native::spin_wait(&mut __attempt); }} }}",
-        place_native(place),
-        render(cond)
-    )
-}
-
-fn op_native(op: &Op) -> String {
-    match op {
-        Op::Load(p) => format!("{}.load(SeqCst)", place_native(p)),
-        Op::Cas(p, old, new) => {
-            format!("{}.compare_exchange({}, {}, SeqCst, SeqCst).is_ok()", place_native(p), render(old), render(new))
+impl Emitter<'_> {
+    fn place(&self, place: &Place) -> String {
+        let root = if self.aligned.contains(&place.name) { format!("__g.{}.0", place.name) } else { format!("__g.{}", place.name) };
+        match &place.index {
+            Some(index) => format!("{root}[({}) as usize]", render(index)),
+            None => root,
         }
-        Op::Rmw(kind, p, v) => format!("{}.{}({}, SeqCst)", place_native(p), kind.method(), render(v)),
-        Op::LoadUntil(..) => unreachable!("`load .. until` is emitted by load_until, which names its value"),
-        Op::Choose(range) => format!("danger_rt::native::choose_range({})", render(range)),
     }
-}
 
-impl Emitter {
+    /// `load S until |v| COND`: spins, then yields, until a load satisfies `COND`. Every store is
+    /// visible to some later load, so no wake-up can be lost.
+    fn load_until(&self, place: &Place, order: Ordering, name: &str, cond: &[Token]) -> String {
+        format!(
+            "{{ let mut __attempt = 0u32; loop {{ let {name} = {}.load({}); if {} {{ break {name}; }} danger_rt::native::spin_wait(&mut __attempt); }} }}",
+            self.place(place),
+            order.rust(),
+            render(cond)
+        )
+    }
+
+    fn op(&self, op: &Op) -> String {
+        match op {
+            Op::Load { place, order, until: Some((name, cond)) } => self.load_until(place, *order, name, cond),
+            Op::Load { place, order, until: None } => format!("{}.load({})", self.place(place), order.rust()),
+            Op::Store { place, order, value } => format!("{}.store({}, {})", self.place(place), render(value), order.rust()),
+            Op::Swap { place, order, value } => format!("{}.swap({}, {})", self.place(place), render(value), order.rust()),
+            Op::Fetch { place, order, kind, value } => match kind.checked() {
+                Some(check) => format!(
+                    "{{ let __value = {}; let __previous = {}.{}(__value, {}); __previous.{check}(__value).expect(\"fetch {}= overflowed\"); __previous }}",
+                    render(value),
+                    self.place(place),
+                    kind.method(),
+                    order.rust(),
+                    if *kind == FetchOp::Add { "+" } else { "-" }
+                ),
+                None => format!("{}.{}({}, {})", self.place(place), kind.method(), render(value), order.rust()),
+            },
+            Op::Cas { place, success, failure, weak, old, new } => format!(
+                "{}.{}({}, {}, {}, {})",
+                self.place(place),
+                if *weak { "compare_exchange_weak" } else { "compare_exchange" },
+                render(old),
+                render(new),
+                success.rust(),
+                failure.rust()
+            ),
+            Op::Fence => "std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)".into(),
+            Op::Choose(range) => format!("__dg_choose({})", render(range)),
+        }
+    }
+
     fn line(&mut self, text: &str) {
         for _ in 0..self.depth {
             self.out.push_str("    ");
@@ -146,51 +196,43 @@ impl Emitter {
 
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
-            StmtKind::Let { ghost: true, .. } | StmtKind::Ghost(_) | StmtKind::Label(_) => {}
-            StmtKind::Let { name, ty, rhs, .. } => {
+            StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) => {}
+            StmtKind::Let { name, ty, mutable, rhs, .. } => {
                 let ty = ty.as_ref().map(|t| format!(": {}", render(t))).unwrap_or_default();
                 let value = match rhs {
                     Rhs::Expr(e) => render(e),
-                    Rhs::Op(Op::LoadUntil(place, cond)) => load_until(name, place, cond),
-                    Rhs::Op(op) => op_native(op),
+                    Rhs::Op(op) => self.op(op),
                 };
-                self.line(&format!("let mut {name}{ty} = {value};"));
+                let binding = if *mutable { "let mut" } else { "let" };
+                self.line(&format!("{binding} {name}{ty} = {value};"));
             }
-            StmtKind::Assign { name, op: Op::LoadUntil(place, cond) } => {
-                self.line(&format!("{name} = {};", load_until(name, place, cond)))
-            }
-            StmtKind::Assign { name, op } => self.line(&format!("{name} = {};", op_native(op))),
-            StmtKind::OpStmt(op) => self.line(&format!("{};", op_native(op))),
-            StmtKind::Store { place, value } => {
-                self.line(&format!("{}.store({}, SeqCst);", place_native(place), render(value)))
-            }
-            StmtKind::Lock { name, until, body } => {
+            StmtKind::Assign { name, op } => self.line(&format!("{name} = {};", self.op(op))),
+            StmtKind::OpStmt(op) => self.line(&format!("{};", self.op(op))),
+            StmtKind::Lock { guard, lock, until, body } => {
+                self.fresh += 1;
+                let held = format!("__held_{}", self.fresh);
+                let inner = &self.symbols.mutexes[lock].0;
+                let condition = until.as_ref().map_or("true".to_string(), |c| render(c));
                 self.line("{");
                 self.depth += 1;
-                self.line(&format!("let mut __guard_{name} = __g.{name}.lock().unwrap();"));
-                if let Some(cond) = until {
-                    self.line(&format!(
-                        "while !{{ let {name} = &*__guard_{name}; {} }} {{ __guard_{name} = __g.{name}__released.wait(__guard_{name}).unwrap(); }}",
-                        render(cond)
-                    ));
-                }
-                self.line("{");
-                self.depth += 1;
-                self.line(&format!("let {name} = &mut *__guard_{name};"));
+                self.line(&format!(
+                    "let mut {held} = danger_rt::native::lock(&__g.{lock}, &__g.{lock}__released, |{guard}: &{inner}| {condition});"
+                ));
+                self.line(&format!("let {guard} = &mut *{held};"));
                 self.stmts(body);
                 self.depth -= 1;
                 self.line("}");
-                self.line(&format!("drop(__guard_{name});"));
-                self.line(&format!("__g.{name}__released.notify_all();"));
-                self.depth -= 1;
-                self.line("}");
             }
-            StmtKind::Send { message, target } => self.line(&format!(
-                "__mailboxes.send({}, me, {});",
-                gen::target(target, &self.procs),
+            StmtKind::Send { target, message } => self.line(&format!(
+                "{{ let (__to, __message) = __addressed({}, {}); __mailboxes.send(__to, __me, __message); }}",
+                gen::target(target, &self.symbols.procs),
                 render(message)
             )),
+            StmtKind::Start { proc, member } => {
+                self.line(&format!("__gates.open({}, \"{proc}\");", gen::start_target(proc, member)))
+            }
             StmtKind::Receive { arms, defers, timeout, .. } => {
+                let message = gen::message_type(self.proc);
                 let deferred: String = defers.iter().map(|d| format!("{} => false, ", render(d))).collect();
                 let wait = match timeout {
                     None => "None".to_string(),
@@ -200,14 +242,14 @@ impl Emitter {
                     },
                 };
                 self.line(&format!(
-                    "match __mailboxes.receive(me, |__m: &Msg| match __m.clone() {{ {deferred}_ => true }}, {wait}) {{"
+                    "match __mailboxes.receive(__me, |__m: &__Message| match <{message} as __Envelope>::peek(__m).clone() {{ {deferred}_ => true }}, {wait}) {{"
                 ));
                 self.depth += 1;
-                self.line("Some((__from, __m)) => match __m {");
+                self.line(&format!("Some((__from, __m)) => match <{message} as __Envelope>::unwrap(__m) {{"));
                 self.depth += 1;
                 for arm in arms {
-                    let from = arm.from.as_ref().map(|f| format!("let {f}: usize = __from; ")).unwrap_or_default();
-                    let guard = arm.guard.as_ref().map(|g| format!(" if {{ {from}{} }}", render(g))).unwrap_or_default();
+                    let from = arm.from.as_ref().map(|f| gen::from_binding(self.proc, f)).unwrap_or_default();
+                    let guard = arm.guard.as_ref().map(|g| format!(" if {{ {from} {} }}", render(g))).unwrap_or_default();
                     self.line(&format!("{}{guard} => {{", render(&arm.pattern)));
                     self.depth += 1;
                     if !from.is_empty() {
@@ -217,7 +259,7 @@ impl Emitter {
                     self.depth -= 1;
                     self.line("}");
                 }
-                self.line(&format!("__other => panic!(\"{} received a message no arm handles: {{:?}}\", __other),", self.name));
+                self.line(&format!("__other => panic!(\"{} received a message no arm handles: {{:?}}\", __other),", self.proc.name));
                 self.depth -= 1;
                 self.line("},");
                 match timeout {
@@ -227,10 +269,7 @@ impl Emitter {
                 self.depth -= 1;
                 self.line("}");
             }
-            StmtKind::Announce(_) | StmtKind::Goto(_) => unreachable!("the parser desugars announce and goto"),
-            StmtKind::Assert(e) => {
-                self.line(&format!("assert!({}, \"assertion at line {}: {}\");", render(e), s.line, escape(&render(e))))
-            }
+            StmtKind::Goto(_) => unreachable!("the parser resolves goto"),
             StmtKind::If { cond, then, otherwise } => {
                 self.block(&format!("if {}", render(cond)), then);
                 if let Some(o) = otherwise {
@@ -239,7 +278,7 @@ impl Emitter {
             }
             StmtKind::While { cond, body } => self.block(&format!("while {}", render(cond)), body),
             StmtKind::Loop { body } => self.block("loop", body),
-            StmtKind::For { var, iter, body, .. } => self.block(&format!("for {var} in {}", render(iter)), body),
+            StmtKind::For { var, iter, body } => self.block(&format!("for {var} in {}", render(iter)), body),
             StmtKind::Match { scrutinee, arms } => {
                 self.line(&format!("match {} {{", render(scrutinee)));
                 self.depth += 1;

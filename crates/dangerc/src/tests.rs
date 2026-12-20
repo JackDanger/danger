@@ -5,119 +5,347 @@ fn compile(source: &str) -> Result<(String, String), String> {
     let tokens = lexer::lex(source).map_err(|e| e.to_string())?;
     let program = parser::parse(tokens).map_err(|e| e.to_string())?;
     let native_program = program.for_build(Only::Native);
-    sema::analyze(&native_program).map_err(|e| e.to_string())?;
+    let (native_symbols, _) = sema::analyze(&native_program).map_err(|e| e.to_string())?;
     let mut model_program = program.for_build(Only::Model);
-    model_program.apply_model(None).map_err(|e| e.to_string())?;
+    let constraints = model_program.apply_model(None).map_err(|e| e.to_string())?;
     let (symbols, infos) = sema::analyze(&model_program).map_err(|e| e.to_string())?;
-    let model_rs = model::generate(&model_program, &symbols, &infos, "test").map_err(|e| e.to_string())?;
-    Ok((native::generate(&native_program, "test"), model_rs))
+    let model_rs = model::generate(&model_program, &symbols, &infos, &constraints, "test").map_err(|e| e.to_string())?;
+    Ok((native::generate(&native_program, &native_symbols, "test"), model_rs))
+}
+
+fn compiles(source: &str) -> (String, String) {
+    compile(source).unwrap_or_else(|e| panic!("the program should compile: {e}"))
 }
 
 fn rejected(source: &str) -> String {
     compile(source).expect_err("the program should be rejected")
 }
 
+fn rejected_with(source: &str, message: &str) {
+    let error = rejected(source);
+    assert!(error.contains(message), "expected `{message}` in: {error}");
+}
+
+const MESSAGES: &str = "#[derive(Clone, Copy)]\nenum Msg { Ping, Pong }\n";
+const LINEAR: &str = "enum Job { Run { id: u64 }, Stop }\n";
+
 #[test]
 fn a_shared_atomic_read_outside_an_atomic_operation_is_rejected() {
-    let error = rejected("shared x: u64 = 0;\nproc p { let y: u64 = x + 1; }");
-    assert!(error.contains("shared `x` is used outside an atomic operation"), "{error}");
+    rejected_with("shared x: u64 = 0;\nproc p { let y: u64 = x + 1; }", "shared `x` is used outside an atomic operation");
 }
 
 #[test]
 fn shared_state_that_is_neither_atomic_nor_locked_is_rejected() {
-    let error = rejected("shared v: Vec<u64> = Vec::new();\nproc p { }");
-    assert!(error.contains("shared state must be an atomic"), "{error}");
+    rejected_with("shared v: Vec<u64> = Vec::new();\nproc p { }", "shared state must be an atomic");
 }
 
 #[test]
-fn mutex_data_is_only_reachable_inside_its_lock() {
-    let error = rejected("shared m: Mutex<u64> = 0;\nproc p { let y: u64 = *m; }");
-    assert!(error.contains("protected by its lock"), "{error}");
-    compile("shared m: Mutex<u64> = 0;\nproc p { lock m { *m += 1; } }").expect("access inside the lock is fine");
+fn mutex_data_is_only_reachable_through_a_named_guard() {
+    rejected_with("shared m: Mutex<u64> = 0;\nproc p { let y: u64 = *m; }", "protected by its lock");
+    rejected_with("shared m: Mutex<u64> = 0;\nproc p { lock m { } }", "v3 names the guard");
+    compiles("shared m: Mutex<u64> = 0;\nproc p { lock g = m { *g += 1; } }");
 }
 
 #[test]
-fn ghost_state_may_not_flow_into_real_code() {
-    let error = rejected("ghost g: u64 = 0;\nproc p { let y: u64 = g; }");
-    assert!(error.contains("ghost `g` is used by real code"), "{error}");
+fn aux_state_may_not_flow_into_real_code() {
+    rejected_with("aux g: u64 = 0;\nproc p { let y: u64 = g; }", "aux `g` is used by real code");
 }
 
 #[test]
-fn ghost_code_may_not_assign_real_variables() {
-    let error = rejected("shared x: u64 = 0;\nproc p { let y: u64 = load x; ghost { y = 3; } }");
-    assert!(error.contains("ghost code assigns real variable `y`"), "{error}");
+fn aux_code_may_not_assign_real_variables() {
+    rejected_with("shared x: u64 = 0;\nproc p { let mut y = load x; aux { y = 3; } }", "aux code assigns real variable `y`");
 }
 
 #[test]
-fn a_local_living_across_an_interleaving_point_needs_a_type() {
-    let error = rejected("shared x: u64 = 0;\nproc p { let y = 1; store x = y; }");
-    assert!(error.contains("`let y` needs a type"), "{error}");
+fn a_local_living_across_an_interleaving_point_needs_a_type_only_when_it_cannot_be_inferred() {
+    rejected_with("shared x: u64 = 0;\nproc p { let y = 1; store x = y; }", "`let y` needs a type");
+    compiles("shared x: u64 = 0;\nproc p { let y = load x; store x = y + 1; }");
+    compiles("shared x: u64 = 0;\nproc p { let r = cas x: 0 => 1; store x = 2; if r.is_ok() { } }");
 }
 
 #[test]
-fn leaving_a_lock_block_early_is_rejected() {
-    let error = rejected("shared m: Mutex<u64> = 0;\nproc p { loop { lock m { break; } } }");
-    assert!(error.contains("may not leave a `lock` block"), "{error}");
+fn leaving_a_lock_block_early_unlocks_it() {
+    let (native_rs, model_rs) = compiles("shared m: Mutex<u64> = 0;\nproc p { loop { lock g = m { if *g > 0 { break; } *g += 1; } } }");
+    assert_eq!(model_rs.matches("danger_rt::Pending::Unlock(0)").count(), 2, "the break and the block's end both unlock:\n{model_rs}");
+    assert!(native_rs.contains("danger_rt::native::lock(&__g.m"), "{native_rs}");
 }
 
 #[test]
-fn ghost_code_is_erased_from_the_native_build_and_kept_in_the_model() {
+fn aux_code_is_erased_from_the_native_build_and_kept_in_the_model() {
     let (native_rs, model_rs) =
-        compile("shared x: u64 = 0;\nghost seen: u64 = 0;\nproc p { store x = 1; ghost { seen += 1; } }").unwrap();
-    assert!(!native_rs.contains("seen"), "native build mentions ghost state:\n{native_rs}");
-    assert!(model_rs.contains("seen"), "model build lost ghost state");
+        compiles("shared x: u64 = 0;\naux seen: u64 = 0;\nproc p { store x = 1; aux { seen += 1; } aux let before = seen; }");
+    assert!(!native_rs.contains("seen") && !native_rs.contains("before"), "native build mentions aux state:\n{native_rs}");
+    assert!(model_rs.contains("seen") && model_rs.contains("before"), "model build lost aux state");
 }
 
 #[test]
 fn every_atomic_operation_begins_a_step_and_local_code_joins_it() {
-    let (_, model_rs) = compile(
-        "shared x: u64 = 0;\nproc p { let a: u64 = load x; let b: u64 = a + 1; store x = b; }",
-    )
-    .unwrap();
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { let a = load x; let b = a + 1; store x = b; }");
     let boundaries = model_rs.matches("if !__first { break 'run Status::Ran; }").count();
     assert_eq!(boundaries, 3, "entry, load and store should each start a step:\n{model_rs}");
 }
 
 #[test]
+fn operations_are_expressions_on_any_place() {
+    let (native_rs, model_rs) = compiles("shared x: [u64; 2] = [0, 0];\nproc p { if load x[0] + load x[1] == 0 { store x[1] = load x[0] + 1; } }");
+    assert!(native_rs.contains("__g.x[(0) as usize].load(std::sync::atomic::Ordering::SeqCst)"), "{native_rs}");
+    assert_eq!(model_rs.matches("if !__first { break 'run Status::Ran; }").count(), 5, "{model_rs}");
+}
+
+#[test]
+fn an_operation_after_a_short_circuit_is_rejected() {
+    rejected_with("shared x: u64 = 0;\nproc p { let b = true; if b && load x == 0 { } }", "follows `&&`, `||`, `|`, `?` or a closure, so it might not run");
+}
+
+#[test]
 fn model_only_and_native_only_items_go_to_their_own_build() {
-    let (native_rs, model_rs) = compile("#[model] const N: usize = 2;\n#[native] const N: usize = 64;\nproc p { }").unwrap();
+    let (native_rs, model_rs) = compiles("#[model] const N: usize = 2;\n#[native] const N: usize = 64;\nproc p { }");
     assert!(native_rs.contains("const N : usize = 64"), "{native_rs}");
     assert!(model_rs.contains("const N : usize = 2"), "{model_rs}");
 }
 
 #[test]
-fn a_model_block_sets_constants_in_the_model_build_only() {
-    let (native_rs, model_rs) = compile("const N: usize = 64;\nmodel { N = 2; }\nproc p { }").unwrap();
-    assert!(native_rs.contains("const N : usize = 64"), "{native_rs}");
-    assert!(model_rs.contains("const N : usize = 2"), "{model_rs}");
+fn a_model_block_sets_params_in_the_model_build_only() {
+    let (native_rs, model_rs) = compiles("param N: usize = 64;\nmodel { N = 2; }\nproc p { }");
+    assert!(native_rs.contains("pub const N: usize = 64;"), "{native_rs}");
+    assert!(model_rs.contains("pub const N: usize = 2;"), "{model_rs}");
 }
 
-const MESSAGES: &str = "enum Msg { Ping, Pong }\n";
+#[test]
+fn a_model_constraint_reaches_the_checker() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nmodel { constraint x < 3; }\nproc p { loop { fetch x += 1; } }");
+    assert!(model_rs.contains("constraint 0") && model_rs.contains("x < 3"), "{model_rs}");
+}
+
+#[test]
+fn a_param_may_not_reach_a_const_or_a_type() {
+    rejected_with("param N: usize = 4;\nconst M: usize = N * 2;\nproc p { }", "differs between builds");
+    rejected_with("param N: usize = 4;\nfn f() -> [u64; N] { [0; N] }\nproc p { }", "is an array length in a type");
+    rejected_with("param N: usize = 4;\nparam M: usize = N;\nproc p { }", "reads another param");
+    compiles("param N: usize = 4;\nshared xs: [u64; N] = |k| k as u64;\nproc p { store xs[0] = 1; }");
+}
+
+#[test]
+fn a_variant_is_a_bool_selected_per_build() {
+    let (native_rs, model_rs) = compiles("variant fast;\nshared x: u64 = 0;\nproc p { if fast { store x = 1; } }\nexpect [fast] => pass;");
+    assert!(native_rs.contains("pub const fast: bool = cfg!(feature = \"fast\");"), "{native_rs}");
+    assert!(model_rs.contains("pub const fast: bool = cfg!(feature = \"fast\");"), "{model_rs}");
+    rejected_with("proc p { }\nexpect [slowly] => pass;", "which is not a `variant`");
+}
+
+#[test]
+fn v2_forms_are_rejected_with_their_v3_spelling() {
+    rejected_with("shared x: u64 = 0;\nproc p { if cfg!(feature = \"bug\") { } }", "is a variant in v3");
+    rejected_with("ghost g: u64 = 0;\nproc p { }", "`aux NAME: T = ..;`");
+    rejected_with("shared x: u64 = 0;\nproc p { ghost { } }", "is `aux {` in v3");
+    rejected_with(&format!("{MESSAGES}proc p mailbox<Msg> {{ send Msg::Ping to p; }}"), "is `send to TARGET: MESSAGE;` in v3");
+    rejected_with("shared x: u64 = 0;\nproc p { let v = fetch_add x, 1; }", "fetch S +=");
+    rejected_with("shared x: u64 = 0;\nproc p { }\nproperty q: x == 0 ~> x == 1;", "leads_to");
+    rejected_with("proc p mailbox(lossy) { }", "names its message type");
+}
+
+#[test]
+fn names_starting_with_two_underscores_are_reserved() {
+    rejected_with("proc p { let __x = 1; }", "reserved for the compiler");
+}
+
+#[test]
+fn cas_returns_a_result_and_emits_both_orderings() {
+    let (native_rs, model_rs) = compiles(
+        "shared x: u64 = 0;\nproc p { let a = cas@acqrel x: 0 => 1; let b = cas_weak@release/relaxed x: 1 => 2; aux { assert!(a.is_ok() || b.is_err()); } }",
+    );
+    assert!(
+        native_rs.contains("compare_exchange(0, 1, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)"),
+        "one ordering implies the strongest failure ordering:\n{native_rs}"
+    );
+    assert!(native_rs.contains("compare_exchange_weak(1, 2, std::sync::atomic::Ordering::Release, std::sync::atomic::Ordering::Relaxed)"), "{native_rs}");
+    assert!(model_rs.contains("Ok(__old)") && model_rs.contains("Err(__seen)"), "{model_rs}");
+    assert!(model_rs.contains("__o.spurious = true"), "cas_weak may fail spuriously:\n{model_rs}");
+}
+
+#[test]
+fn every_ordering_is_emitted_exactly() {
+    let (native_rs, _) = compiles(
+        "shared x: u64 = 0;\nproc p { store@relaxed x = 1; store@release x = 2; let a = load@acquire x; let b = swap@acqrel x = a; let c = load@seqcst x; store x = b + c; }",
+    );
+    for ordering in ["Relaxed", "Release", "Acquire", "AcqRel", "SeqCst"] {
+        assert!(native_rs.contains(&format!("std::sync::atomic::Ordering::{ordering})")), "{ordering} missing:\n{native_rs}");
+    }
+}
+
+#[test]
+fn an_ordering_an_operation_cannot_have_is_rejected() {
+    rejected_with("shared x: u64 = 0;\nproc p { let a = load@release x; }", "a load cannot be `@release`");
+    rejected_with("shared x: u64 = 0;\nproc p { store@acquire x = 1; }", "a store cannot be `@acquire`");
+    rejected_with("shared x: u64 = 0;\nproc p { let a = cas@seqcst/release x: 0 => 1; }", "a `cas` cannot fail with `@release`");
+    rejected_with("shared x: u64 = 0;\nproc p { store@consume x = 1; }", "is not an ordering");
+    rejected_with("shared x: u64 = 0;\nproc p { store@relaxed/relaxed x = 1; }", "only `cas` takes two orderings");
+}
+
+#[test]
+fn fetch_add_and_sub_are_checked_for_overflow() {
+    let (native_rs, model_rs) = compiles("shared x: u64 = 0;\nproc p { let a = fetch x += 1; let b = fetch x -= 1; let c = fetch x |= 4; aux { assert!(a + b + c > 0); } }");
+    assert!(native_rs.contains("checked_add") && native_rs.contains("checked_sub"), "{native_rs}");
+    assert!(native_rs.contains("fetch_or(4"), "{native_rs}");
+    assert!(model_rs.contains("checked_add"), "{model_rs}");
+}
+
+#[test]
+fn a_weak_ordering_turns_on_the_robustness_test_unless_the_location_is_havoc() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { store@relaxed x = 1; }");
+    assert!(model_rs.contains("__hb.access") && model_rs.contains("fn weak_orderings() -> bool { true }"), "{model_rs}");
+    let (_, model_rs) = compiles("#[model(havoc)]\nshared x: u64 = 0;\nproc p { store@relaxed x = 1; let v = load x; }");
+    assert!(!model_rs.contains("__hb"), "a havoc location is not tracked:\n{model_rs}");
+    assert!(model_rs.contains("__written"), "a havoc load returns any value ever written:\n{model_rs}");
+    rejected_with("#[model(havoc)]\nshared m: Mutex<u64> = 0;\nproc p { }", "applies to atomics");
+}
 
 #[test]
 fn a_message_no_arm_handles_is_a_failure_unless_deferred() {
-    let source = format!("{MESSAGES}proc p daemon {{ receive {{ Msg::Ping => {{ }} defer Msg::Pong; }} }}");
-    let (native_rs, model_rs) = compile(&source).unwrap();
+    let source = format!("{MESSAGES}proc p daemon mailbox<Msg> {{ receive {{ Msg::Ping => {{ }} defer Msg::Pong; }} }}");
+    let (native_rs, model_rs) = compiles(&source);
     assert!(model_rs.contains("no arm handles"), "{model_rs}");
     assert!(native_rs.contains("Msg :: Pong => false"), "a deferred message must stay queued natively:\n{native_rs}");
 }
 
 #[test]
-fn the_sender_of_a_message_in_an_unordered_mailbox_is_unknown() {
-    let error = rejected(&format!("{MESSAGES}proc p mailbox(unordered) {{ receive {{ Msg::Ping from s => {{ }} }} }}"));
-    assert!(error.contains("`from` needs the sender"), "{error}");
+fn sends_are_typed_by_the_receivers_mailbox() {
+    let (native_rs, model_rs) = compiles(&format!("{MESSAGES}proc p mailbox<Msg> {{ send to p: Msg::Ping; send to me: Msg::Pong; }}"));
+    for rs in [&native_rs, &model_rs] {
+        assert!(rs.contains("fn __addressed<M: __Envelope>(to: danger_rt::Pid<M>, message: M)"), "{rs}");
+        assert!(rs.contains("pub fn p() -> danger_rt::Pid<Msg>"), "{rs}");
+    }
 }
 
 #[test]
-fn message_loss_is_declared_by_the_receiver() {
-    let error = rejected(&format!("{MESSAGES}proc p {{ send lossy Msg::Ping to p; }}"));
-    assert!(error.contains("mailbox(lossy)"), "{error}");
+fn receiving_or_sending_needs_a_mailbox() {
+    rejected_with(&format!("{MESSAGES}proc p {{ receive {{ Msg::Ping => {{ }} }} }}"), "needs a mailbox");
+    rejected_with(&format!("{MESSAGES}proc p mailbox<Msg> {{ send to q: Msg::Ping; }}\nproc q {{ }}"), "has no mailbox");
+}
+
+#[test]
+fn a_reply_type_makes_from_a_pid_and_binds_its_senders() {
+    let source = format!(
+        "{MESSAGES}#[derive(Clone, Copy)]\nenum Ack {{ Done }}\nproc server daemon mailbox<Msg, reply Ack> {{ receive {{ Msg::Ping from c => {{ send to c: Ack::Done; }} Msg::Pong => {{ }} }} }}\nproc client mailbox<Ack> {{ send to server: Msg::Ping; receive {{ Ack::Done => {{ }} }} }}"
+    );
+    let (_, model_rs) = compiles(&source);
+    assert!(model_rs.contains("let c: danger_rt::Pid<Ack> = danger_rt::Pid::new(__from);"), "{model_rs}");
+    rejected_with(
+        &format!("{MESSAGES}#[derive(Clone, Copy)]\nenum Ack {{ Done }}\nproc server daemon mailbox<Msg, reply Ack> {{ }}\nproc client mailbox<Msg> {{ send to server: Msg::Ping; }}"),
+        "whose senders must receive its replies",
+    );
+}
+
+#[test]
+fn the_sender_of_a_message_in_an_unordered_mailbox_is_unknown() {
+    rejected_with(&format!("{MESSAGES}proc p mailbox<Msg>(unordered) {{ receive {{ Msg::Ping from s => {{ }} }} }}"), "`from` needs the sender");
+}
+
+#[test]
+fn a_lossy_mailbox_needs_a_droppable_message() {
+    rejected_with(&format!("{LINEAR}proc p daemon mailbox<Job>(lossy) {{ }}"), "is linear: derive `Copy` or implement `Drop`");
+    compiles(&format!("{MESSAGES}proc p daemon mailbox<Msg>(lossy) {{ }}"));
+}
+
+#[test]
+fn an_arm_on_a_linear_message_may_not_discard_fields() {
+    rejected_with(&format!("{LINEAR}proc p daemon mailbox<Job> {{ receive {{ Job::Run {{ .. }} => {{ }} Job::Stop => {{ }} }} }}"), "is linear");
+    rejected_with(&format!("{LINEAR}proc p daemon mailbox<Job> {{ receive {{ Job::Run {{ id: _ }} => {{ }} Job::Stop => {{ }} }} }}"), "is linear");
+    compiles(&format!("{LINEAR}proc p daemon mailbox<Job> {{ receive {{ Job::Run {{ id }} => {{ }} Job::Stop => {{ }} }} }}"));
+}
+
+#[test]
+fn linear_messages_left_queued_are_reported_as_a_leak() {
+    let (_, model_rs) = compiles(&format!("{LINEAR}{MESSAGES}proc p daemon mailbox<Job> {{ }}\nproc q mailbox<Msg> {{ send to p: Job::Stop; }}"));
+    assert!(model_rs.contains("__Message::__0(_) => true, __Message::__1(_) => false"), "Job is linear and Msg is not:\n{model_rs}");
+    assert!(model_rs.contains("fn leaked(s: &State)"), "{model_rs}");
+}
+
+#[test]
+fn nested_locks_must_descend_in_level() {
+    let header = "shared a: Mutex<u64> level 2 = 0;\nshared b: Mutex<u64> level 1 = 0;\nshared c: Mutex<u64> = 0;\n";
+    compiles(&format!("{header}proc p {{ lock x = a {{ lock y = b {{ *y += *x; }} }} }}"));
+    rejected_with(&format!("{header}proc p {{ lock y = b {{ lock x = a {{ *y += *x; }} }} }}"), "a nested lock must have a strictly lower level");
+    rejected_with(&format!("{header}proc p {{ lock x = a {{ lock z = c {{ *z += *x; }} }} }}"), "has no level, and is taken while holding");
+    rejected_with(&format!("{header}proc p {{ lock x = a {{ lock y = a {{ }} }} }}"), "already locked here");
+    rejected_with("shared x: u64 level 1 = 0;\nproc p { }", "only a `Mutex` has a level");
+}
+
+#[test]
+fn a_leveled_lock_is_not_held_across_a_blocking_step() {
+    let header = format!("{MESSAGES}shared a: Mutex<u64> level 1 = 0;\nshared x: u64 = 0;\n");
+    rejected_with(&format!("{header}proc p mailbox<Msg> {{ lock g = a {{ receive {{ Msg::Ping => {{ }} Msg::Pong => {{ }} }} }} }}"), "a leveled lock");
+    rejected_with(&format!("{header}proc p {{ lock g = a {{ let v = load x until |v| v > 0; }} }}"), "a leveled lock");
+}
+
+#[test]
+fn total_code_takes_only_leveled_locks_and_handles_every_message() {
+    let header = format!("{MESSAGES}shared c: Mutex<u64> = 0;\n");
+    rejected_with(&format!("{header}#[total]\nproc p {{ lock g = c {{ }} }}"), "which has no level");
+    rejected_with(&format!("{header}#[total]\nproc p mailbox<Msg> {{ receive {{ Msg::Ping => {{ }} }} }}"), "Pong");
+    compiles(&format!("{header}#[total]\nproc p mailbox<Msg> {{ receive {{ Msg::Ping => {{ }} Msg::Pong => {{ }} }} }}"));
+}
+
+#[test]
+fn start_wakes_a_dormant_process_once() {
+    let (native_rs, model_rs) = compiles("proc w[k in 0..2] dormant { }\nproc boss { start w[1]; }");
+    assert!(native_rs.contains("__gates.wait(__me);") && native_rs.contains("__gates.open(pid::w((1) as usize).index(), \"w\");"), "{native_rs}");
+    assert!(model_rs.contains("was started twice"), "{model_rs}");
+    rejected_with("proc w { }\nproc boss { start w; }", "only a `dormant` process is started");
+    rejected_with("proc w[k in 0..2] dormant { }\nproc boss { start w; }", "member");
+}
+
+#[test]
+fn handler_contracts_and_machine_laws_are_checked_in_the_model() {
+    let source = format!(
+        "{MESSAGES}machine m daemon mailbox<Msg> {{\n var n: u64 = 0;\n ghost bounded: {{ n ≤ 10 }};\n start state A {{\n  on Msg::Ping requires {{ n < 10 }} ensures grows {{ n.old < n.new }} => {{ n += 1; }}\n  on Msg::Pong => {{ }}\n }}\n}}"
+    );
+    let (native_rs, model_rs) = compiles(&source);
+    assert!(model_rs.contains("grows") && model_rs.contains("bounded") && model_rs.contains("__old_n"), "{model_rs}");
+    assert!(!native_rs.contains("__old_n"), "contracts are model-only:\n{native_rs}");
+    rejected_with(&format!("{MESSAGES}machine m daemon mailbox<Msg> {{ var n: u64 = 0; start state A {{ on Msg::Ping requires {{ n.old < 1 }} => {{ }} }} }}"), "cannot read `.old`");
+}
+
+#[test]
+fn a_loop_measure_must_decrease() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { let mut n: u64 = 3; while n > 0 invariant { n ≤ 3 } measure { n } { store x = n; n -= 1; } }");
+    assert!(model_rs.contains("__dg_measure_"), "{model_rs}");
+}
+
+#[test]
+fn eventually_always_is_a_persistence_property() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { store x = 1; }\nproperty settles: eventually always x == 1;");
+    assert!(model_rs.contains("fn persistence()") && model_rs.contains("\"settles\""), "{model_rs}");
+}
+
+#[test]
+fn fairness_items_name_procs() {
+    let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { store x = 1; }\nfair strong p;");
+    assert!(model_rs.contains("fn is_strong(pid: usize) -> bool {\n        if pid >= pid::base_p()"), "{model_rs}");
+    rejected_with("proc p { }\nfair weak q;", "no proc or machine named `q`");
+}
+
+#[test]
+fn an_aligned_shared_item_gets_its_own_cache_line_natively() {
+    let (native_rs, _) = compiles("#[align(64)]\nshared x: u64 = 0;\nproc p { store x = 1; }");
+    assert!(native_rs.contains("#[repr(align(64))]") && native_rs.contains("__g.x.0.store"), "{native_rs}");
+    rejected_with("#[align(48)]\nshared x: u64 = 0;\nproc p { }", "power of two");
+}
+
+#[test]
+fn let_without_mut_is_immutable_natively() {
+    let (native_rs, _) = compiles("shared x: u64 = 0;\nproc p { let a = load x; let mut b = a; b += 1; store x = b; }");
+    assert!(native_rs.contains("let a = ") && native_rs.contains("let mut b = "), "{native_rs}");
+}
+
+#[test]
+fn the_race_verdict_needs_unsafe_cells_the_prototype_lacks() {
+    rejected_with("proc p { }\nexpect [] => race;", "`race` needs an `unsafe` cell");
 }
 
 #[test]
 fn a_transition_may_not_read_process_state() {
-    let error = rejected("shared x: u64 = 0;\nproc p { store x = 1; }\ntransition t: p[0].done();");
-    assert!(error.contains("may read only shared and ghost state"), "{error}");
+    rejected_with("shared x: u64 = 0;\nproc p { store x = 1; }\ntransition t: p[0].done();", "may read only shared and aux state");
 }
 
 #[test]
@@ -128,29 +356,36 @@ fn forall_and_labels_are_sugar_for_iterators_and_label_methods() {
 }
 
 #[test]
+fn clause_symbols_become_rust_operators() {
+    let tokens = lexer::lex("a ≤ b ∧ ¬c ⇒ x.old ≠ x.new").unwrap();
+    let mut olds = Vec::new();
+    let rewritten = lexer::render(&crate::sugar::clause_expr(&tokens, &mut olds).unwrap());
+    assert_eq!(rewritten, "! ( a <= b && ! c ) || ( __old_x != x )");
+    assert_eq!(olds, ["x"]);
+}
+
+#[test]
 fn goto_must_end_its_block() {
-    let error = rejected(&format!(
-        "{MESSAGES}machine m daemon {{ start state A {{ on Msg::Ping => {{ goto B; send Msg::Pong to m; }} }} state B {{ }} }}"
-    ));
-    assert!(error.contains("must be the last statement"), "{error}");
+    rejected_with(
+        &format!("{MESSAGES}machine m daemon mailbox<Msg> {{ start state A {{ on Msg::Ping => {{ goto B; send to m: Msg::Pong; }} }} state B {{ }} }}"),
+        "must be the last statement",
+    );
 }
 
 #[test]
 fn a_machine_needs_a_start_state() {
-    let error = rejected(&format!("{MESSAGES}machine m {{ state A {{ on Msg::Ping => {{ }} }} }}"));
-    assert!(error.contains("needs a `start state`"), "{error}");
+    rejected_with(&format!("{MESSAGES}machine m mailbox<Msg> {{ state A {{ on Msg::Ping => {{ }} }} }}"), "needs a `start state`");
 }
 
 #[test]
 fn a_refinement_maps_every_spec_variable() {
-    let error = rejected(
-        "ghost g: u64 = 0;\nproc p { }\nspec S { var a: u64 = 0; var b: u64 = 0; action go() { a += 1; } }\nrefines S { a: g }",
+    rejected_with(
+        "aux g: u64 = 0;\nproc p { }\nspec S { var a: u64 = 0; var b: u64 = 0; action go() { a += 1; } }\nrefines S { a: g }",
+        "must map `b`",
     );
-    assert!(error.contains("must map `b`"), "{error}");
 }
 
 #[test]
 fn a_waiting_load_names_its_value() {
-    let error = rejected("shared x: u64 = 0;\nproc p { load x until x > 0; }");
-    assert!(error.contains("needs a name for the value"), "{error}");
+    rejected_with("shared x: u64 = 0;\nproc p { load x until x > 0; }", "names the loaded value");
 }

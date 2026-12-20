@@ -141,3 +141,63 @@ pub fn split_top(tokens: &[Token], sep: &str) -> Vec<Tokens> {
     }
     parts
 }
+
+/// Translates a clause's body (`requires`, `ensures`, a machine law, a loop clause) to a Rust
+/// expression the model can evaluate: `≤ ≥ ≠ ∧ ∨ ¬` become Rust operators, `A ⇒ B` becomes
+/// `!(A) || (B)`, and `x.old` and `x.new` become `__old_x` and `x`. Each `x` read as `x.old` is
+/// added to `olds`. A symbol with no Rust meaning is an error rather than a clause left unchecked.
+pub fn clause_expr(tokens: &[Token], olds: &mut Vec<String>) -> Result<Tokens> {
+    let implication = split_top(tokens, "⇒");
+    if implication.len() > 2 {
+        let line = tokens.first().map_or(0, |t| t.line);
+        return Err(Error::at(line, "a clause with two `⇒` needs parentheses"));
+    }
+    if implication.len() == 2 {
+        let line = tokens.first().map_or(0, |t| t.line);
+        let mut out = toks("! (", line);
+        out.extend(clause_expr(&implication[0], olds)?);
+        out.extend(toks(") || (", line));
+        out.extend(clause_expr(&implication[1], olds)?);
+        out.extend(toks(")", line));
+        return Ok(out);
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let suffix = tokens.get(i + 1).filter(|n| n.is(".")).and(tokens.get(i + 2)).map(|n| n.text.as_str());
+        let free = i == 0 || !tokens[i - 1].is(".");
+        if t.is_ident() && free && suffix == Some("old") {
+            if !olds.contains(&t.text) {
+                olds.push(t.text.clone());
+            }
+            out.extend(toks(&format!("__old_{}", t.text), t.line));
+            i += 3;
+            continue;
+        }
+        if t.is_ident() && free && suffix == Some("new") {
+            out.push(t.clone());
+            i += 3;
+            continue;
+        }
+        let rust = match t.text.as_str() {
+            "≤" => "<=",
+            "≥" => ">=",
+            "≠" => "!=",
+            "∧" => "&&",
+            "∨" => "||",
+            "¬" => "!",
+            text if t.kind == Kind::Punct && !text.is_ascii() => {
+                return Err(Error::at(t.line, format!("the prototype cannot check a clause that uses `{text}`")));
+            }
+            _ => {
+                out.push(t.clone());
+                i += 1;
+                continue;
+            }
+        };
+        out.extend(toks(rust, t.line));
+        i += 1;
+    }
+    Ok(out)
+}

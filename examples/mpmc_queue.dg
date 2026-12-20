@@ -5,7 +5,7 @@
 // A consumer claims position `pos` once the sequence equals `pos + 1`, reads, and recycles the slot
 // by storing `pos + CAP`.
 //
-// The specification is linearizability of a FIFO queue, checked with ghost state:
+// The specification is linearizability of a FIFO queue, checked with aux state:
 //   * every dequeued item was enqueued and not yet dequeued (no loss, no duplication, no torn read);
 //   * items from one producer leave in the order that producer enqueued them;
 //   * `try_dequeue` may report "empty" only if no enqueue had completed before the call started and
@@ -20,23 +20,28 @@
 //   + publish_first  publishing the sequence number before writing the item lets a consumer read
 //                    it torn
 //
+// The payload moves with `relaxed` accesses. In the correct order each write to a slot is ordered
+// before its read by the seqcst store and load of `sequence`, so the program is robust and the
+// checker's sequentially consistent exploration covers every behavior. The positions and sequence
+// numbers stay seqcst: weakening the publish would break the "empty" rule above.
+//
 //   danger test examples/mpmc_queue.dg
-//   danger run  examples/mpmc_queue.dg --feature crossbeam_fix    moves 4 million items natively
+//   danger run  examples/mpmc_queue.dg --variant crossbeam_fix    moves 4 million items natively
 
-const CAP: usize = 1024;
-const PER_PRODUCER: u64 = 2_000_000;
+param CAP: usize = 1024;
+param PER_PRODUCER: u64 = 2_000_000;
 model { CAP = 2; PER_PRODUCER = 2; }
-const PRODUCERS: usize = 2;
-const TOTAL: u64 = PRODUCERS as u64 * PER_PRODUCER;
+param PRODUCERS: usize = 2;
 
-const fn initial_sequence() -> [u64; CAP] {
-    let mut sequence = [0; CAP];
-    let mut k = 0;
-    while k < CAP {
-        sequence[k] = k as u64;
-        k += 1;
-    }
-    sequence
+variant crossbeam_fix;
+variant publish_first;
+
+fn total() -> u64 {
+    PRODUCERS as u64 * PER_PRODUCER
+}
+
+fn slot_of(pos: u64) -> usize {
+    (pos % CAP as u64) as usize
 }
 
 fn item(producer: usize, n: u64) -> u64 {
@@ -47,63 +52,63 @@ fn producer_of(item: u64) -> usize {
     ((item - 1) / 1_000_000_000) as usize
 }
 
+#[align(64)]
 shared enqueue_pos: u64 = 0;
+#[align(64)]
 shared dequeue_pos: u64 = 0;
-shared sequence: [u64; CAP] = initial_sequence();
-shared slot: [u64; CAP] = [0; CAP];
+shared sequence: [u64; CAP] = |k| k as u64;
+shared slot: [u64; CAP] = |_| 0;
 
-ghost completed_enqueues: u64 = 0;
-ghost dequeues: u64 = 0;
-ghost in_queue: Vec<u64> = Vec::new();
-ghost last_taken_from: Vec<u64> = vec![0; PRODUCERS];
+aux completed_enqueues: u64 = 0;
+aux dequeues: u64 = 0;
+aux in_queue: Vec<u64> = Vec::new();
+aux last_taken_from: Vec<u64> = vec![0; PRODUCERS];
 
 proc producer[p in 0..PRODUCERS] {
-    for n: u64 in 0..PER_PRODUCER {
-        let value: u64 = item(p, n);
-        let pos: u64 = load enqueue_pos;
+    for n in 0..PER_PRODUCER {
+        let value = item(p, n);
+        let mut pos = load enqueue_pos;
         loop {
-            let seq: u64 = load sequence[pos % CAP as u64];
+            let seq = load sequence[slot_of(pos)];
             if seq == pos {
-                let claimed: bool = cas enqueue_pos, pos, pos + 1;
-                if claimed { break; }
-                pos = load enqueue_pos;
-            } else {
-                pos = load enqueue_pos;
+                let claimed = cas enqueue_pos: pos => pos + 1;
+                if claimed.is_ok() { break; }
             }
+            pos = load enqueue_pos;
         }
-        if cfg!(feature = "publish_first") {
-            store sequence[pos % CAP as u64] = pos + 1;
-            ghost { in_queue.push(value); completed_enqueues += 1; }
-            store slot[pos % CAP as u64] = value;
+        if publish_first {
+            store sequence[slot_of(pos)] = pos + 1;
+            aux { in_queue.push(value); completed_enqueues += 1; }
+            store@relaxed slot[slot_of(pos)] = value;
         } else {
-            store slot[pos % CAP as u64] = value;
-            store sequence[pos % CAP as u64] = pos + 1;
-            ghost { in_queue.push(value); completed_enqueues += 1; }
+            store@relaxed slot[slot_of(pos)] = value;
+            store sequence[slot_of(pos)] = pos + 1;
+            aux { in_queue.push(value); completed_enqueues += 1; }
         }
     }
 }
 
 proc consumer {
-    let received: u64 = 0;
-    let checksum: u64 = 0;
-    while received < TOTAL {
-        ghost let must_find: bool = completed_enqueues > dequeues;
-        let result: Option<u64> = None;
-        let pos: u64 = load dequeue_pos;
+    let mut received: u64 = 0;
+    let mut checksum: u64 = 0;
+    while received < total() {
+        aux let must_find = completed_enqueues > dequeues;
+        let mut result: Option<u64> = None;
+        let mut pos = load dequeue_pos;
         loop {
-            let seq: u64 = load sequence[pos % CAP as u64];
+            let seq = load sequence[slot_of(pos)];
             if seq == pos + 1 {
-                let claimed: bool = cas dequeue_pos, pos, pos + 1;
-                if claimed {
-                    let value: u64 = load slot[pos % CAP as u64];
-                    store sequence[pos % CAP as u64] = pos + CAP as u64;
+                let claimed = cas dequeue_pos: pos => pos + 1;
+                if claimed.is_ok() {
+                    let value = load@relaxed slot[slot_of(pos)];
+                    store sequence[slot_of(pos)] = pos + CAP as u64;
                     result = Some(value);
                     break;
                 }
                 pos = load dequeue_pos;
             } else if seq < pos + 1 {
-                if cfg!(feature = "crossbeam_fix") {
-                    let tail: u64 = load enqueue_pos;
+                if crossbeam_fix {
+                    let tail = load enqueue_pos;
                     if tail == pos { break; }
                     pos = load dequeue_pos;
                 } else {
@@ -115,12 +120,12 @@ proc consumer {
         }
         match result {
             None => {
-                ghost {
+                aux {
                     assert!(!must_find, "try_dequeue reported empty, but an enqueue that finished before it began is still queued");
                 }
             }
             Some(v) => {
-                ghost {
+                aux {
                     let at = in_queue.iter().position(|&x| x == v);
                     assert!(at.is_some(), "dequeued {v}, which is not in the queue (lost, duplicated or torn)");
                     in_queue.remove(at.unwrap());

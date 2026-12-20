@@ -4,6 +4,7 @@ mod gen;
 mod lexer;
 mod model;
 mod native;
+mod ops;
 mod parser;
 mod sema;
 mod sugar;
@@ -17,24 +18,24 @@ use std::time::Instant;
 use ast::{Program, Verdict};
 
 const USAGE: &str = "usage:
-  danger check <file.dg> [--feature NAME]... [--model NAME] [--spec NAME] [--fine] [-- checker options]
-      Model-check the program: explore every interleaving of its step semantics. --model picks a
-      named `model` block of constants; --spec explores one of the file's specs on its own, as TLC
-      would. --fine gives every send and unlock its own transition instead of folding it into the
-      step before it; verdicts must not change, which checks the reduction the default relies on.
-      Checker options: --max-states N, --no-liveness.
+  danger check <file.dg> [--variant NAME]... [--model NAME] [--spec NAME] [--fine] [-- checker options]
+      Model-check the program: explore every interleaving of its step semantics. --variant selects
+      a `variant`; --model picks a named `model` block of params; --spec explores one of the
+      file's specs on its own, as TLC would. --fine gives every send and unlock its own transition
+      instead of folding it into the step before it; verdicts must not change, which checks the
+      reduction the default relies on. Checker options: --max-states N, --no-liveness.
   danger test <file.dg> [--quick] [-- checker options]
       Check every `expect` in the file in both atomicity modes, and each spec that states
       properties of its own. --quick skips expectations marked #[slow].
-  danger run <file.dg> [--feature NAME]...
-      Build the native program (real threads, real atomics, ghost code erased) and run it.
-  danger emit <file.dg> [--feature NAME]... [--model NAME]
+  danger run <file.dg> [--variant NAME]...
+      Build the native program (real threads, real atomics, aux code erased) and run it.
+  danger emit <file.dg> [--variant NAME]... [--model NAME]
       Write the generated Rust for both builds and print where it went.";
 
 struct Invocation {
     command: String,
     file: PathBuf,
-    features: Vec<String>,
+    variants: Vec<String>,
     model: Option<String>,
     spec: Option<String>,
     fine: bool,
@@ -52,7 +53,7 @@ fn parse_args() -> Result<Invocation, String> {
     let mut invocation = Invocation {
         command,
         file,
-        features: Vec::new(),
+        variants: Vec::new(),
         model: None,
         spec: None,
         fine: false,
@@ -61,7 +62,7 @@ fn parse_args() -> Result<Invocation, String> {
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--feature" => invocation.features.push(args.next().ok_or("--feature takes a name")?),
+            "--variant" => invocation.variants.push(args.next().ok_or("--variant takes a name")?),
             "--model" => invocation.model = Some(args.next().ok_or("--model takes a name")?),
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
             "--fine" => invocation.fine = true,
@@ -92,7 +93,7 @@ struct Source {
     display: String,
     stem: String,
     program: Program,
-    features: Vec<String>,
+    variants: Vec<String>,
     crate_dir: PathBuf,
 }
 
@@ -103,38 +104,32 @@ impl Source {
         let display = file.display().to_string();
         let tokens = lexer::lex(&text).map_err(|e| format!("{display}:{e}"))?;
         let program = parser::parse(tokens).map_err(|e| format!("{display}:{e}"))?;
-        let mut features = declared_features(&text);
-        for e in &program.expectations {
-            for f in &e.features {
-                if !features.contains(f) {
-                    return Err(format!("{display}:line {}: no `cfg!(feature = \"{f}\")` reads feature `{f}`", e.line));
-                }
-            }
-        }
-        features.sort();
+        let mut variants: Vec<String> = program.variants.iter().map(|v| v.name.clone()).collect();
+        variants.sort();
         let crate_dir = repo_root().join("target").join("danger").join(&stem);
-        Ok(Source { display, stem, program, features, crate_dir })
+        Ok(Source { display, stem, program, variants, crate_dir })
     }
 
-    /// Generates both builds, with the constants of `model` (the unnamed `model` block when `None`)
-    /// in the model build, and writes the crate.
-    fn generate(&self, model: Option<&str>) -> Result<(), String> {
+    /// Generates both builds, with the params of `model` (the unnamed `model` block when `None`)
+    /// in the model build, and writes the crate. Returns whether the program uses an ordering
+    /// weaker than `seqcst`.
+    fn generate(&self, model: Option<&str>) -> Result<bool, String> {
         let located = |e: diag::Error| format!("{}:{e}", self.display);
         let started = Instant::now();
         let native_program = self.program.for_build(ast::Only::Native);
-        sema::analyze(&native_program).map_err(located)?;
-        let native_rs = native::generate(&native_program, &self.stem);
+        let (native_symbols, _) = sema::analyze(&native_program).map_err(located)?;
+        let native_rs = native::generate(&native_program, &native_symbols, &self.stem);
         let mut model_program = self.program.for_build(ast::Only::Model);
-        model_program.apply_model(model).map_err(located)?;
+        let constraints = model_program.apply_model(model).map_err(located)?;
         let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
-        let model_rs = model::generate(&model_program, &symbols, &infos, &self.stem).map_err(located)?;
+        let model_rs = model::generate(&model_program, &symbols, &infos, &constraints, &self.stem).map_err(located)?;
         eprintln!("danger: front end {:.1} ms ({})", started.elapsed().as_secs_f64() * 1e3, self.display);
 
         std::fs::create_dir_all(self.crate_dir.join("src")).map_err(|e| e.to_string())?;
-        let feature_table: String = self.features.iter().map(|f| format!("{f} = []\n")).collect();
+        let feature_table: String = self.variants.iter().map(|f| format!("{f} = []\n")).collect();
         let manifest = format!(
             "[package]\nname = \"dg_{}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n\n\
-             [[bin]]\nname = \"native\"\npath = \"src/native.rs\"\n\n[[bin]]\nname = \"check\"\npath = \"src/check.rs\"\n\n\
+             [[bin]]\nname = \"{0}-native\"\npath = \"src/native.rs\"\n\n[[bin]]\nname = \"{0}-check\"\npath = \"src/check.rs\"\n\n\
              [features]\n{feature_table}\n[dependencies]\ndanger-rt = {{ path = \"{}\" }}\n\n\
              [profile.release]\ndebug = 1\npanic = \"unwind\"\n",
             self.stem,
@@ -142,24 +137,26 @@ impl Source {
         );
         write_if_changed(&self.crate_dir.join("Cargo.toml"), &manifest)?;
         write_if_changed(&self.crate_dir.join("src").join("native.rs"), &native_rs)?;
-        write_if_changed(&self.crate_dir.join("src").join("check.rs"), &model_rs)
+        write_if_changed(&self.crate_dir.join("src").join("check.rs"), &model_rs)?;
+        Ok(symbols.weak_orderings())
     }
 
-    fn build(&self, bin: &str, features: &[String]) -> Result<PathBuf, String> {
-        for f in features {
-            if !self.features.contains(f) {
-                return Err(format!("{} never tests feature `{f}`", self.display));
+    fn build(&self, bin: &str, variants: &[String]) -> Result<PathBuf, String> {
+        for v in variants {
+            if !self.variants.contains(v) {
+                return Err(format!("{} declares no `variant {v};`", self.display));
             }
         }
         let target_dir = repo_root().join("target").join("danger-build");
+        let bin = format!("{}-{bin}", self.stem);
         let started = Instant::now();
         let mut cargo = Command::new("cargo");
         cargo
-            .args(["build", "--release", "--quiet", "--bin", bin, "--manifest-path"])
+            .args(["build", "--release", "--quiet", "--bin", &bin, "--manifest-path"])
             .arg(self.crate_dir.join("Cargo.toml"))
             .env("CARGO_TARGET_DIR", &target_dir);
-        if !features.is_empty() {
-            cargo.arg("--features").arg(features.join(","));
+        if !variants.is_empty() {
+            cargo.arg("--features").arg(variants.join(","));
         }
         let status = cargo.status().map_err(|e| format!("cannot run cargo: {e}"))?;
         if !status.success() {
@@ -186,7 +183,7 @@ fn drive() -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let bin = if invocation.command == "check" { "check" } else { "native" };
-    let binary = source.build(bin, &invocation.features)?;
+    let binary = source.build(bin, &invocation.variants)?;
     let mut run = Command::new(binary);
     run.args(&invocation.passthrough);
     if invocation.fine {
@@ -202,7 +199,7 @@ fn drive() -> Result<ExitCode, String> {
 /// One checker run of `danger test`.
 struct Run {
     mode: &'static str,
-    features: Vec<String>,
+    variants: Vec<String>,
     model: Option<String>,
     spec: Option<String>,
     expected: Verdict,
@@ -210,7 +207,7 @@ struct Run {
 
 impl Run {
     fn describe(&self) -> String {
-        let mut parts: Vec<String> = self.features.iter().map(|f| format!("+{f}")).collect();
+        let mut parts: Vec<String> = self.variants.iter().map(|f| format!("+{f}")).collect();
         if let Some(m) = &self.model {
             parts.push(format!("model {m}"));
         }
@@ -237,22 +234,23 @@ fn test(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
             continue;
         }
         for mode in ["coarse", "fine"] {
-            runs.push(Run { mode, features: e.features.clone(), model: e.model.clone(), spec: None, expected: e.verdict.clone() });
+            runs.push(Run { mode, variants: e.variants.clone(), model: e.model.clone(), spec: None, expected: e.verdict.clone() });
         }
     }
     for spec in &source.program.specs {
         if !spec.invariants.is_empty() || !spec.properties.is_empty() {
-            runs.push(Run { mode: "spec", features: Vec::new(), model: None, spec: Some(spec.name.clone()), expected: Verdict::Pass });
+            runs.push(Run { mode: "spec", variants: Vec::new(), model: None, spec: Some(spec.name.clone()), expected: Verdict::Pass });
         }
     }
     let mut failures = 0;
     let mut generated_for: Option<Option<String>> = None;
+    let mut weak = false;
     for run in &runs {
         if generated_for.as_ref() != Some(&run.model) {
-            source.generate(run.model.as_deref())?;
+            weak |= source.generate(run.model.as_deref())?;
             generated_for = Some(run.model.clone());
         }
-        let binary = source.build("check", &run.features)?;
+        let binary = source.build("check", &run.variants)?;
         let started = Instant::now();
         let mut command = Command::new(binary);
         command.args(&invocation.passthrough);
@@ -279,7 +277,7 @@ fn test(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
             run.describe(),
             run.mode,
             run.expected.to_string(),
-            found.map_or("no verdict".to_string(), |v| v.to_string()),
+            found.map_or_else(|| if stdout.contains("NOT ROBUST") { "refused: not robust".to_string() } else { "no verdict".to_string() }, |v| v.to_string()),
             started.elapsed().as_secs_f64()
         );
         if !ok {
@@ -288,6 +286,9 @@ fn test(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
                 println!("    | {line}");
             }
         }
+    }
+    if weak {
+        println!("{}: uses orderings weaker than seqcst; a native run on x86-64 does not exercise their weak behaviors, only the checker does", source.display);
     }
     if failures > 0 {
         println!("{}: {failures} mismatches", source.display);
@@ -312,26 +313,14 @@ fn verdict_of(output: &str) -> Option<Verdict> {
         if line.starts_with("DEADLOCK") {
             return Some(Verdict::Deadlock);
         }
+        if line.starts_with("LEAK") {
+            return Some(Verdict::Leak);
+        }
         if line.starts_with("RESULT: PASS") {
             return Some(Verdict::Pass);
         }
     }
     None
-}
-
-fn declared_features(source: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut rest = source;
-    while let Some(at) = rest.find("feature = \"") {
-        rest = &rest[at + "feature = \"".len()..];
-        if let Some(end) = rest.find('"') {
-            let name = rest[..end].to_string();
-            if !found.contains(&name) {
-                found.push(name);
-            }
-        }
-    }
-    found
 }
 
 fn write_if_changed(path: &Path, contents: &str) -> Result<(), String> {

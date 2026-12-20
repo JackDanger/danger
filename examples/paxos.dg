@@ -6,11 +6,11 @@
 //
 // The safety specification is TLA+'s Consensus module, written below as a `spec`: the set of
 // chosen values starts empty and can only ever grow to exactly one value. `refines Consensus` maps
-// the implementation's ghost vote history onto it and checks every transition, not just the end.
+// the implementation's aux vote history onto it and checks every transition, not just the end.
 //
 // Acceptors are P-style machines; proposers are processes with selective receives and timeouts.
-// Each bug is a feature; the expectations at the end of the file state what checking finds:
-//   own_value      a proposer ignores the values in its promises and proposes its own
+// Each bug is a variant; the expectations at the end of the file state what checking finds:
+//   propose_own    a proposer ignores the values in its promises and proposes its own
 //   first_promise  a proposer adopts the value of the first promise that carries one instead of the
 //                  highest-ballot one. Needs three ballots and a minority acceptance to go wrong;
 //                  random testing essentially never hits it
@@ -20,110 +20,121 @@
 
 use std::collections::BTreeSet;
 
-const ACCEPTORS: usize = 3;
-const PROPOSERS: usize = 2;
-const MAJORITY: usize = ACCEPTORS / 2 + 1;
-const ROUNDS: u64 = 50;
-
+param ACCEPTORS: usize = 3;
+param PROPOSERS: usize = 2;
+param ROUNDS_FIRST: u64 = 50;
+param ROUNDS_REST: u64 = 50;
 // The model needs three ballots for the subtle bug: proposer 0 tries twice, proposer 1 once.
-#[model]
-fn rounds_for(p: usize) -> u64 {
-    if p == 0 { 2 } else { 1 }
+model { ROUNDS_FIRST = 2; ROUNDS_REST = 1; }
+
+variant propose_own;
+variant first_promise;
+
+fn majority() -> usize {
+    ACCEPTORS / 2 + 1
 }
 
-#[native]
 fn rounds_for(p: usize) -> u64 {
-    ROUNDS
+    if p == 0 { ROUNDS_FIRST } else { ROUNDS_REST }
 }
 
 fn own_value(p: usize) -> u64 {
     100 + p as u64
 }
 
-enum Msg {
+#[derive(Clone, Copy)]
+enum Request {
     Prepare { ballot: u64 },
-    Promise { ballot: u64, accepted: Option<(u64, u64)> },
     Accept { ballot: u64, value: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Promise { ballot: u64, accepted: Option<(u64, u64)> },
     Accepted { ballot: u64 },
 }
 
 fn chosen_by(votes: &BTreeSet<(u64, u64, usize)>) -> BTreeSet<u64> {
     votes
         .iter()
-        .filter(|(b, v, _)| votes.iter().filter(|(b2, v2, _)| b2 == b && v2 == v).count() >= MAJORITY)
+        .filter(|(b, v, _)| votes.iter().filter(|(b2, v2, _)| b2 == b && v2 == v).count() >= majority())
         .map(|&(_, v, _)| v)
         .collect()
 }
 
-ghost votes: BTreeSet<(u64, u64, usize)> = BTreeSet::new();
-ghost chosen: BTreeSet<u64> = BTreeSet::new();
+aux votes: BTreeSet<(u64, u64, usize)> = BTreeSet::new();
+aux chosen: BTreeSet<u64> = BTreeSet::new();
 
-machine acceptor[a in 0..ACCEPTORS] daemon {
+machine acceptor[a in 0..ACCEPTORS] daemon mailbox<Request, reply Reply> {
     var promised: u64 = 0;
     var accepted: Option<(u64, u64)> = None;
 
     start state Serving {
-        on Msg::Prepare { ballot } from proposer => {
+        on Request::Prepare { ballot } from proposer
+            ensures monotone { promised.old ≤ promised.new }
+        => {
             if ballot > promised {
                 promised = ballot;
-                send Msg::Promise { ballot, accepted } to proposer;
+                send to proposer: Reply::Promise { ballot, accepted };
             }
         }
-        on Msg::Accept { ballot, value } from proposer => {
+        on Request::Accept { ballot, value } from proposer
+            ensures monotone { promised.old ≤ promised.new }
+        => {
             if ballot >= promised {
                 promised = ballot;
                 accepted = Some((ballot, value));
-                ghost {
+                aux {
                     votes.insert((ballot, value, a));
                     chosen = chosen_by(&votes);
                 }
-                send Msg::Accepted { ballot } to proposer;
+                send to proposer: Reply::Accepted { ballot };
             }
         }
     }
 }
 
-proc proposer[p in 0..PROPOSERS] {
-    for round: u64 in 0..rounds_for(p) {
-        let ballot: u64 = round * PROPOSERS as u64 + p as u64 + 1;
+proc proposer[p in 0..PROPOSERS] mailbox<Reply> {
+    for round in 0..rounds_for(p) {
+        let ballot = round * PROPOSERS as u64 + p as u64 + 1;
         for k in 0..ACCEPTORS {
-            send Msg::Prepare { ballot } to acceptor[k];
+            send to acceptor[k]: Request::Prepare { ballot };
         }
-        let promises: usize = 0;
-        let highest: Option<(u64, u64)> = None;
-        let gave_up: bool = false;
-        while promises < MAJORITY && !gave_up {
+        let mut promises: usize = 0;
+        let mut highest: Option<(u64, u64)> = None;
+        let mut gave_up = false;
+        while promises < majority() && !gave_up {
             receive {
-                Msg::Promise { ballot: b, accepted } if b == ballot => {
+                Reply::Promise { ballot: b, accepted } if b == ballot => {
                     promises += 1;
-                    if cfg!(feature = "first_promise") {
+                    if first_promise {
                         if highest.is_none() { highest = accepted; }
                     } else if accepted > highest {
                         highest = accepted;
                     }
                 }
-                Msg::Promise { .. } | Msg::Accepted { .. } => {}
+                Reply::Promise { .. } | Reply::Accepted { .. } => {}
                 else => { gave_up = true; }
             }
         }
         if !gave_up {
             let value: u64 = match highest {
-                Some((_, v)) if !cfg!(feature = "own_value") => v,
+                Some((_, v)) if !propose_own => v,
                 _ => own_value(p),
             };
             for k in 0..ACCEPTORS {
-                send Msg::Accept { ballot, value } to acceptor[k];
+                send to acceptor[k]: Request::Accept { ballot, value };
             }
-            let acks: usize = 0;
-            while acks < MAJORITY && !gave_up {
+            let mut acks: usize = 0;
+            while acks < majority() && !gave_up {
                 receive {
-                    Msg::Accepted { ballot: b } if b == ballot => { acks += 1; }
-                    Msg::Promise { .. } | Msg::Accepted { .. } => {}
+                    Reply::Accepted { ballot: b } if b == ballot => { acks += 1; }
+                    Reply::Promise { .. } | Reply::Accepted { .. } => {}
                     else => { gave_up = true; }
                 }
             }
             if !gave_up {
-                ghost { assert!(chosen.contains(&value), "proposer {p} learned {value}, which is not chosen"); }
+                aux { assert!(chosen.contains(&value), "proposer {p} learned {value}, which is not chosen"); }
                 log!("proposer {p}: value {value} chosen at ballot {ballot}");
                 break;
             }
@@ -150,5 +161,5 @@ refines Consensus {
 
 #[slow]
 expect [] => pass;
-expect [own_value] => violates agreement;
+expect [propose_own] => violates agreement;
 expect [first_promise] => violates agreement;

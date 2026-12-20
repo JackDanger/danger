@@ -5,6 +5,8 @@
 /// `next_prefix` can enumerate the remaining paths depth-first.
 pub struct Oracle {
     pub received_from: Option<usize>,
+    /// Set when a `cas_weak` failed spuriously in this step. A behavior may not do that forever.
+    pub spurious: bool,
     prefix: Vec<usize>,
     arities: Vec<usize>,
     position: usize,
@@ -15,7 +17,7 @@ pub const STEP_FUEL: u64 = 1_000_000;
 
 impl Oracle {
     pub fn new(prefix: Vec<usize>) -> Self {
-        Oracle { received_from: None, prefix, arities: Vec::new(), position: 0, fuel: STEP_FUEL }
+        Oracle { received_from: None, spurious: false, prefix, arities: Vec::new(), position: 0, fuel: STEP_FUEL }
     }
 
     pub fn choose(&mut self, arity: usize) -> usize {

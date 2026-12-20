@@ -121,6 +121,23 @@ pub trait Model {
     fn invariants() -> Vec<Invariant<Self::State>>;
     fn properties() -> Vec<LeadsTo<Self::State>>;
     fn refinements() -> Vec<Box<dyn Refinement<Self::State>>>;
+    /// `eventually always P` properties: every fair behavior reaches a point after which `P`
+    /// holds forever.
+    fn persistence() -> Vec<Invariant<Self::State>> {
+        Vec::new()
+    }
+    /// A `model` block's constraints: the search does not continue from a state that breaks one.
+    fn constraints() -> Vec<Invariant<Self::State>> {
+        Vec::new()
+    }
+    /// A linear message that can never be received, in a state where no process can move.
+    fn leaked(_s: &Self::State) -> Option<String> {
+        None
+    }
+    /// Whether some access is weaker than `seqcst`, so a pass needs the robustness test.
+    fn weak_orderings() -> bool {
+        false
+    }
 }
 
 pub struct Options {
@@ -192,6 +209,7 @@ struct Edge {
     to: u32,
     pid: u16,
     sender: u16,
+    spurious: bool,
 }
 
 const NO_SENDER: u16 = u16::MAX;
@@ -214,6 +232,7 @@ struct Liveness {
     enabled: Vec<u64>,
     p: Vec<Vec<bool>>,
     q: Vec<Vec<bool>>,
+    persistent: Vec<Vec<bool>>,
 }
 
 static PANIC_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
@@ -234,6 +253,15 @@ enum Verdict {
     Pass,
     Fail,
     Incomplete,
+    NotRobust,
+}
+
+/// One successor of a step: the state, the sender it received from, and whether a `cas_weak`
+/// failed spuriously on the way.
+struct Successor<S> {
+    state: S,
+    sender: u16,
+    spurious: bool,
 }
 
 pub fn check<M: Model>(name: &str, options: Options) {
@@ -245,6 +273,7 @@ pub fn check<M: Model>(name: &str, options: Options) {
         Verdict::Pass => ("PASS", 0),
         Verdict::Fail => ("FAIL", 1),
         Verdict::Incomplete => ("INCOMPLETE, the state bound was reached", 2),
+        Verdict::NotRobust => ("REFUSED, the program may have behaviors that are not sequentially consistent", 3),
     };
     println!("\nRESULT: {word} ({seconds:.2}s)");
     std::process::exit(code)
@@ -258,7 +287,7 @@ struct StepPanic {
 
 /// How a process's step attempt ended, and the successor states (with the sender each received
 /// from) along every path through its choices.
-type Successors<S> = Result<(Status, Vec<(S, u16)>), StepPanic>;
+type Successors<S> = Result<(Status, Vec<Successor<S>>), StepPanic>;
 
 /// Every way process `pid` can step from `state`: one successor per path through its choices.
 fn successors<M: Model>(state: &M::State, pid: usize) -> Successors<M::State> {
@@ -278,7 +307,7 @@ fn successors<M: Model>(state: &M::State, pid: usize) -> Successors<M::State> {
                     None if M::is_strong(pid) => STRONG_PROCESS,
                     None => NO_SENDER,
                 };
-                found.push((successor, action))
+                found.push(Successor { state: successor, sender: action, spurious: oracle.spurious })
             }
             Ok(other) => return Ok((other, found)),
         }
@@ -295,9 +324,15 @@ struct Explorer<M: Model> {
     invariants: Vec<Invariant<M::State>>,
     properties: Vec<LeadsTo<M::State>>,
     refinements: Vec<Box<dyn Refinement<M::State>>>,
+    persistence: Vec<Invariant<M::State>>,
+    constraints: Vec<Invariant<M::State>>,
     nodes: Vec<Node>,
     seen: Fingerprints,
     liveness: Option<Liveness>,
+    /// States that break a constraint: kept, never expanded, and never a stopping point.
+    outside: HashSet<u32>,
+    /// The first race on a weak access: its description, the state, and the process that stepped.
+    race: Option<(String, u32, usize)>,
 }
 
 impl<M: Model> Explorer<M> {
@@ -305,11 +340,13 @@ impl<M: Model> Explorer<M> {
         let processes = M::processes(&M::init());
         assert!(processes <= 64, "the prototype checker supports at most 64 processes");
         let properties = if options.check_liveness { M::properties() } else { Vec::new() };
-        let liveness = (!properties.is_empty()).then(|| Liveness {
+        let persistence = if options.check_liveness { M::persistence() } else { Vec::new() };
+        let liveness = (!properties.is_empty() || !persistence.is_empty()).then(|| Liveness {
             edges: Vec::new(),
             enabled: Vec::new(),
             p: vec![Vec::new(); properties.len()],
             q: vec![Vec::new(); properties.len()],
+            persistent: vec![Vec::new(); persistence.len()],
         });
         Explorer {
             name: name.to_string(),
@@ -317,9 +354,13 @@ impl<M: Model> Explorer<M> {
             invariants: M::invariants(),
             properties,
             refinements: M::refinements(),
+            persistence,
+            constraints: M::constraints(),
             nodes: Vec::new(),
             seen: Fingerprints::default(),
             liveness,
+            outside: HashSet::new(),
+            race: None,
         }
     }
 
@@ -334,6 +375,9 @@ impl<M: Model> Explorer<M> {
                 live.p[k].push((property.p)(state));
                 live.q[k].push((property.q)(state));
             }
+            for (k, property) in self.persistence.iter().enumerate() {
+                live.persistent[k].push((property.holds)(state));
+            }
         }
         id
     }
@@ -345,10 +389,10 @@ impl<M: Model> Explorer<M> {
             self.name,
             self.processes,
             self.invariants.len(),
-            self.properties.len(),
+            self.properties.len() + self.persistence.len(),
             self.refinements.len()
         );
-        if !self.properties.is_empty() {
+        if self.liveness.is_some() {
             let strong: Vec<String> = (0..self.processes).filter(|&p| M::is_strong(p)).map(M::process_name).collect();
             println!("assuming weak fairness for: {}", fair.join(", "));
             if !strong.is_empty() {
@@ -381,7 +425,11 @@ impl<M: Model> Explorer<M> {
             let mut enabled = 0u64;
             let mut waiting_on_lock = Vec::new();
             for pid in 0..self.processes {
-                let (status, nexts) = match successors::<M>(&state, pid) {
+                let stepped = successors::<M>(&state, pid);
+                if let Some(race) = crate::hb::take() {
+                    self.race.get_or_insert((race, current, pid));
+                }
+                let (status, nexts) = match stepped {
                     Ok(found) => found,
                     Err(StepPanic { message, choices }) => {
                         println!("\nASSERTION FAILED in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));
@@ -399,7 +447,7 @@ impl<M: Model> Explorer<M> {
                 if !nexts.is_empty() {
                     enabled |= 1 << pid;
                 }
-                for (next, sender) in nexts {
+                for Successor { state: next, sender, spurious } in nexts {
                     transitions += 1;
                     let fp = fingerprint(&next);
                     let target = match self.seen.get(&fp) {
@@ -414,7 +462,11 @@ impl<M: Model> Explorer<M> {
                             if self.nodes.len().is_multiple_of(1_000_000) {
                                 println!("  {} states, {} in the frontier", self.nodes.len(), frontier.len());
                             }
-                            frontier.push_back((id, next.clone()));
+                            if self.constraints.iter().all(|c| (c.holds)(&next)) {
+                                frontier.push_back((id, next.clone()));
+                            } else {
+                                self.outside.insert(id);
+                            }
                             id
                         }
                     };
@@ -432,7 +484,7 @@ impl<M: Model> Explorer<M> {
                         }
                     }
                     if let Some(live) = &mut self.liveness {
-                        live.edges[current as usize].push(Edge { to: target, pid: pid as u16, sender });
+                        live.edges[current as usize].push(Edge { to: target, pid: pid as u16, sender, spurious });
                     }
                 }
             }
@@ -450,15 +502,37 @@ impl<M: Model> Explorer<M> {
                     self.print_trace(current, None);
                     return Verdict::Fail;
                 }
+                if let Some(why) = M::leaked(&state) {
+                    println!("\nLEAK: {why}");
+                    self.print_trace(current, None);
+                    return Verdict::Fail;
+                }
             }
         }
         println!(
             "explored {} distinct states, {transitions} transitions: no invariant, assertion, deadlock or refinement violation",
             self.nodes.len()
         );
+        if let Some((race, at, pid)) = self.race.take() {
+            println!("\nNOT ROBUST: {race}");
+            println!("  No violation is reachable under sequential consistency, but a pass needs every race to be between two seqcst accesses.");
+            println!("  Use a stronger ordering on one of the two accesses, or mark the location #[model(havoc)].");
+            self.print_trace(at, None);
+            println!("  then {} makes the racing access in its next step", M::process_name(pid));
+            return Verdict::NotRobust;
+        }
+        if M::weak_orderings() && self.liveness.is_some() {
+            println!("robust: every race in every explored execution is between two seqcst accesses");
+            println!("assuming every write eventually becomes visible to every thread (needed for liveness under weak orderings)");
+        }
         let mut verdict = Verdict::Pass;
         for k in 0..self.properties.len() {
             if !self.check_leads_to(k) {
+                verdict = Verdict::Fail;
+            }
+        }
+        for k in 0..self.persistence.len() {
+            if !self.check_eventually_always(k) {
                 verdict = Verdict::Fail;
             }
         }
@@ -469,7 +543,7 @@ impl<M: Model> Explorer<M> {
         let Ok((_, nexts)) = successors::<M>(state, pid) else { panic!("replay diverged") };
         nexts
             .into_iter()
-            .map(|(s, _)| s)
+            .map(|successor| successor.state)
             .find(|s| self.seen.get(&fingerprint(s)) == Some(&target))
             .expect("replay diverged: the model is not deterministic")
     }
@@ -564,6 +638,9 @@ impl<M: Model> Explorer<M> {
 
         let fair: u64 = (0..self.processes).filter(|&pid| M::is_fair(pid)).fold(0, |mask, pid| mask | 1 << pid);
         for (id, &is_pending) in pending.iter().enumerate() {
+            if self.outside.contains(&(id as u32)) {
+                continue;
+            }
             let stuck = live.enabled[id] == 0;
             let may_stutter = live.enabled[id] & fair == 0 && live.edges[id].iter().all(|e| e.sender == NO_SENDER);
             if is_pending && (stuck || may_stutter) {
@@ -577,7 +654,7 @@ impl<M: Model> Explorer<M> {
                 return false;
             }
         }
-        if let Some((component, members)) = self.fair_component(&pending) {
+        if let Some((component, members)) = self.fair_component(&pending, None) {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior cycles forever without reaching the goal");
             let entry = component[0];
             let mut steps = prefix_to(entry);
@@ -594,11 +671,46 @@ impl<M: Model> Explorer<M> {
 }
 
 impl<M: Model> Explorer<M> {
+    /// `eventually always P` fails when some fair behavior leaves `P` infinitely often, or stops in
+    /// a state outside `P`.
+    fn check_eventually_always(&self, k: usize) -> bool {
+        let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
+        let name = &self.persistence[k].name;
+        let outside_p: Vec<bool> = live.persistent[k].iter().map(|holds| !holds).collect();
+        let fair: u64 = (0..self.processes).filter(|&pid| M::is_fair(pid)).fold(0, |mask, pid| mask | 1 << pid);
+        for (id, &bad) in outside_p.iter().enumerate() {
+            if !bad || self.outside.contains(&(id as u32)) {
+                continue;
+            }
+            let stuck = live.enabled[id] == 0;
+            let may_stutter = live.enabled[id] & fair == 0 && live.edges[id].iter().all(|e| e.sender == NO_SENDER);
+            if stuck || may_stutter {
+                println!("\nLIVENESS VIOLATED: `{name}`: the system may stop where it does not hold");
+                self.print_behavior(&self.path_from_root(id as u32), None);
+                return false;
+            }
+        }
+        let everywhere = vec![true; outside_p.len()];
+        if let Some((component, members)) = self.fair_component(&everywhere, Some(&outside_p)) {
+            println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior leaves it again and again");
+            let entry = *component.iter().find(|&&s| outside_p[s as usize]).unwrap_or(&component[0]);
+            let mut steps = self.path_from_root(entry);
+            let loop_from = steps.len();
+            for (to, pid) in fair_cycle(&live.edges, entry, &members) {
+                steps.push((pid as usize, to));
+            }
+            self.print_behavior(&steps, Some(loop_from));
+            return false;
+        }
+        println!("liveness `{name}` holds");
+        true
+    }
+
     /// Finds a strongly connected set of `inside` states that a fair behavior can stay in forever:
     /// weak fairness for each fair process, and strong fairness for receiving from each sender.
     /// Streett-style: a component that starves some receive action loses the states where that
     /// action is enabled, and what remains is searched again.
-    fn fair_component(&self, inside: &[bool]) -> Option<(Vec<u32>, HashSet<u32>)> {
+    fn fair_component(&self, inside: &[bool], required: Option<&[bool]>) -> Option<(Vec<u32>, HashSet<u32>)> {
         let live = self.liveness.as_ref()?;
         for component in strongly_connected(&live.edges, inside) {
             let members: HashSet<u32> = component.iter().copied().collect();
@@ -609,6 +721,9 @@ impl<M: Model> Explorer<M> {
             for &s in &component {
                 sometimes_disabled |= !live.enabled[s as usize];
                 for edge in &live.edges[s as usize] {
+                    if edge.spurious {
+                        continue;
+                    }
                     if edge.sender != NO_SENDER {
                         offered.insert((edge.pid, edge.sender));
                     }
@@ -630,7 +745,10 @@ impl<M: Model> Explorer<M> {
             }
             let starved: HashSet<(u16, u16)> = offered.difference(&taken).copied().collect();
             if starved.is_empty() {
-                return Some((component, members));
+                if required.is_none_or(|r| component.iter().any(|&s| r[s as usize])) {
+                    return Some((component, members));
+                }
+                continue;
             }
             let mut rest = vec![false; inside.len()];
             for &s in &component {
@@ -639,7 +757,7 @@ impl<M: Model> Explorer<M> {
                     .any(|e| e.sender != NO_SENDER && starved.contains(&(e.pid, e.sender)));
                 rest[s as usize] = !offers_starved;
             }
-            if let Some(found) = self.fair_component(&rest) {
+            if let Some(found) = self.fair_component(&rest, required) {
                 return Some(found);
             }
         }
@@ -654,7 +772,7 @@ fn fair_cycle(edges: &[Vec<Edge>], entry: u32, members: &HashSet<u32>) -> Vec<(u
         let mut seen = HashSet::from([from]);
         while let Some(at) = queue.pop_front() {
             for &edge in &edges[at as usize] {
-                if !members.contains(&edge.to) {
+                if !members.contains(&edge.to) || edge.spurious {
                     continue;
                 }
                 if goal(edge) {
@@ -678,7 +796,7 @@ fn fair_cycle(edges: &[Vec<Edge>], entry: u32, members: &HashSet<u32>) -> Vec<(u
     };
     let mut labels: Vec<(u16, u16)> = members
         .iter()
-        .flat_map(|&s| edges[s as usize].iter().filter(|e| members.contains(&e.to)).map(|e| (e.pid, e.sender)))
+        .flat_map(|&s| edges[s as usize].iter().filter(|e| members.contains(&e.to) && !e.spurious).map(|e| (e.pid, e.sender)))
         .collect();
     labels.sort();
     labels.dedup();
@@ -718,9 +836,10 @@ fn strongly_connected(edges: &[Vec<Edge>], inside: &[bool]) -> Vec<Vec<u32>> {
         while let Some(&mut (v, ref mut next_edge)) = work.last_mut() {
             let out = &edges[v as usize];
             if *next_edge < out.len() {
-                let w = out[*next_edge].to as usize;
+                let edge = out[*next_edge];
+                let w = edge.to as usize;
                 *next_edge += 1;
-                if !inside[w] {
+                if !inside[w] || edge.spurious {
                     continue;
                 }
                 if index[w] == u32::MAX {

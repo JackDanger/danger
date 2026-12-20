@@ -1,3 +1,4 @@
+use crate::diag::{Error, Result};
 use crate::lexer::Token;
 
 pub type Tokens = Vec<Token>;
@@ -8,16 +9,18 @@ pub enum Only {
     Native,
 }
 
-#[derive(Debug, Clone)]
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Program {
     pub rust_items: Vec<RustItem>,
     pub shared: Vec<Shared>,
-    pub ghosts: Vec<GhostGlobal>,
+    pub auxes: Vec<AuxGlobal>,
+    pub params: Vec<Param>,
+    pub variants: Vec<Variant>,
     pub procs: Vec<Proc>,
     pub invariants: Vec<Invariant>,
     pub transitions: Vec<Invariant>,
     pub properties: Vec<Property>,
+    pub fairness: Vec<FairItem>,
     pub specs: Vec<Spec>,
     pub refinements: Vec<Refines>,
     pub monitors: Vec<Monitor>,
@@ -34,30 +37,26 @@ impl Program {
         program
     }
 
-    /// Replaces each constant that the `model` block `name` sets (the unnamed block when `None`)
-    /// with the block's value. Only the model build calls this.
-    pub fn apply_model(&mut self, name: Option<&str>) -> crate::diag::Result<()> {
+    /// Sets each `param` that the `model` block `name` names (the unnamed block when `None`) to the
+    /// block's value, and returns the block's constraints. Only the model build calls this.
+    pub fn apply_model(&mut self, name: Option<&str>) -> Result<Vec<Tokens>> {
         let config = match name {
             Some(name) => Some(
                 self.models
                     .iter()
                     .find(|m| m.name.as_deref() == Some(name))
-                    .ok_or_else(|| crate::diag::Error::at(0, format!("no `model {name} {{ .. }}` block")))?,
+                    .ok_or_else(|| Error::at(0, format!("no `model {name} {{ .. }}` block")))?,
             ),
             None => self.models.iter().find(|m| m.name.is_none()),
         };
-        let Some(config) = config.cloned() else { return Ok(()) };
-        for (constant, value) in &config.values {
-            let item = self
-                .rust_items
-                .iter_mut()
-                .find(|i| i.keyword == "const" && i.name.as_deref() == Some(constant.as_str()))
-                .ok_or_else(|| crate::diag::Error::at(config.line, format!("`model` sets `{constant}`, which is not a `const`")))?;
-            let equals = item.body.iter().position(|t| t.is("=")).expect("a const has an initializer");
-            let semicolon = item.body.len() - 1;
-            item.body.splice(equals + 1..semicolon, value.iter().cloned());
+        let Some(config) = config.cloned() else { return Ok(Vec::new()) };
+        for (name, value) in &config.values {
+            let param = self.params.iter_mut().find(|p| p.name == *name).ok_or_else(|| {
+                Error::at(config.line, format!("`model` sets `{name}`, which is not a `param`: only a param may differ in a model"))
+            })?;
+            param.value = value.clone();
         }
-        Ok(())
+        Ok(config.constraints)
     }
 }
 
@@ -83,14 +82,41 @@ pub struct Shared {
     pub ty: Tokens,
     pub kind: SharedKind,
     pub init: Tokens,
+    pub level: Option<u32>,
+    pub align: Option<u32>,
+    pub havoc: bool,
     pub line: u32,
 }
 
+impl Shared {
+    /// Whether `init` is a closure from index to element, `|k| ..`, rather than an array value.
+    pub fn init_by_index(&self) -> bool {
+        self.init.first().is_some_and(|t| t.is("|"))
+    }
+}
+
+/// `aux NAME: T = INIT;`: state that only the model runs.
 #[derive(Debug, Clone)]
-pub struct GhostGlobal {
+pub struct AuxGlobal {
     pub name: String,
     pub ty: Tokens,
     pub init: Tokens,
+    pub line: u32,
+}
+
+/// `param NAME: T = V;`: a constant natively, and a value a `model` block may override.
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub ty: Tokens,
+    pub value: Tokens,
+    pub line: u32,
+}
+
+/// `variant NAME;`: a `bool` that is `false` unless an `expect` or `--variant` selects it.
+#[derive(Debug, Clone)]
+pub struct Variant {
+    pub name: String,
     pub line: u32,
 }
 
@@ -100,16 +126,20 @@ pub struct Proc {
     pub index: Option<(String, Tokens, Tokens)>,
     pub daemon: bool,
     pub unfair: bool,
-    pub strong: bool,
-    pub mailbox: Mailbox,
+    pub dormant: bool,
+    pub total: bool,
+    pub mailbox: Option<Mailbox>,
     pub only: Option<Only>,
     pub body: Vec<Stmt>,
+    pub hot_states: Vec<u32>,
     pub line: u32,
 }
 
-/// The delivery discipline of a process's mailbox, from `mailbox(..)`.
-#[derive(Debug, Clone, Copy, Default)]
+/// `mailbox<M, reply R>(disciplines)`: what a process receives, and how its network behaves.
+#[derive(Debug, Clone, Default)]
 pub struct Mailbox {
+    pub message: Tokens,
+    pub reply: Option<Tokens>,
     pub unordered: bool,
     pub lossy: bool,
     pub duplicating: bool,
@@ -126,6 +156,7 @@ pub enum Temporal {
     LeadsTo { p: Tokens, q: Tokens },
     AlwaysEventually { p: Tokens },
     Eventually { p: Tokens },
+    EventuallyAlways { p: Tokens },
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +164,15 @@ pub struct Property {
     pub name: String,
     pub forall: Option<(String, Tokens)>,
     pub formula: Temporal,
+}
+
+/// `fair weak|strong PROC[k];`: fairness on a process set or one member.
+#[derive(Debug, Clone)]
+pub struct FairItem {
+    pub strength: Fairness,
+    pub proc: String,
+    pub member: Option<Tokens>,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -189,7 +229,7 @@ pub struct MonitorState {
     pub handlers: Vec<Handler>,
 }
 
-/// `monitor NAME observes TYPE { .. }`: a P-style specification machine, fed by `announce`.
+/// `monitor NAME observes TYPE { .. }`: a P-style specification machine, fed by `announce(e)`.
 #[derive(Debug, Clone)]
 pub struct Monitor {
     pub name: String,
@@ -200,11 +240,13 @@ pub struct Monitor {
     pub line: u32,
 }
 
-/// `model [NAME] { CONST = EXPR; .. }`: the constants' values for checking.
+/// `model [NAME] { PARAM = EXPR; constraint EXPR; .. }`: the params' values for checking, and the
+/// state constraints that bound the search.
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub name: Option<String>,
     pub values: Vec<(String, Tokens)>,
+    pub constraints: Vec<Tokens>,
     pub line: u32,
 }
 
@@ -214,6 +256,7 @@ pub enum Verdict {
     Violates(String),
     Assertion,
     Deadlock,
+    Leak,
 }
 
 impl std::fmt::Display for Verdict {
@@ -223,18 +266,81 @@ impl std::fmt::Display for Verdict {
             Verdict::Violates(name) => write!(f, "violates {name}"),
             Verdict::Assertion => write!(f, "assertion"),
             Verdict::Deadlock => write!(f, "deadlock"),
+            Verdict::Leak => write!(f, "leak"),
         }
     }
 }
 
-/// `expect [FEATURES] => VERDICT;`
+/// `expect [VARIANTS] [model NAME] => VERDICT;`
 #[derive(Debug, Clone)]
 pub struct Expectation {
-    pub features: Vec<String>,
+    pub variants: Vec<String>,
     pub model: Option<String>,
     pub verdict: Verdict,
     pub slow: bool,
     pub line: u32,
+}
+
+/// The five memory orderings, written `@relaxed` and so on. No `@` means `seqcst`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ordering {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+impl Ordering {
+    pub fn parse(word: &str) -> Option<Ordering> {
+        Some(match word {
+            "relaxed" => Ordering::Relaxed,
+            "acquire" => Ordering::Acquire,
+            "release" => Ordering::Release,
+            "acqrel" => Ordering::AcqRel,
+            "seqcst" => Ordering::SeqCst,
+            _ => return None,
+        })
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Ordering::Relaxed => "relaxed",
+            Ordering::Acquire => "acquire",
+            Ordering::Release => "release",
+            Ordering::AcqRel => "acqrel",
+            Ordering::SeqCst => "seqcst",
+        }
+    }
+
+    /// The Rust ordering the native build emits for this one, exactly.
+    pub fn rust(self) -> &'static str {
+        match self {
+            Ordering::Relaxed => "std::sync::atomic::Ordering::Relaxed",
+            Ordering::Acquire => "std::sync::atomic::Ordering::Acquire",
+            Ordering::Release => "std::sync::atomic::Ordering::Release",
+            Ordering::AcqRel => "std::sync::atomic::Ordering::AcqRel",
+            Ordering::SeqCst => "std::sync::atomic::Ordering::SeqCst",
+        }
+    }
+
+    /// The failure ordering of a `cas` written with one ordering: the strongest load ordering it
+    /// implies.
+    pub fn implied_failure(self) -> Ordering {
+        match self {
+            Ordering::Relaxed | Ordering::Release => Ordering::Relaxed,
+            Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
+            Ordering::SeqCst => Ordering::SeqCst,
+        }
+    }
+
+    pub fn acquires(self) -> bool {
+        matches!(self, Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst)
+    }
+
+    pub fn releases(self) -> bool {
+        matches!(self, Ordering::Release | Ordering::AcqRel | Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -243,39 +349,100 @@ pub struct Place {
     pub index: Option<Tokens>,
 }
 
+/// The read-modify-write of `fetch x OP= v`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rmw {
-    FetchAdd,
-    FetchSub,
-    FetchOr,
-    FetchAnd,
-    Swap,
+pub enum FetchOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
 }
 
-impl Rmw {
+impl FetchOp {
+    pub fn parse(token: &str) -> Option<FetchOp> {
+        Some(match token {
+            "+=" => FetchOp::Add,
+            "-=" => FetchOp::Sub,
+            "&=" => FetchOp::And,
+            "|=" => FetchOp::Or,
+            "^=" => FetchOp::Xor,
+            _ => return None,
+        })
+    }
+
     pub fn method(self) -> &'static str {
         match self {
-            Rmw::FetchAdd => "fetch_add",
-            Rmw::FetchSub => "fetch_sub",
-            Rmw::FetchOr => "fetch_or",
-            Rmw::FetchAnd => "fetch_and",
-            Rmw::Swap => "swap",
+            FetchOp::Add => "fetch_add",
+            FetchOp::Sub => "fetch_sub",
+            FetchOp::And => "fetch_and",
+            FetchOp::Or => "fetch_or",
+            FetchOp::Xor => "fetch_xor",
+        }
+    }
+
+    /// The new value from `__previous` and `__value`; `+=` and `-=` abort on overflow.
+    pub fn update(self) -> &'static str {
+        match self {
+            FetchOp::Add => "__previous.checked_add(__value).expect(\"fetch += overflowed\")",
+            FetchOp::Sub => "__previous.checked_sub(__value).expect(\"fetch -= overflowed\")",
+            FetchOp::And => "__previous & __value",
+            FetchOp::Or => "__previous | __value",
+            FetchOp::Xor => "__previous ^ __value",
+        }
+    }
+
+    pub fn checked(self) -> Option<&'static str> {
+        match self {
+            FetchOp::Add => Some("checked_add"),
+            FetchOp::Sub => Some("checked_sub"),
+            _ => None,
         }
     }
 }
 
+/// An operation on shared state, or the `choose` that a `choose { .. }` desugars to. Every one but
+/// `Choose` is an interleaving point.
 #[derive(Debug, Clone)]
 pub enum Op {
-    Load(Place),
-    LoadUntil(Place, Tokens),
-    Cas(Place, Tokens, Tokens),
-    Rmw(Rmw, Place, Tokens),
+    Load { place: Place, order: Ordering, until: Option<(String, Tokens)> },
+    Store { place: Place, order: Ordering, value: Tokens },
+    Swap { place: Place, order: Ordering, value: Tokens },
+    Fetch { place: Place, order: Ordering, kind: FetchOp, value: Tokens },
+    Cas { place: Place, success: Ordering, failure: Ordering, weak: bool, old: Tokens, new: Tokens },
+    Fence,
     Choose(Tokens),
 }
 
 impl Op {
     pub fn is_interleaving_point(&self) -> bool {
         !matches!(self, Op::Choose(_))
+    }
+
+    pub fn place(&self) -> Option<&Place> {
+        match self {
+            Op::Load { place, .. }
+            | Op::Store { place, .. }
+            | Op::Swap { place, .. }
+            | Op::Fetch { place, .. }
+            | Op::Cas { place, .. } => Some(place),
+            Op::Fence | Op::Choose(_) => None,
+        }
+    }
+
+    /// The orderings the operation is written with, for the robustness test.
+    pub fn orderings(&self) -> Vec<Ordering> {
+        match self {
+            Op::Load { order, .. } | Op::Store { order, .. } | Op::Swap { order, .. } | Op::Fetch { order, .. } => {
+                vec![*order]
+            }
+            Op::Cas { success, failure, .. } => vec![*success, *failure],
+            Op::Fence | Op::Choose(_) => Vec::new(),
+        }
+    }
+
+    pub fn is_weak(&self) -> bool {
+        self.orderings().iter().any(|o| *o != Ordering::SeqCst)
     }
 }
 
@@ -291,9 +458,11 @@ pub struct ReceiveArm {
     pub from: Option<String>,
     pub guard: Option<Tokens>,
     pub body: Vec<Stmt>,
+    pub total: bool,
+    pub line: u32,
 }
 
-/// `else [after(DURATION)] => { .. }` in a `receive`: the timeout.
+/// `else [after DURATION] => { .. }` in a `receive`: the timeout.
 #[derive(Debug, Clone)]
 pub struct Timeout {
     pub duration: Option<Tokens>,
@@ -309,22 +478,20 @@ pub struct Stmt {
 
 #[derive(Debug, Clone)]
 pub enum StmtKind {
-    Let { name: String, ty: Option<Tokens>, ghost: bool, rhs: Rhs },
+    Let { name: String, ty: Option<Tokens>, mutable: bool, aux: bool, rhs: Rhs },
     Assign { name: String, op: Op },
     OpStmt(Op),
-    Store { place: Place, value: Tokens },
-    Lock { name: String, until: Option<Tokens>, body: Vec<Stmt> },
-    Send { message: Tokens, target: Tokens },
+    Lock { guard: String, lock: String, until: Option<Tokens>, body: Vec<Stmt> },
+    Send { target: Tokens, message: Tokens },
     Receive { id: usize, arms: Vec<ReceiveArm>, defers: Vec<Tokens>, timeout: Option<Timeout> },
-    Announce(Tokens),
     Goto(String),
-    Ghost(Tokens),
-    Assert(Tokens),
+    Aux(Tokens),
     Label(String),
+    Start { proc: String, member: Option<Tokens> },
     If { cond: Tokens, then: Vec<Stmt>, otherwise: Option<Vec<Stmt>> },
     While { cond: Tokens, body: Vec<Stmt> },
     Loop { body: Vec<Stmt> },
-    For { var: String, ty: Option<Tokens>, iter: Tokens, body: Vec<Stmt> },
+    For { var: String, iter: Tokens, body: Vec<Stmt> },
     Match { scrutinee: Tokens, arms: Vec<(Tokens, Vec<Stmt>)> },
     Block(Vec<Stmt>),
     Break,
@@ -367,17 +534,47 @@ impl Stmt {
         }
     }
 
+    pub fn children_mut(&mut self) -> Vec<&mut Vec<Stmt>> {
+        match &mut self.kind {
+            StmtKind::Lock { body, .. }
+            | StmtKind::While { body, .. }
+            | StmtKind::Loop { body }
+            | StmtKind::For { body, .. }
+            | StmtKind::Block(body) => vec![body],
+            StmtKind::If { then, otherwise, .. } => {
+                let mut v = vec![then];
+                if let Some(o) = otherwise {
+                    v.push(o);
+                }
+                v
+            }
+            StmtKind::Match { arms, .. } => arms.iter_mut().map(|(_, b)| b).collect(),
+            StmtKind::Receive { arms, timeout, .. } => {
+                let mut v: Vec<&mut Vec<Stmt>> = arms.iter_mut().map(|a| &mut a.body).collect();
+                if let Some(timeout) = timeout {
+                    v.push(&mut timeout.body);
+                }
+                v
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn op(&self) -> Option<&Op> {
+        match &self.kind {
+            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => Some(op),
+            _ => None,
+        }
+    }
+
     pub fn is_loop(&self) -> bool {
         matches!(self.kind, StmtKind::While { .. } | StmtKind::Loop { .. } | StmtKind::For { .. })
     }
 
     pub fn is_interleaving_point(&self) -> bool {
         match &self.kind {
-            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => {
-                op.is_interleaving_point()
-            }
-            StmtKind::Store { .. } | StmtKind::Lock { .. } | StmtKind::Label(_) | StmtKind::Receive { .. } => true,
-            _ => false,
+            StmtKind::Lock { .. } | StmtKind::Label(_) | StmtKind::Receive { .. } => true,
+            _ => self.op().is_some_and(Op::is_interleaving_point),
         }
     }
 
@@ -399,4 +596,25 @@ impl Stmt {
     pub fn needs_lowering(&self) -> bool {
         self.contains_interleaving_point() || self.escapes(0)
     }
+}
+
+/// Calls `visit` on every statement in `stmts`, depth first.
+pub fn walk(stmts: &[Stmt], visit: &mut dyn FnMut(&Stmt)) {
+    for s in stmts {
+        visit(s);
+        for child in s.children() {
+            walk(child, visit);
+        }
+    }
+}
+
+/// Calls `visit` on every statement in `stmts`, depth first, allowing it to rewrite each.
+pub fn walk_mut(stmts: &mut [Stmt], visit: &mut dyn FnMut(&mut Stmt) -> Result<()>) -> Result<()> {
+    for s in stmts {
+        visit(s)?;
+        for child in s.children_mut() {
+            walk_mut(child, visit)?;
+        }
+    }
+    Ok(())
 }

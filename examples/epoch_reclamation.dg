@@ -8,10 +8,10 @@
 // global epoch it saw, reads through `head`, then unpins. The writer retires a replaced node with
 // the epoch at which it was unlinked, advances the global epoch only when every pinned reader has
 // caught up with it, and frees a node two epochs after its retirement. Freeing scribbles POISON over
-// the slot, and a ghost generation counter per slot makes any use after free an assertion failure
+// the slot, and an aux generation counter per slot makes any use after free an assertion failure
 // even if the slot has already been reused.
 //
-// Each bug is a feature, and the expectations at the end of the file state what checking finds:
+// Each bug is a variant, and the expectations at the end of the file state what checking finds:
 //   lag_one          frees one epoch after retirement instead of two
 //   load_before_pin  the reader reads `head` before announcing its pin (the reason crossbeam's
 //                    `pin` issues a SeqCst fence)
@@ -20,84 +20,84 @@
 //   danger test examples/epoch_reclamation.dg
 //   danger run  examples/epoch_reclamation.dg     runs it natively
 
-const READERS: usize = 2;
-const SLOTS: usize = 4;
-const UPDATES: u64 = 300_000;
-const READS: u64 = 1_000_000;
+param READERS: usize = 2;
+param SLOTS: usize = 4;
+param UPDATES: u64 = 300_000;
+param READS: u64 = 1_000_000;
 model { UPDATES = 3; READS = 2; }
+
+variant lag_one;
+variant load_before_pin;
+variant skip_stale;
+
 const POISON: u64 = u64::MAX;
 const PINNED: u64 = 1;
-const LAG: u64 = if cfg!(feature = "lag_one") { 1 } else { 2 };
 
-const fn initial_memory() -> [u64; SLOTS] {
-    let mut memory = [POISON; SLOTS];
-    memory[0] = 0;
-    memory
+fn lag() -> u64 {
+    if lag_one { 1 } else { 2 }
 }
 
 shared global_epoch: u64 = 0;
-shared local_epoch: [u64; READERS] = [0; READERS];
+shared local_epoch: [u64; READERS] = |_| 0;
 shared head: usize = 0;
-shared memory: [u64; SLOTS] = initial_memory();
+shared memory: [u64; SLOTS] = |k| if k == 0 { 0 } else { POISON };
 
-ghost generation: [u64; SLOTS] = [0; SLOTS];
+aux generation: [u64; SLOTS] = [0; SLOTS];
 
 proc writer {
-    let free: Vec<usize> = (1..SLOTS).rev().collect();
-    let retired: Vec<(usize, u64)> = Vec::new();
-    for version: u64 in 1..UPDATES + 1 {
+    let mut free: Vec<usize> = (1..SLOTS).rev().collect();
+    let mut retired: Vec<(usize, u64)> = Vec::new();
+    for version in 1..UPDATES + 1 {
         loop {
-            let epoch: u64 = load global_epoch;
-            let everyone_current: bool = true;
-            for r: usize in 0..READERS {
-                let announced: u64 = load local_epoch[r];
-                let pinned: bool = announced & PINNED == PINNED;
-                let behind: bool = announced >> 1 != epoch;
-                if pinned && behind && !(cfg!(feature = "skip_stale") && announced >> 1 < epoch) {
+            let epoch = load global_epoch;
+            let mut everyone_current = true;
+            for r in 0..READERS {
+                let announced = load local_epoch[r];
+                let pinned = announced & PINNED == PINNED;
+                let behind = announced >> 1 != epoch;
+                if pinned && behind && !(skip_stale && announced >> 1 < epoch) {
                     everyone_current = false;
                 }
             }
             if everyone_current {
                 store global_epoch = epoch + 1;
             }
-            let now: u64 = load global_epoch;
-            let reclaimable: Vec<usize> = retired.iter().filter(|(_, at)| at + LAG <= now).map(|(slot, _)| *slot).collect();
-            retired.retain(|(_, at)| at + LAG > now);
+            let now = load global_epoch;
+            let mut reclaimable: Vec<usize> = retired.iter().filter(|(_, at)| at + lag() <= now).map(|(slot, _)| *slot).collect();
+            retired.retain(|(_, at)| at + lag() > now);
             while !reclaimable.is_empty() {
                 let slot: usize = reclaimable.pop().unwrap();
                 store memory[slot] = POISON;
-                ghost { generation[slot] += 1; }
+                aux { generation[slot] += 1; }
                 free.push(slot);
             }
             if !free.is_empty() { break; }
         }
         let slot: usize = free.pop().unwrap();
         store memory[slot] = version;
-        let unlinked: usize = swap head, slot;
-        let retired_at: u64 = load global_epoch;
-        retired.push((unlinked, retired_at));
+        let unlinked = swap head = slot;
+        retired.push((unlinked, load global_epoch));
     }
     log!("writer published {UPDATES} versions");
 }
 
 proc reader[r in 0..READERS] {
-    let newest: u64 = 0;
-    for n: u64 in 0..READS {
-        let node: usize = 0;
-        if cfg!(feature = "load_before_pin") {
+    let mut newest: u64 = 0;
+    for n in 0..READS {
+        let mut node: usize = 0;
+        aux let mut birth: u64 = 0;
+        if load_before_pin {
             node = load head;
-            ghost let birth: u64 = generation[node];
-            let seen: u64 = load global_epoch;
-            store local_epoch[r] = seen << 1 | PINNED;
+            aux { birth = generation[node]; }
+            store local_epoch[r] = (load global_epoch) << 1 | PINNED;
         } else {
-            let seen: u64 = load global_epoch;
-            store local_epoch[r] = seen << 1 | PINNED;
+            store local_epoch[r] = (load global_epoch) << 1 | PINNED;
             node = load head;
-            ghost let birth: u64 = generation[node];
+            aux { birth = generation[node]; }
         }
-        let value: u64 = load memory[node];
-        ghost { assert!(generation[node] == birth, "reader {r} read slot {node} after it was freed"); }
-        assert value != POISON;
+        let value = load memory[node];
+        aux { assert!(generation[node] == birth, "reader {r} read slot {node} after it was freed"); }
+        assert!(value != POISON);
         newest = newest.max(value);
         store local_epoch[r] = 0;
     }

@@ -85,3 +85,70 @@ pub fn spin_wait(attempt: &mut u32) {
         std::thread::yield_now();
     }
 }
+
+/// A held `Mutex` with its condition variable: dropping it unlocks and wakes every waiter, on any
+/// exit from the `lock` block.
+pub struct Locked<'a, T> {
+    guard: Option<std::sync::MutexGuard<'a, T>>,
+    released: &'a Condvar,
+}
+
+/// `lock g = m [until COND]`: waits until the lock is free and `COND` holds of its data.
+pub fn lock<'a, T>(mutex: &'a Mutex<T>, released: &'a Condvar, until: impl Fn(&T) -> bool) -> Locked<'a, T> {
+    let mut guard = mutex.lock().unwrap();
+    while !until(&guard) {
+        guard = released.wait(guard).unwrap();
+    }
+    Locked { guard: Some(guard), released }
+}
+
+impl<T> std::ops::Deref for Locked<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl<T> std::ops::DerefMut for Locked<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for Locked<'_, T> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.released.notify_all();
+    }
+}
+
+/// The start gates of `dormant` processes: each waits at its gate until a `start` opens it.
+pub struct Gates {
+    opened: Mutex<Vec<bool>>,
+    changed: Condvar,
+}
+
+impl Gates {
+    pub fn new(processes: usize) -> Self {
+        Gates { opened: Mutex::new(vec![false; processes]), changed: Condvar::new() }
+    }
+
+    pub fn open(&self, pid: usize, name: &str) {
+        let mut opened = self.opened.lock().unwrap();
+        assert!(!opened[pid], "{name} was started twice");
+        opened[pid] = true;
+        self.changed.notify_all();
+    }
+
+    pub fn wait(&self, pid: usize) {
+        let mut opened = self.opened.lock().unwrap();
+        while !opened[pid] {
+            opened = self.changed.wait(opened).unwrap();
+        }
+    }
+
+    pub fn is_open(&self, pid: usize) -> bool {
+        self.opened.lock().unwrap()[pid]
+    }
+}
