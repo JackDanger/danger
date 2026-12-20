@@ -42,7 +42,7 @@ Files:
 ```
 rattle mir  (per crate: core os access heap global alloc std, then the program)  ->  *.rtm
 mir-llvm emit --crate NAME --target x86_64|aarch64  ->  prog.ll
-clang-19 -O3 -march=x86-64-v3|armv8.2-a -c prog.ll; clang-19 -O2 -ffreestanding runtime.c
+clang-19 -O3 -march=x86-64-v3|armv8-a -moutline-atomics -c prog.ll; clang-19 -O2 -ffreestanding runtime.c
 ld.lld -static -nostdlib  ->  executable
 ```
 
@@ -684,7 +684,7 @@ its own test, comparing `size_of` and tag placement for every type in std agains
 
    | Target | Before | Now |
    |---|---|---|
-   | `armv8.2-a`, the default | `ldr`, `str`, `ldadd` | `ldar`, `str`, `ldadda` |
+   | `armv8-a` with outline atomics, the default | `ldr`, `str`, `ldadd` | `ldar`, `str`, `bl __aarch64_ldadd4_acq` |
    | `+rcpc` or `neoverse-n1` | `ldr`, `str`, `ldadd` | `ldapr`, `str`, `ldadda` |
    | x86-64 | `movl`, `movl`, `lock xaddl` | the same |
 
@@ -696,6 +696,32 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    `neoverse-n1` build 248, and the `+rcpc` build prints what the default build prints under
    `qemu-aarch64`. qemu shows that `ldapr` runs, not the ordering, since it runs AArch64 threads
    with the host's stronger order.
+
+   **The AArch64 default is rustc's.** rustc's `aarch64-unknown-linux-gnu` is v8.0 with
+   `+outline-atomics`, and so is `compile.sh`'s default: `-march=armv8-a -moutline-atomics` for
+   the program, the runtime and the unwinder. Every read-modify-write and compare-exchange calls
+   one of compiler-rt's `__aarch64_*` helpers, vendored from llvmorg-19.1.7 as
+   `runtime/compiler-rt/aarch64/lse.S` and built by `runtime/outline_atomics.sh`, which takes
+   LSE's instruction when `__aarch64_have_lse_atomics` is set and an exclusive pair otherwise.
+   libc sets that flag in rustc's programs; here `rattle_start` sets it from `AT_HWCAP`'s
+   `HWCAP_ATOMICS` bit. So a binary runs on Cortex-A72 and Graviton1 and uses LSE where the core
+   has it. Against `rustc -O` on the same operations, the default code is the same in kind:
+
+   | Operation | `rustc -O` | `mir-llvm`'s default |
+   |---|---|---|
+   | `Acquire` load, `SeqCst` load | `ldar` | `ldar` |
+   | `Release` store | `stlr` | `stlr` |
+   | `AcqRel` `fetch_add` | `bl __aarch64_ldadd8_acq_rel` | `bl __aarch64_ldadd8_acq_rel` |
+   | `SeqCst` `swap` | `bl __aarch64_swp4_acq_rel` | `bl __aarch64_swp4_acq_rel` |
+   | `compare_exchange` | `bl __aarch64_cas8_acq_rel` | `bl __aarch64_cas8_acq_rel` |
+
+   The one difference is the relaxed row above: rustc's `Relaxed` is `ldr`, `str` and the `_relax`
+   helpers, and Rattle's relaxed read stays `ldar` and its helpers `_acq`, which is what the proof
+   allows. `--target-cpu` or `--target-feature +lse` gives inline LSE, as in rustc. Under
+   `qemu-aarch64 -cpu cortex-a72`, which has no LSE and would fault on one, and under `-cpu max`,
+   `store_buffering`, `mpmc`, `threads` and `many_threads` exit 0 and print the same, and their
+   only LSE instructions are inside the helpers. `differential.sh` over the 46-program corpus
+   agrees with the interpreter on AArch64 under both CPUs, with no LLVM failure.
 6. **A layout test** that compares `size_of` and tag placement for every std type against
    `compiler/backend/abi/layout`.
 7. **Real AArch64 hardware** for timing. qemu gives correctness, not speed.
