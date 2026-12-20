@@ -120,7 +120,8 @@ lines) is unchanged. The rest is the architecture-specific code.
     by the signal, since the back end's theorem has no run that ends by the program's own signal.
   - The `thiserror` derive becomes four hand-written impls (`error.rs`).
 - **Dependencies become stub crates** with the API gzippy uses, written against Danger's `std`:
-  - `Mmap` reads the file;
+  - `Mmap` reads the file. On silesia, a Cargo build that reads instead of mapping takes 9% longer
+    to decompress at `-p1`, 20% at `-p4`, and 31% longer to compress at `-1 -p4`;
   - `writev` writes each slice;
   - rpmalloc is the `std` allocator, with a size header;
   - `num_cpus` is `available_parallelism`.
