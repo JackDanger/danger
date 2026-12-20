@@ -25,6 +25,9 @@
     lane, and only `scripts/bench-quiet.sh` uses it. Lanes serve waiters in arrival order
     (`lane queue`), so a lane job ends within an hour: a longer run that fits in memory, such as
     model checking, Miri or a sweep, takes `MEMORY_MAX=6G light` instead.
+  - `LANE_PRIORITY=high` puts a lane job ahead of normal waiters. Only the critical path to early
+    adopters takes it: the fork's explorer and lowering reaching every example's expected verdict,
+    and mir-llvm release builds at least as fast as `rustc -O` on gzippy and `bench/`.
   - A push to `fork danger` holds `~/push.lock` on the build host from the rebase onto
     `fork/danger` through the bootstrap to the push (`flock ~/push.lock lane --both ...`), so no
     other push lands between them and forces another bootstrap. Do everything else first.
