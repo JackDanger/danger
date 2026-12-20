@@ -39,7 +39,7 @@ fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_varian
     std::fs::write(&source, &native_rs).unwrap();
     for (variants, expected) in [(vec![], "quiet 2\n"), (vec!["loud".to_string()], "loud 2\n")] {
         let output = dir.join(format!("test{}", variants.len()));
-        Build { source: &source, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::X86_64, release: false, output: &output }
+        Build { source: &source, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::X86_64, release: false, target_cpu: None, output: &output }
             .run()
             .unwrap();
         let run = std::process::Command::new(&output).output().unwrap();
@@ -52,7 +52,7 @@ fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_varian
 fn only_the_llvm_back_end_targets_aarch64() {
     let source = std::path::Path::new("unused.rs");
     for backend in [Backend::Rustc, Backend::Rattle, Backend::RattleO3] {
-        let build = Build { source, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: false, output: source };
+        let build = Build { source, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: false, target_cpu: None, output: source };
         assert!(build.run().unwrap_err().contains("x86-64 only"));
     }
     assert_eq!(Backend::parse("rattle-o3"), Ok(Backend::RattleO3));

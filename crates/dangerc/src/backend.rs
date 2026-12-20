@@ -71,6 +71,8 @@ pub struct Build<'a> {
     pub target: Target,
     /// Integer overflow wraps instead of panicking, as in Rust's release builds.
     pub release: bool,
+    /// The processor the code may assume, or the back end's default.
+    pub target_cpu: Option<&'a str>,
     pub output: &'a Path,
 }
 
@@ -102,7 +104,11 @@ impl Build<'_> {
         let mut rustc = Command::new("rustc");
         let checks = if self.release { "off" } else { "on" };
         rustc.args(["--edition", "2021", "-O", "-C", "strip=debuginfo", "--crate-name", self.crate_name]);
-        rustc.arg("-C").arg(format!("overflow-checks={checks}")).arg("-C").arg(format!("debug-assertions={checks}")).arg("-o");
+        rustc.arg("-C").arg(format!("overflow-checks={checks}")).arg("-C").arg(format!("debug-assertions={checks}"));
+        if let Some(cpu) = self.target_cpu {
+            rustc.arg("-C").arg(format!("target-cpu={cpu}"));
+        }
+        rustc.arg("-o");
         rustc.arg(self.output).arg(self.source);
         for v in self.variants {
             rustc.arg("--cfg").arg(format!("feature=\"{v}\""));
@@ -123,11 +129,16 @@ impl Build<'_> {
         }
         let features: String = self.variants.iter().map(|v| format!(" --feature {v}")).collect();
         let release = if self.release { " --release" } else { "" };
+        let cpu = match self.target_cpu {
+            Some(cpu) if cpu.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') => format!(" --target-cpu {cpu}"),
+            Some(cpu) => return Err(format!("no target CPU {cpu}")),
+            None => String::new(),
+        };
         let dir = format!("\"$HOME/dg/build/{}-{}-{}{}\"", self.crate_name, self.backend.name(), self.target.name(), release.replace(" --", "-"));
         let script = format!(
             "set -euo pipefail\nmkdir -p {dir}\ncat > {dir}/rattle-build.sh <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
              cat > {dir}/{name}.rs <<'{END_OF_TEXT}'\n{program}{END_OF_TEXT}\n\
-             bash {dir}/rattle-build.sh --backend {backend} --target {target}{release}{features} {dir}/{name}.rs {dir}/{name} >&2\n\
+             bash {dir}/rattle-build.sh --backend {backend} --target {target}{release}{cpu}{features} {dir}/{name}.rs {dir}/{name} >&2\n\
              cat {dir}/{name}\n",
             name = self.crate_name,
             backend = self.backend.name(),

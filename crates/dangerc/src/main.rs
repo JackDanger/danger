@@ -32,10 +32,13 @@ const USAGE: &str = "usage:
   danger run <file.dg> [--variant NAME]... [--backend NAME] [--target NAME] [--release]
       Build the native program (real threads, real atomics, aux code erased) and run it. An
       AArch64 build runs under qemu-aarch64.
-  danger build <file.dg> [--variant NAME]... [--backend NAME] [--target NAME] [--release] [--output PATH]
+  danger build <file.dg> [--variant NAME]... [--backend NAME] [--target NAME] [--release]
+               [--target-cpu NAME] [--output PATH]
       Build the native program and print the executable's path. An integer overflow panics, unless
       --release makes it wrap, as Rust's release builds do. `danger check` reports an overflow
-      either way. The program is one Rust file, which every back end compiles unchanged:
+      either way. --target-cpu picks the instructions rustc and llvm may use, such as x86-64-v3 or
+      native; by default rustc targets baseline x86-64 and llvm x86-64-v3. The program is one Rust
+      file, which every back end compiles unchanged:
         rustc      rustc -O, here (the default)
         rattle     the Rattle fork's own back end, unoptimized
         rattle-o3  the Rattle fork's own back end at -O3
@@ -62,6 +65,7 @@ struct Invocation {
     backend: Backend,
     target: Target,
     release: bool,
+    target_cpu: Option<String>,
     output: Option<PathBuf>,
     passthrough: Vec<String>,
 }
@@ -84,6 +88,7 @@ fn parse_args() -> Result<Invocation, String> {
         backend: Backend::Rustc,
         target: Target::X86_64,
         release: false,
+        target_cpu: None,
         output: None,
         passthrough: Vec::new(),
     };
@@ -97,6 +102,7 @@ fn parse_args() -> Result<Invocation, String> {
             "--backend" => invocation.backend = Backend::parse(&args.next().ok_or("--backend takes a name")?)?,
             "--target" => invocation.target = Target::parse(&args.next().ok_or("--target takes a name")?)?,
             "--release" => invocation.release = true,
+            "--target-cpu" => invocation.target_cpu = Some(args.next().ok_or("--target-cpu takes a name")?),
             "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
             "--" => invocation.passthrough.extend(args.by_ref()),
             other => return Err(format!("unknown option {other}\n{}", usage())),
@@ -200,6 +206,7 @@ impl Source {
             backend: invocation.backend,
             target: invocation.target,
             release: invocation.release,
+            target_cpu: invocation.target_cpu.as_deref(),
             output: &output,
         }
         .run()?;

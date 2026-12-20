@@ -1,24 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--feature NAME]... SOURCE.rs OUTPUT
+usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--feature NAME]... SOURCE.rs OUTPUT
 
 Builds a single-file Danger native program with the Rattle fork, on the build host. With --release,
 the program is built without debug assertions, so its integer overflow wraps as in Rust's release
-builds; otherwise it panics.
+builds; otherwise it panics. --target-cpu sets the processor that LLVM builds may assume.
   RATTLE          the compiler (default ~/rattle/rattle/build/rattle)
   RATTLE_SOURCES  the fork's rattle/ directory (default ~/rattle/rattle)
   RATTLE_LIBRARY  the built standard library (default \$RATTLE_SOURCES/bazel-bin/library)
   MIR_LLVM        a copy of the fork's tools/mir-llvm, built with cargo (default ~/dg/mir-llvm)
   MIR_CACHE       where the library's MIR is kept between builds (default ~/dg/mir)"
 
-backend= target=x86_64 release= features=() positional=()
+backend= target=x86_64 release= target_cpu= features=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
     --target) target=$2; shift 2 ;;
     --feature) features+=("$2"); shift 2 ;;
     --release) release=1; shift ;;
+    --target-cpu) target_cpu=$2; shift 2 ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) positional+=("$1"); shift ;;
   esac
@@ -71,7 +72,7 @@ case $backend in
       library_mir+=("$cache/$crate.rtm")
     done
     write_mir "$name" "$source_file" "$output.rtm" "${options[@]}" $(interfaces "${crates[@]}")
-    MIR_LLVM=$mir_llvm/target/release/mir-llvm "$mir_llvm/compile.sh" --crate "$name" --target "$target" \
+    MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$name" --target "$target" \
       --output "$output" "${library_mir[@]}" "$output.rtm"
     ;;
   *) echo "$usage" >&2; exit 2 ;;
