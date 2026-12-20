@@ -645,9 +645,37 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    one change and one lemma for the proof track. The change: core's spec for `Relaxed` stops
    promising acquire and release (today `atomic.rt` says every read acquires), since otherwise code
    verified under that promise would race on AArch64, and Danger's checker would inherit the gap.
-   The lemma: LLVM's `monotonic` load, store and read-modify-write refine that new `Relaxed` spec
-   row, keeping coherence and atomicity and transferring no view. It is not that `monotonic`
-   refines MIR's `AcquireRelease`, which is false.
+   The lemma as first planned, that LLVM's `monotonic` refines that new `Relaxed` row, is false
+   (`proofs/src/Relaxed.antt`). Rattle's machine forbids load buffering whatever the ordering:
+   an access's number is its place in the run, and a read takes only a message already written
+   (`the_machine_has_no_reads_from_cycle`). `monotonic` allows load buffering, and so do
+   AArch64's plain `ldr` and `str` (`monotonic_allows_load_buffering`,
+   `plain_ldr_and_str_allow_load_buffering`). So a program Rattle proves never shows
+   `r0 = r1 = 1` could show it. One fact about the compiled code closes the gap: each relaxed
+   load is ordered before every later write of its thread. From `aarch64.cat`'s facts (`ob`
+   acyclic, external reads-from in `ob`, internal reads after their writes in program order),
+   that leaves no execution with a cycle in program order and reads-from
+   (`ordering_loads_before_later_writes_forbids_every_reads_from_cycle`). Three lowerings give
+   it: `ldapr` for relaxed loads, `stlr` for relaxed stores, or `ldr` followed by a branch on
+   the loaded value, which is RC11's mapping for ARM (Lahav et al., PLDI 2017). The branch must
+   be inline assembly after the `monotonic` load, so LLVM cannot remove it. That LLVM keeps the
+   assembly where it stands is the assembly's contract, not proved. Message passing through
+   `fence release` and `fence acquire` (`dmb ish`, `dmb ishld`) keeps its order
+   (`fences_forbid_stale_message_passing`).
+
+   herd7 7.56.3 checked each verdict on the tests in `proofs/litmus/`, built from source on the
+   build host with `herd.exe -set-libdir herd/libdir -model aarch64.cat T.litmus`:
+   - `LB`: Sometimes. `LB+ctrls`, `LB+ldaprs` and `LB+stlrs`: Never.
+   - `MP`: Sometimes. `MP+dmb.ish+dmb.ishld`: Never.
+   - With `-model` set to `c11_simp.cat`, `c11_partialSC.cat` or `c11_orig.cat`, `LB-C` is
+     Sometimes. With `rc11.cat` it is Never.
+
+   Still open: that every AArch64 execution of the lowered code is a run of Rattle's machine with
+   the relaxed row. That needs a linear order of program order and reads-from, which the theorem
+   above gives, and that each read's message is one its thread's view allows. The views the fences
+   carry must then match `ob`'s barrier edges. Until that lemma is proved, `mir-llvm` must not
+   emit a bare `monotonic` load. Its path for `relaxed_*` outside `--verified` does so today, and
+   is unsound against the machine.
 6. **A layout test** that compares `size_of` and tag placement for every std type against
    `compiler/backend/abi/layout`.
 7. **Real AArch64 hardware** for timing. qemu gives correctness, not speed.
