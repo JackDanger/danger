@@ -461,23 +461,26 @@ let wrap:
 
 The front end decides, so every back end compiles the same MIR. Without debug assertions, the
 fork's elaborator makes the Rust dialect's operators wrap; `--release` passes
-`--no-debug-assertions`. `danger check` always checks. A reachable overflow is the verdict
-`OVERFLOW`, with a counterexample, in every mode. So a program the checker passes relies on
-neither panicking nor wrapping.
+`--no-debug-assertions` for the program and builds the standard library the same way. The library
+is Rattle-dialect, so its integer `sum` and `product` still panic on overflow in release, where
+Rust's wrap; that waits on a lemma ([llvm-backend.md](llvm-backend.md)). `danger check` always
+checks. A reachable overflow is the verdict `OVERFLOW`, with a counterexample, in every mode. So a
+program the checker passes relies on neither panicking nor wrapping.
 
 | Operation | Meaning | Default and dev builds | `--release` builds | LLVM |
 |---|---|---|---|---|
-| `a + b`, `-`, `*`, unary `-` | The exact result; an overflow is a program error | Check, then `user_abort` | The wrapped result | Default builds: the check, then `nsw`/`nuw` on the operation it guards. Release: plain `add`, `sub`, `mul`. |
-| `a << b`, `>>` | The shifted value; an amount of at least the width is a program error | Check | The amount modulo the width, as Rust | The same as the MIR |
+| `a + b`, `-`, `*`, unary `-` | The exact result; an overflow is a program error | Check, then `user_abort` | The wrapped result | Default builds: the check, then a plain operation. `nsw`/`nuw` wait on a lemma that LLVM's poison arises only where MIR faults. Release: plain `add`, `sub`, `mul`. |
+| `a << b`, `>>` | The shifted value; an amount of at least the width is a program error | Check | The amount modulo the width, as Rust. A 128-bit amount keeps its low 64 bits first | The same as the MIR |
 | `/`, `%` | The quotient; dividing by zero, or the least value by -1, is `user_abort` | Check | Check, as in Rust | Check |
-| 128-bit `+ - *` | As above | Check | Check: the library's method, which Rust's rule also allows | The same helpers |
+| 128-bit `+ - *` | As above | Check | `+`, `-` and unary `-` wrap, as Rust's do. `*` still calls the library's checked method, which Rust's rule also allows | Plain `add` and `sub` on `i128`; `*` through the library's helper |
 | `a[i]` | The element, or `user_abort` | Check | Check, as in Rust | Check. Never `inbounds` beyond what the check establishes. |
 | `wrapping_add`, `saturating_add`, .. | As named | MIR's wrapping intrinsics | The same | Plain `add`, `llvm.sadd.sat` |
 | An operator whose goal has a checked proof | The exact result | Check removed | Check removed | `nsw`/`nuw`/`inbounds` and range metadata may come from the proved fact |
 | Float `+ - * /`, `sqrt` | IEEE 754 binary, round to nearest even | As today | As today | No fast-math flag, no contraction, no x87 |
 | A NaN result | Some NaN; payload and sign unspecified | Any | Any | Any. The checker uses one canonical NaN and reports a program whose branch or stored bits depend on the payload. |
 | `min`, `max` on two zeros | The first | As today | As today | A helper with that result, not `llvm.minnum` |
-| `mul_add`, `%` on floats, 128-bit division | MIR's definition | Proved helpers | Proved helpers | The same helpers compiled from MIR, never the platform's `libm` |
+| `mul_add`, `%` on floats | MIR's definition | Proved helpers | Proved helpers | The same helpers compiled from MIR, or the runtime's exact `fmod`; never the platform's `libm` |
+| 128-bit division, 128-bit integer to float | MIR's definition | Proved helpers | Proved helpers | `udiv`, `sdiv` and `uitofp` on `i128`, which call compiler-rt's builtins, compiled from vendored source (trusted) |
 | Float to integer `as` | Saturates | As today | As today | `llvm.fptosi.sat` |
 
 Why two meanings: Jack's rule is that a release binary's speed is never traded away. Always-on
@@ -600,8 +603,8 @@ what closing the gap takes.
 
 | Rust's advantage | v3's answer | Standing |
 |---|---|---|
-| LLVM's optimizer | The LLVM back end, plus facts no Rust compiler has: a proved range, a proved non-overflow, a proved bound. | Equal on unproved code, minus `noalias` on thin references. Ahead where proofs exist. |
-| `noalias` from `&mut` | Rust's rules, as rustc emits them: `noalias` on a `&mut [T]` parameter, and `noalias readonly` on a `&[T]` whose `T` has no `UnsafeCell`. The price: `unsafe` code must obey Rust's aliasing rules (Tree Borrows), which neither MIR nor the checker enforces. Thin `&T` and `&mut T` parameters get none yet. MIR erases them to `NonNull`. A new field in MIR's functions would change `compiler/backend`'s tests, so the kind has to travel in a side file from `rattle mir`. | Equal for slice parameters. **Behind** for thin references until that side file exists. |
+| LLVM's optimizer | The LLVM back end, plus facts no Rust compiler has: a proved range, a proved non-overflow, a proved bound. | Equal on unproved code, except where rustc's `inbounds` on place projections lets LLVM vectorize a slice loop (`bench/generic_dispatch.rs`), which waits on a lemma. Ahead where proofs exist. |
+| `noalias` from `&mut` | Rust's rules, as rustc emits them: `noalias` on a `&mut T` or `&mut [T]` parameter, and `noalias readonly` on a `&T` or `&[T]` whose `T` has no `UnsafeCell`, with `align` and, for a thin reference, `dereferenceable`. The price: `unsafe` code must obey Rust's aliasing rules (Tree Borrows), which neither MIR nor the checker enforces. MIR erases thin references to `NonNull`, so their kind travels in the `.references` file that `rattle mir` writes beside the MIR ([llvm-backend.md](llvm-backend.md), "Calls and ABI"). Closures, coroutines and drop glue get none. | Equal, except for closures' and coroutines' thin-reference parameters. |
 | Many targets | LLVM for code. The runtime and `os` layer are x86-64 Linux system calls and must be ported per target. | **Behind** until ported. AArch64 Linux first, then RISC-V, then macOS. |
 | `Relaxed` and weak orderings | Five orderings in the grammar, explored by the checker, emitted exactly by LLVM. | Ahead of both: Rust cannot check them, Rattle strengthens them. |
 | Unwinding, `catch_unwind` | None. A panic aborts. Recovery is a supervised restart of a process, which the model can explore once crash and restart are in the grammar. | **Behind** for code that must survive a panic in one address space. Ahead in what can be verified: no poisoned locks, no half-run destructors. Matching Rust would need unwind edges in MIR and in the reduction theorem. |

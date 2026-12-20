@@ -74,7 +74,6 @@ written with Rattle's tag plan, including niche-encoded tags.
 that some MIR fault can't happen, so each needs a lemma tying it to `logic/semantics`. Two cases are
 added:
 
-- `nsw` and `nuw` (see "Checked arithmetic")
 - `noalias` on slice parameters (see "Calls and ABI"), which rests on Rust's aliasing rules rather
   than on MIR's semantics
 
@@ -95,13 +94,18 @@ compiled whole by exactly one back end, std included. So the LLVM path does not 
 Every function is `nounwind`, since a Rattle panic aborts and nothing unwinds. That matches rustc
 with `panic=abort`.
 
-**`noalias`, following Rust's rules.** A slice's start pointer gets the attributes rustc gives it:
+**`noalias`, following Rust's rules.** Reference parameters get the attributes rustc gives them:
 
 | Parameter | Attributes |
 |---|---|
-| `&mut [T]` | `noalias nonnull noundef align(T)` |
+| `&mut [T]` (its start pointer) | `noalias nonnull noundef align(T)` |
 | `&[T]`, where `T` holds no `UnsafeCell` outside its pointers (Rust's `Freeze`) | `noalias readonly nonnull noundef align(T)` |
 | `&[T]` otherwise | `nonnull noundef align(T)` |
+| `&mut T`, `T` sized | `noalias nonnull noundef align(T) dereferenceable(size of T)` |
+| `&T`, `T` sized and `Freeze` | `noalias readonly nonnull noundef align(T) dereferenceable(size of T)` |
+| `&T` otherwise, such as `&AtomicU64` | `nonnull noundef align(T) dereferenceable(size of T)` |
+
+`dereferenceable` is left off when `T` has size 0.
 
 The emitter decides `Freeze` per monomorphized instance, by walking the concrete type for
 `core::cell::UnsafeCell`, through which Rattle's `Cell`, `RefCell` and atomics all go.
@@ -109,21 +113,35 @@ The emitter decides `Freeze` per monomorphized instance, by walking the concrete
 for measurement.
 
 **The price:** `unsafe` code must obey Rust's aliasing rules (Tree Borrows). Code that writes
-through a `&[T]`, or reaches a `&mut [T]`'s elements through another pointer during the call, is
-undefined behavior on this path. MIR's semantics does not forbid it, and neither the interpreter,
+through a `&T` or `&[T]`, or reaches what a `&mut` points to through another pointer during the
+call, is undefined behavior on this path. MIR's semantics does not forbid it, and neither the interpreter,
 the checker nor Rattle's back end detects it. Rattle's standard library was written against
 Rattle's model, not Tree Borrows. So its `unsafe` code is checked for this only by the
 differential tests. **Open item for the proof track:** state Tree Borrows' rule for function
 arguments as a MIR-level obligation on `unsafe` code, and prove the library meets it, or find
 where it does not.
 
-**Thin references get no attributes yet.** MIR erases `&T` and `&mut T` to `NonNull` before the
-emitter sees them (`compiler/lower/src/erasure/forms.rt`). A new field in `mir::Function` would
-carry the reference kind. But it would change the struct literals in `compiler/backend`'s own
-tests, which must stay byte-identical. The prover crates build `Function`s too. The way through
-is a side file that `rattle mir` writes beside the `.rtm`, giving each parameter's reference
-kind and pointee type. None of the benchmarks below passes a thin reference where aliasing
-matters.
+**How thin references reach the emitter.** MIR erases `&T` and `&mut T` to `NonNull`
+(`compiler/lower/src/erasure/forms.rt`). A new field in `mir::Function` would change the struct
+literals in `compiler/backend`'s own tests, which must stay byte-identical, so the kind travels
+beside the MIR instead. `rattle mir --output X.rtm` also writes `X.rtm.references`, in the MIR
+file format. It holds one header for each of the crate's own functions with a `&` or `&mut`
+parameter (`Session::reference_headers` in `compiler/driver/src/references.rt`):
+
+- The header is the function's own signature erasure (`lower`'s `reference_header`). Each
+  pointee is erased after the signature's terms, so the MIR's term numbering is unchanged, and
+  the MIR itself is byte-identical to a build without the file.
+- Its `variables` are the parameters' pointees, and its name has one letter for each parameter:
+  `s` for `&T`, `u` for `&mut T`, `-` for any other.
+- `mir-llvm` reads `X.rtm.references` when it is there (`Program::references`) and, per
+  monomorphized instance, attaches the attributes only if the header's generic count and
+  parameter count match the MIR's and every header parameter resolves to the same concrete type
+  as the MIR's. Anything else leaves that function's parameters bare.
+
+Closures, coroutines, drop glue and other functions with no source signature get no thin-reference
+attributes. They stay correct, and may be slower than rustc's. The header's pointee terms are not
+covered by the erasure's proofs: `add_type` asks for `GetsTerm` on the pointee, which the
+signature's specs do not give. That is an open item for the proof track.
 
 The C ABI appears only at the runtime edge (`runtime.c`), which uses plain C signatures.
 `CFunctionPointer` and foreign calls are not supported yet. Supporting them means emitting the
@@ -185,34 +203,59 @@ end writes. The Rust dialect turns `checked_operations` on
 `core::panicking::failed_operator`, then `Abort(UserAbort)`. The LLVM path translates those
 checks like any other code.
 
-Strict `add`, `sub` and `mul` carry `nuw` (unsigned) or `nsw` (signed). Operators.antt
-(`logic/semantics/language/src/Operators.antt`) says a strict operator "is undefined if an integer
-overflows", and `int_result` gives the exact result for `Strict`. So overflow there is already
-undefined in MIR, and the flag states the same fact to LLVM. Strict `shl` gets no flag: the
-semantics checks only the shift amount and then wraps. Division and remainder become plain `sdiv`,
-`udiv`, `srem` and `urem`, whose zero-divisor UB matches MIR's fault, and the dialect's check comes
-first. Saturating and truncating casts are emitted explicitly. `BlackBox` is an empty `asm` with
-a memory clobber. `mir-llvm emit --no-overflow-flags` (and `compile.sh --no-overflow-flags`)
-drops the flags for measurement.
+Strict `add`, `sub` and `mul` are emitted with no `nuw` or `nsw`. Operators.antt
+(`logic/semantics/language/src/Operators.antt`) does make a strict overflow undefined, but that
+alone does not justify the flags: nothing proves that an LLVM poison value can arise only where
+the MIR run faults, and a review found no check in the same function dominating most of the
+operations that carried them. With every flag removed, no benchmark ran measurably slower. In
+`bench/collatz.rs` the flags had made no difference either. A flag may come back on an operation
+that a check in the same function dominates, once the translation lemma below is proved.
+Division and remainder become plain `sdiv`, `udiv`, `srem` and `urem`, whose zero-divisor UB
+matches MIR's fault, and the dialect's check comes first. Saturating and truncating casts are
+emitted explicitly. `Abs(Saturating)` clamps `MIN` to `MAX`, and `Abs` of an unsigned value is
+the value itself.
 
-**Open lemmas for the proof track** (each one justifies an attribute the emitter adds):
+`BlackBox` is an empty `asm` that takes the value in a register, with a memory clobber. A value
+wider than 64 bits does not fit one register, so it goes through a stack slot whose address the
+`asm` takes. A single `"=r,0"` operand on AArch64 had kept only the low half of an `i128`.
 
-1. *Strict add, sub and mul:* if a MIR program has no fault, then no `Strict` add, sub or mul in it
-   overflows. So `nuw`/`nsw` never makes a poison value that a faultless MIR run would not have.
-   It is stated in `Operators.antt`, but the claim that an LLVM poison value corresponds to a MIR
-   fault is only argued. It should be a theorem about the translation.
+**Open lemmas for the proof track** (each one would justify an attribute the emitter could add):
+
+1. *Poison is a fault:* if a MIR program has no fault, then no `Strict` add, sub or mul in it
+   overflows, so `nuw`/`nsw` on an operation that a check dominates never makes a poison value
+   that a faultless MIR run would not have. Until this is a theorem about the translation, no
+   flag is emitted.
 2. *Not done, candidate:* strict casts that would change the number are faults too, so `trunc nuw`
-   and `trunc nsw` would be justified on the same grounds. They are not emitted yet.
+   and `trunc nsw` would be justified on the same grounds.
 3. *Not done:* `llvm.assume` from range facts. No lemma yet gives a range LLVM cannot already see.
+4. *The Rust dialect's checked operator panics only on overflow:* a Rust-dialect `a + b` in core,
+   under the contract `panics_only_if { 2 ^ 8 ≤ a + b }`, left the goal unproved at 255 + 1,
+   where the prover found an `abort heap_overflow` reachable through the panic path. With this
+   lemma, integer `sum` and `product` can combine through Rust-dialect helpers and wrap in a
+   release library, as rustc's do.
+5. *Place projections in bounds:* rustc emits `getelementptr inbounds` for field and index
+   projections. In `bench/generic_dispatch.rs`, adding `inbounds` to every pointer step cut the
+   static phase from about 295 ms to 200–240 ms (rustc: 177 ms), because LLVM could then drop the
+   slice iterator's null test and vectorize. The emitter does not do it. MIR's `Offset` wraps
+   (`core::ptr`'s `offset` is `with_addr(wrapping_add(..))`), so `inbounds` there would add UB.
+   Whether a projection of a place may leave its allocation in `logic/semantics` is the open
+   question. If it may not, projections can carry `inbounds`.
 
 **Release builds wrap, as Rust's do.** In a crate built with `--no-debug-assertions`, which
 `danger build --release` passes, the fork's elaborator
 (`compiler/elaborate/src/emit/arithmetic.rt`) emits the Rust dialect's checked `+`, `-` and `*`
 as the wrapping intrinsics. It takes `<<` and `>>` amounts modulo the width, and keeps the checks
-on `/`, `%` and indices, as rustc does. The LLVM path and Rattle O3 compile that same MIR. Before
+on `/`, `%` and indices, as rustc does. A 128-bit shift amount keeps its low 64 bits before the
+width's mask, so `1u32 << ((1u128 << 64) + 5)` is 32, as under rustc; a checked shift still
+saturates it, so it stays out of range and panics. The standard library is built in the same mode
+as the program (`tools/mir-llvm/library.sh`, cached per mode). That changes nothing yet: the mode
+reaches only Rust-dialect code, and the library is Rattle-dialect throughout. So integer `sum` and
+`product`, which combine through the checked `Add::add` and `Mul::mul`, still panic on overflow in
+release, where rustc's wrap (`#[rustc_inherit_overflow_checks]`). Moving them to Rust-dialect
+helpers was tried, and core's theorem check refused the helpers' contracts: a checked operator in
+Rust dialect reaches an abort the prover cannot bound (see the open lemmas). The LLVM path and Rattle O3 compile that same MIR. Before
 this, every build kept the checks. In `bench/collatz.rs` LLVM's optimizer removed none of the
-four checks in the hot loop, and checked collatz ran 1.52 times as long as under `rustc -O`. The
-`nsw`/`nuw` flags made no measurable difference there.
+four checks in the hot loop, and checked collatz ran 1.52 times as long as under `rustc -O`.
 
 ## Runtime and the `os` layer
 
@@ -317,13 +360,22 @@ store-buffering rounds with `fence(SeqCst)` between the store and the load. Ever
 rounds where both threads read stale values. With the fences deleted, LLVM saw 6 such rounds and
 Rattle O3 saw 104, so the test does detect a missing fence.
 
-Adding a fence after every `SeqCst` RMW was rejected. It costs an `mfence` or `dmb` on every
-`SeqCst` operation, and only the library's fence pattern needs it.
+**Every `SeqCst` operation is `volatile`.** A user's `SeqCst` store to a local `AtomicU64`,
+followed by a `SeqCst` load, is also a fence in Rattle's model, and LLVM deleted the store
+(`tests/programs/seq_cst_local_fence.rs`). So the emitter marks every `SeqCst` load, store, RMW
+and compare-exchange `volatile`. LLVM may then neither delete, merge nor forward one, and the
+instructions are the same as before: `xchg` and `lock` forms on x86-64, `stlr`, `ldar` and `al`
+RMWs on AArch64. Adding a fence after every `SeqCst` operation was rejected, as it costs an
+`mfence` or `dmb` on each one.
 
-**Open question for the proof track:** the rule keys on the function's item id. A user `SeqCst`
-RMW on a non-escaping local is also a fence in Rattle's model and is not fenced on the LLVM path.
-Either prove that such an RMW only matters through `core`'s `fence`, or have the front end reject
-or flag it.
+**Proof obligation for the proof track:** that the targets' mappings implement `after_seq_cst`
+and `before_seq_cst` for an operation on any address, so that keeping each instruction is enough.
+The argument: on x86-64 a `SeqCst` store or RMW is a locked instruction, which drains the store
+buffer, and a `SeqCst` load needs nothing more under TSO. On AArch64 an earlier store is ordered
+before a `stlr` or an `al` RMW's write, and an `ldar` or an `al` RMW's read is ordered after any
+earlier `stlr` and before every later access. The obligation is to prove that against the targets'
+memory models, and to prove that `volatile` stops LLVM from reordering the operations in any way
+the C++ model forbids for `seq_cst`. The `fence` rule above stays as it is.
 
 ## Debug information
 
@@ -343,9 +395,19 @@ ends and the interpreter's checksum, so the spike emits no debug info.
 - the MIR interpreter
 - LLVM on x86-64
 - LLVM on AArch64 under `qemu-aarch64`
+- LLVM on x86-64 with `--no-alias-attributes`, an oracle: a program that differs only with the
+  attributes on points at an aliasing fault, in the emitter or in unsafe code
 
-It compares stdout and exit status against Rattle dev. An interpreter that runs out of steps or
-time counts as skipped.
+It does this twice, in a debug lane and a release lane. The release lane builds the program and
+the whole standard library without debug assertions (`library.sh`, cached per mode), as
+`danger build --release` does. Each run's exit status, stdout and stderr, panic text included,
+are compared against Rattle dev in the same lane. An LLVM build that fails is a failure, even
+when Rattle's build fails too. An interpreter that runs out of steps or time counts as skipped.
+
+**qemu cannot test memory ordering.** `qemu-aarch64` runs a guest's threads with the host's
+x86-64 ordering, which is stronger than AArch64's, so a missing `dmb` or a plain `ldr` in place
+of an `ldar` passes under it. The AArch64 lane checks values and control flow only. Ordering on
+AArch64 rests on the mapping table under "Atomics" until the tests run on real hardware.
 
 | Program | Covers |
 |---|---|
@@ -358,6 +420,18 @@ time counts as skipped.
 | `stack_main.rs`, `stack_thread.rs` | stack overflow on main and on spawned threads: 133 |
 | `store_buffering.rs` | `fence(SeqCst)` forbids the store-buffering outcome |
 | `floats.rs` | `%` on `f64` and `f32` (signs, subnormals, huge quotients, NaN, zero divisor), NaN `min`/`max` |
+| `seq_cst_local_fence.rs` | a `SeqCst` store to a local `AtomicU64`, used as a fence between a store and a load |
+| `black_box_wide.rs` | `black_box` of `u128` and `i128` values |
+| `wide_shift_and_sum.rs` | a 128-bit shift amount, and `sum` of `i32`s that overflows (panics in debug, wraps in release) |
+| `overflow_relations.rs` | comparisons that `nsw`/`nuw` would fold, such as `x + 1 > x` at `MAX` |
+| `number_edges.rs`, `library_edges.rs` | integer and float edges, casts, ranges, `step_by`, parsing |
+| `nan_bits.rs` | that each NaN-producing operation gives a NaN; its payload and sign are unspecified, and differ even between Rattle's own back ends |
+| `arguments.rs` | `std::env::args()` |
+| `any_type_id.rs` | `Any` with `usize` and `u64` |
+| `option_bool_array.rs` | the size of `Option<[bool; 4]>` |
+| `atomic_bool_nand.rs` | `AtomicBool::fetch_nand`, which must store 0 or 1 |
+| `saturating_abs.rs` | `saturating_abs` at `MIN` on every width |
+| `many_threads.rs` | 10,000 threads with 16 GiB stacks, spawned and joined in turn; leaked stacks would fill the address space |
 
 Two bulk runs use the same harness:
 
@@ -465,11 +539,11 @@ Compile times for collatz, measured once: `mir-llvm emit` 84 ms, `clang -O3` 1,0
 
 What the prototype's native output (`danger build --backend llvm`) needed from `tools/mir-llvm`:
 
-- **128-bit division and remainder.** `udiv`, `urem`, `sdiv` and `srem` on `i128` become calls to
-  compiler-rt's `__udivti3`, `__umodti3`, `__divti3` and `__modti3`. `runtime.c` now defines all
-  four, on both targets. `tests/programs/floats.rs` reaches the unsigned pair through std's float
-  formatting. The signed pair has no differential program yet. `danger-rt`'s `choose_range` can
-  drop its 64-bit workaround.
+- **128-bit division, remainder and float conversion.** LLVM lowers these to compiler-rt calls
+  (`__udivti3`, `__floattisf` and the rest). `tools/mir-llvm/runtime/compiler-rt/` vendors those
+  builtins as source from LLVM 19.1.7, under their Apache-2.0 license, and `compile.sh` compiles
+  them into every program, on both targets. `tests/programs/number_edges.rs` reaches each of them.
+  `danger-rt`'s `choose_range` can drop its 64-bit workaround.
 
 ## What is trusted
 
@@ -483,8 +557,11 @@ proved.
 | LLVM 19 (`opt`, `llc` via clang) | | optimizer and code generator |
 | `ld.lld` | | linker |
 | `wrapping_overflow` in the fork's elaborator | ~90 lines of Rattle | release overflow wraps; `emit/arithmetic.rt` writes the wrapping intrinsics in place of a checked operator. Its contracts are copied from the checked forms, but the bootstrap from the seed checks no theorems, so they are not yet checked |
-| `noalias`, `readonly` and `align` on slice parameters | ~120 lines of Rust | correct only for programs that obey Rust's aliasing rules (Tree Borrows) |
-| `runtime.c` | ~600 lines of C | syscalls, threads, futex, TLS, guard pages and the overflow handler, `fmod`, 128-bit division, bit operations and SHA-256 steps, outside `logic/semantics` |
+| `noalias`, `readonly` and `align` on reference and slice parameters | ~200 lines of Rust | correct only for programs that obey Rust's aliasing rules (Tree Borrows) |
+| `rattle mir`'s `.references` file | ~120 lines of Rattle | names each `&T` and `&mut T` parameter and its pointee; the emitter checks it against the MIR before it trusts it |
+| `runtime.c` | ~600 lines of C | syscalls, threads and their teardown, futex, TLS, guard pages and the overflow handler, `fmod`, bit operations and SHA-256 steps, outside `logic/semantics` |
+| `runtime/compiler-rt/` | ~2,000 lines of C | LLVM's own 128-bit division and float-conversion builtins, unchanged |
+| `library.sh` | ~80 lines of Bash | builds the release standard library with the steps Bazel runs, without debug assertions |
 | `qemu-aarch64` | | AArch64 evidence so far comes from emulation, not hardware |
 | kernel syscall tables | | `system_calls.rs` is generated from the host's headers |
 
@@ -495,13 +572,13 @@ its own test, comparing `size_of` and tag placement for every type in std agains
 
 ## Next
 
-1. **Proofs for the open items above:** poison is a fault (`nsw`/`nuw`), the stack-overflow
-   abort point, closed-world tables, and user `SeqCst` RMWs on local memory.
+1. **Proofs for the open items above:** poison is a fault (`nsw`/`nuw`), projections in bounds
+   (`inbounds`), the stack-overflow abort point, closed-world tables, and the `SeqCst` mapping
+   with `volatile`.
 2. **Port the tool into the fork as `compiler/llvm`, in Rattle,** behind a `rattle llvm` step,
    keeping this Rust version as the oracle until they agree.
-3. **The sieve's bounds check.** `std::vec::from_zero` should return its length on a path LLVM
-   can fold, so a `vec![x; N]` keeps the constant `N`. That is a library change and needs a
-   trusted rebuild. It is the one benchmark where `rustc -O` still leads.
+3. **`bench/generic_dispatch.rs`,** where `rustc -O` leads by its static phase. It waits on the
+   projections lemma above.
 4. **The last two table shapes** (generic arguments and constants read from a runtime table) and a
    C-ABI `extern "C"` path.
 5. **Danger `relaxed`:** once MIR has it, emit `monotonic` on x86-64 and `acquire` on AArch64,
@@ -509,10 +586,8 @@ its own test, comparing `size_of` and tag placement for every type in std agains
 6. **A layout test** that compares `size_of` and tag placement for every std type against
    `compiler/backend/abi/layout`.
 7. **Real AArch64 hardware** for timing. qemu gives correctness, not speed.
-8. **`noalias` on thin references.** MIR erases `&T` and `&mut T` to `NonNull`, so only slices,
-   whose named types survive, get the attributes. `rattle mir` should write a side file naming
-   the reference parameters, rather than adding a field to `mir::Function` in the backend.
-9. **PGO is not cheap.** compiler-rt's profile runtime needs libc, and the runtime is
+8. **PGO is not cheap.** compiler-rt's profile runtime needs libc, and the runtime is
    freestanding. It needs a freestanding profile writer first.
-10. **128-bit `+`, `-` and `*` still panic on overflow in release.** They call library methods,
-   which Rust's rule allows, but rustc wraps them.
+9. **128-bit `*` still panics on overflow in release.** `+` and `-` wrap, as the wrapping
+   intrinsics take 128 bits, but MIR has no wrapping multiply lang item for the library's checked
+   `mul` to give way to. Adding one touches the lang-item tables in the logic and their proofs.
