@@ -70,9 +70,10 @@ are never used, so LLVM cannot pick a different layout. `SROA` and `mem2reg` tur
 back into registers. A `bool` is `i1` in registers and `i8` in memory. Enum tags are read and
 written with Rattle's tag plan, including niche-encoded tags.
 
-**Open question for the proof track.** The emitter adds no `nsw`, `nuw`, `inbounds`, `noalias`
-or `nonnull`. Each would let LLVM optimize more. Each is also a claim that some MIR fault can't
-happen, so each needs a lemma tying it to `logic/semantics` before it is added.
+**Open question for the proof track.** The emitter adds no `inbounds`, `noalias` or `nonnull`.
+Each would let LLVM optimize more. Each is also a claim that some MIR fault can't happen, so each
+needs a lemma tying it to `logic/semantics` before it is added. `nsw` and `nuw` are the one case
+added so far (see "Checked arithmetic").
 
 ## Calls and ABI
 
@@ -107,12 +108,19 @@ table the program creates and calls the matching instance. `size_of_val` on a `d
 same way (`@table.part.N.size`). Dispatchers are computed to a fixpoint, because a dispatched
 callee can create new tables. LLVM then inlines and devirtualizes them freely.
 
-`WithWitness` is not handled. It occurs nowhere in std, core or the test programs.
+Tables are compared by pointer. `IsSame` on two tables (as in `core::any` downcasts) is `icmp eq
+ptr`, since there is one global per concrete witness. `TablePart` from a runtime table goes
+through `@table.part.N.table`, which maps each table to its part's table.
+
+`WithWitness` (opening a `dyn` value's table, as in upcasts and opened boxes) emits its body once
+per table of that trait the program creates, and selects by table pointer. Another table can
+appear after a function that opens one has been emitted. Such functions are re-emitted until the
+set of tables stops growing.
 
 **Open questions for the proof track:**
 
-1. Closed-world dispatch is sound only if every table a program can reach is created by code the
-   emitter saw. That holds for a whole-program static link with no dynamic loading. It needs
+1. Closed-world dispatch, table identity by pointer and `WithWitness` by enumeration are sound
+   only if every table a program can reach is created by code the emitter saw. That holds for a whole-program static link with no dynamic loading. It needs
    stating as a theorem before plugins or `dlopen` exist.
 2. Polymorphic recursion would make the monomorphizer loop. Rattle's own back end must already
    rule it out somewhere. Find where, and make the LLVM path rely on the same check rather than a
@@ -139,15 +147,45 @@ end writes. The Rust dialect turns `checked_operations` on
 `core::panicking::failed_operator`, then `Abort(UserAbort)`. The LLVM path translates those
 checks like any other code.
 
-Strict operators themselves are emitted as plain `add`, `sub` and `mul` with no `nsw` or `nuw`,
-so the spike never adds UB that MIR lacks. Division and remainder become plain `sdiv`,
-`udiv`, `srem` and `urem`. LLVM's UB on a zero divisor matches MIR's fault there, and the
-dialect's check precedes them. Saturating and truncating casts are emitted explicitly. `BlackBox` is an empty
-`asm` with a memory clobber.
+Strict `add`, `sub` and `mul` carry `nuw` (unsigned) or `nsw` (signed). Operators.antt
+(`logic/semantics/language/src/Operators.antt`) says a strict operator "is undefined if an integer
+overflows", and `int_result` gives the exact result for `Strict`. So overflow there is already
+undefined in MIR, and the flag states the same fact to LLVM. Strict `shl` gets no flag: the
+semantics checks only the shift amount and then wraps. Division and remainder become plain `sdiv`,
+`udiv`, `srem` and `urem`, whose zero-divisor UB matches MIR's fault, and the dialect's check comes
+first. Saturating and truncating casts are emitted explicitly. `BlackBox` is an empty `asm` with
+a memory clobber. `mir-llvm emit --no-overflow-flags` (and `compile.sh --no-overflow-flags`)
+drops the flags for measurement.
 
-Checks are the language, not the back end. `bench/collatz.rs` runs in 417 ms under `rustc -O` and
-in 612 ms under `rustc -O -C overflow-checks=on`. LLVM from MIR runs it in 610 ms and Rattle O3 in
-631 ms. The whole gap to `rustc -O` is the dialect's always-on checks.
+**Open lemmas for the proof track** (each one justifies an attribute the emitter adds):
+
+1. *Strict add, sub and mul:* if a MIR program has no fault, then no `Strict` add, sub or mul in it
+   overflows. So `nuw`/`nsw` never makes a poison value that a faultless MIR run would not have.
+   It is stated in `Operators.antt`, but the claim that an LLVM poison value corresponds to a MIR
+   fault is only argued. It should be a theorem about the translation.
+2. *Not done, candidate:* strict casts that would change the number are faults too, so `trunc nuw`
+   and `trunc nsw` would be justified on the same grounds. They are not emitted yet.
+3. *Not done:* `llvm.assume` from range facts. No lemma yet gives a range LLVM cannot already see.
+
+**How much the checks cost, and how much LLVM removes.** The dialect checks every `+`, `-` and
+`*` (`compiler/elaborate/src/walk/operations.rt`), and those checks stay. In `bench/collatz.rs`,
+all four checked operations of the hot loop survive `opt -O3`: `3 * n` (`jo`), `+ 1` (compare
+with -1), the step counter and the running total. LLVM's optimizer removes none of them. The
+flags make no measurable difference: with the loop at the same address, both builds run in the
+same time (784 against 783 ms). The flags give LLVM a fact it could already derive from the
+checks right before each operation.
+
+Benchmark results (below) show the gap left to `rustc -O`:
+
+- With the checks written out of the source, as `wrapping_*` in `bench/collatz_wrapping.rs`,
+  the LLVM build is 7% faster than `rustc -O`.
+- With the checks kept, collatz is 1.52 times `rustc -O` and the same speed as `rustc -C
+  overflow-checks=on`.
+- On the sieve, the overflow checks on `p * p` and `multiple += p` cost about 4%.
+
+So the CPU-bound gap that remains is the checks themselves. Removing them is the job of proofs
+(syntax-v3: "checks stay until a proof removes them"), for example a loop invariant that
+bounds `n` in collatz.
 
 ## Runtime and the `os` layer
 
@@ -184,15 +222,25 @@ match Rattle's:
 `tests/programs/overflow.rs` panics with the same message and status 132 under all five
 runners.
 
-**Known gap: stack overflow.** Rattle checks the stack limit (r15) in every prologue, so a
-too-deep recursion is a clean `StackOverflow` abort (133). The LLVM path has no probe yet. Main
-thread recursion hits the kernel guard page and exits with SIGSEGV (139). This was measured with a
-deep-recursion program: Rattle exited 133 and LLVM exited 139. Spawned threads in the spike have
-no guard page, so an overflow there corrupts memory.
+**Stack overflow exits 133, as in Rattle.** Rattle compares the stack limit in every prologue.
+The LLVM path uses guard pages and a signal handler instead:
 
-The fix is a prologue compare against a stack limit kept in TLS, aborting like Rattle. Use
-`-fstack-clash-protection`-style probing for large frames, and give thread stacks guard pages.
-This must land before LLVM builds are trusted for anything that recurses.
+- Every thread's stack, main's included, is an `mmap` with a 64 KiB `PROT_NONE` guard below it.
+  `_start` switches main onto an 8 MiB stack of its own, so the runtime knows main's guard too.
+- Every emitted function has `"probe-stack"="inline-asm"`. Running `llc-19` on a 160 KB frame
+  shows it touches each 4 KiB page in order on both targets. So no frame can step over the guard.
+- A `SIGSEGV` handler runs on a per-thread 64 KiB `sigaltstack`. If the fault address lies in the
+  thread's guard (kept in TLS), it executes `int3; ud2` (`brk #0` on AArch64), which gives 133.
+  Any other fault restores the default action and returns, so an ordinary segfault still exits 139.
+
+`tests/programs/stack_main.rs` (deep recursion on main) and `stack_thread.rs` (160 KB frames on
+spawned threads) exit 133 under Rattle dev, Rattle O3 and LLVM on both targets. A hand-written
+store to address 8 still exits 139 on both targets.
+
+**Open question for the proof track:** Rattle's abort happens before the frame that would
+overflow. The LLVM one happens at the first probe into the guard. Both are a `StackOverflow`
+abort with no observable output in between, so the visible behavior is the same. The claim to state
+is that no store between the last checked point and the probe can be observed.
 
 ## Atomics
 
@@ -228,17 +276,27 @@ So `relaxed` as `acquire` costs nothing on x86-64 and one `ldar` or `ldapr` per 
 LLVM `monotonic` would allow exactly the load-buffering outcome that `LoadBuffering.antt`
 forbids.
 
-**Open question for the proof track: fences as swaps.** Core implements a `SeqCst` fence as a
-`SeqCst` swap on a fresh local `AtomicU32` (`library/core/src/sync/atomic.rt`, `fence`). That
-acts as a fence in Rattle's memory model. In LLVM's (C++) model, an RMW on a non-escaping
-`alloca` orders nothing, and LLVM may delete it. `opt-19 -O3` and `llc-19` were run on that
-pattern: today they keep the swap (`xchgl` on x86-64, `ldaxr`/`stlxr` on AArch64). That is
-current behavior, not a guarantee. Before LLVM builds are trusted, either:
+**Fences as swaps: settled by an emitter rule.** Core implements a `SeqCst` fence as a `SeqCst`
+swap on a fresh local `AtomicU32` (`library/core/src/sync/atomic.rt`, `fence`). In Rattle's model
+(`logic/semantics/machine/src/World.antt`) that is exactly a fence. A `SeqCst` read learns the
+global fenced view and a `SeqCst` write publishes the thread's view, whatever the address. In
+LLVM's (C++) model an RMW on a non-escaping `alloca` orders nothing, and LLVM may delete it.
+`opt-19 -O3` and `llc-19` keep it today, but that is not a guarantee.
 
-- core's `fence` uses the `Fence` intrinsic, or
-- the emitter adds `fence seq_cst` after every `SeqCst` RMW whose address does not escape.
+So when the emitter compiles `core::sync::atomic::fence` itself, it emits `fence seq_cst` where
+the swap's storage opens. The swap stays, and the fence is what LLVM must respect. The binary of
+`tests/programs/store_buffering.rs` has the two `mfence`s. That program runs 20,000
+store-buffering rounds with `fence(SeqCst)` between the store and the load. Every runner sees 0
+rounds where both threads read stale values. With the fences deleted, LLVM saw 6 such rounds and
+Rattle O3 saw 104, so the test does detect a missing fence.
 
-Choosing between them needs a statement of what Rattle's model promises for that swap.
+Adding a fence after every `SeqCst` RMW was rejected. It costs an `mfence` or `dmb` on every
+`SeqCst` operation, and only the library's fence pattern needs it.
+
+**Open question for the proof track:** the rule keys on the function's item id. A user `SeqCst`
+RMW on a non-escaping local is also a fence in Rattle's model and is not fenced on the LLVM path.
+Either prove that such an RMW only matters through `core`'s `fence`, or have the front end reject
+or flag it.
 
 ## Debug information
 
@@ -259,8 +317,8 @@ ends and the interpreter's checksum, so the spike emits no debug info.
 - LLVM on x86-64
 - LLVM on AArch64 under `qemu-aarch64`
 
-It compares stdout and exit status against Rattle dev, and the interpreter's step limit counts as
-skipped. Current result: 6 programs and 0 LLVM disagreements.
+It compares stdout and exit status against Rattle dev. An interpreter that runs out of steps or
+time counts as skipped.
 
 | Program | Covers |
 |---|---|
@@ -270,67 +328,117 @@ skipped. Current result: 6 programs and 0 LLVM disagreements.
 | `threads.rs` | `thread::spawn`, `join`, `Arc`, `Mutex`, `fetch_add`, `fetch_max`, `compare_exchange`, spin-wait |
 | `overflow.rs` | the overflow check panics: same text, status 132 |
 | `mpmc.rs` | `bench/mpmc_handwritten.rs` unmodified |
+| `stack_main.rs`, `stack_thread.rs` | stack overflow on main and on spawned threads: 133 |
+| `store_buffering.rs` | `fence(SeqCst)` forbids the store-buffering outcome |
+| `floats.rs` | `%` on `f64` and `f32` (signs, subnormals, huge quotients, NaN, zero divisor), NaN `min`/`max` |
 
-Constructs that are not compiled yet become stubs that exit 125 with a message if they are
-reached. Every build lists them, so a stub can never pass silently. Current stubs:
+Two bulk runs use the same harness:
 
-- `Label`, which coroutines use
-- `CFunctionPointer`
-- `BitDeposit` and `BitExtract`
-- carry-less multiply
-- floating-point remainder
-- the vector operations `Fold`, `Gather`, `Scatter`, `MaskedLoad`, `MaskedStore`, `Swizzle`,
-  `ShuffleBy` and the SHA-256 ones
+- **The dialect's 92 `program_tests`** (coroutines, `async`, `dyn`, `Any` downcasts, upcasts,
+  `impl Trait`, closures, collections), together with the 10 programs above: 0 disagreements. The
+  interpreter runs out of steps on `tree_model` and `mpmc` and times out on `stack_thread`, so it is
+  skipped for those three.
+- **Rattle's 16 `tests/library/simd` programs** (every `std::simd` method, both shuffles, swizzles,
+  masked and gathered memory access, casts and float lanes): 0 disagreements.
 
-The vector operations used by std's string, slice and hash-table paths compile lane by lane, as
-scalar code. Whether LLVM's SLP vectorizer turns them back into vector instructions is not
-checked yet. Vector ops are the main remaining gap: std and core mention `Simd` types in 1,634
-places.
+Some MIR constructs come only from compiler internals, and no source program reaches them:
+`BitDeposit`, `BitExtract`, both carry-less multiplies, `MaskedLoad`, `MaskedStore`, `Gather`,
+`Scatter`, block `Swizzle`, `ShuffleBy`, `GetLane`, `SetLane` and the SHA-256 steps. `std::simd`'s
+`load_select` and `gather_or` are scalar loops in the library. For these, `mir-llvm` has an
+encoder (`src/encode.rs`) that writes `.rtm` files. It reproduces all 18,378 library functions
+byte for byte, with matching checksums. `mir-llvm ops-test` builds one function that uses each
+construct on chosen inputs and prints the results. `ops_test.sh` runs it under the interpreter
+and under LLVM on both targets, and all three print the same 359 bytes.
 
-## Benchmark: the F2 gate
+Every MIR statement and operation kind now compiles, and no program in any of these runs reaches
+a stub. Stubs (exit 125, listed at build time) remain for three shapes that no program
+produces:
 
-The gate compares the MPMC queue, `bench/mpmc_handwritten.rs`, across three compilers. The same
-source file is compiled by all three, since Rattle reads `.rs` as its Rust dialect. The checksum
-of all 4,000,000 items (2004000002000000) is identical across builds.
+- a direct call whose generic argument is read from a runtime table
+- a trait constant read through a runtime table
+- an x86-only syscall reached on AArch64
 
-Setup: 11 interleaved rounds, wall time from the program's own `Instant`, on a 16-vCPU shared
-Proxmox guest with load average about 6.8.
+The first two would compile like `WithWitness`, as one arm for each table.
 
-| Build | Median | Min | Max | vs `rustc -O` |
-|---|---|---|---|---|
-| Rattle dev | 583.1 ms | 535.8 | 610.6 | +4.8% |
-| Rattle O3 | 542.8 ms | 521.6 | 593.0 | -2.4% |
-| LLVM, `-march=x86-64-v3` | 570.2 ms | 540.3 | 804.8 | +2.5% |
-| LLVM, baseline x86-64 | 581.5 ms | 525.5 | 608.5 | +4.5% |
-| `rustc -O` | 556.2 ms | 531.0 | 698.1 | |
+How each construct is lowered:
 
-Rattle O3 and LLVM are both within F2's 10% of `rustc -O`. The queue is bound by contention, not
-codegen: even Rattle dev is within 5%. So this gate does not discriminate between back ends, and
-the CPU-bound `bench/collatz.rs` is reported beside it:
+- **Coroutines:** a `Resume` entry loads the tag and `switch`es to the matching `Label`'s block.
+  The default is a user abort, as in the interpreter.
+- **Vector operations** compile lane by lane as scalar code. LLVM's SLP vectorizer may or may not
+  re-vectorize them, and that is not checked.
+- **Bit operations and the SHA-256 steps** are runtime functions written from the interpreter's
+  definitions.
+- **Float remainder** is `frem`, which on these targets calls the runtime's `fmod`/`fmodf`: exact,
+  as Rust's `%` is.
+- **Float `min` and `max`** follow the interpreter's NaN rule, `if x.is_nan() || y < x { y } else
+  { x }`. The first version used LLVM's `minnum`, which differs when the first argument is not NaN
+  and the second is.
 
-| Build | `collatz.rs` median |
-|---|---|
-| Rattle dev | 692.4 ms |
-| Rattle O3 | 631.2 ms |
-| LLVM, `-march=x86-64-v3` | 628.0 ms |
-| LLVM, baseline x86-64 | 618.2 ms |
-| `rustc -O` | 417.2 ms |
-| `rustc -O -C overflow-checks=on` | 612.5 ms |
+**Not covered: calls through `extern "C" fn` pointers.** A `CFunctionPointer` compiles to the
+Rattle function's own address, and an indirect C call uses the internal calling convention. That
+is right only while both ends are Rattle code. No back end can run a program that calls one:
+Rattle dev requires an `--image`, O3 refuses ("a proved program has no foreign code"), and the
+interpreter faults. So there is no differential test for it. Real C interop needs the C ABI on
+both ends.
 
-Binary sizes: LLVM 76 KB, Rattle O3 185 KB, rustc 4.5 MB (std linked statically, unstripped).
+## Benchmarks
+
+Each benchmark source is compiled unchanged by all the builds, since Rattle reads `.rs` as its
+Rust dialect. Every build of a benchmark prints byte-identical output. So do the AArch64 LLVM builds
+under `qemu-aarch64`, which serve as correctness checks only; qemu times are not measured.
+
+Setup:
+
+- The host is an i9-14900K, shared with other guests, which mixes performance and efficiency
+  cores. The same binary runs about 1.5 times slower on an efficiency core. So every run is pinned
+  to the container's performance cores with `taskset`.
+- 11 interleaved rounds, giving medians. Wall time is taken from the program's own `Instant`.
+- LLVM builds use `-march=x86-64-v3`. The `rustc -O` rows use `-C target-cpu=x86-64-v3` too
+  (5 rounds, run on one performance core), so both may use AVX2.
+
+| Benchmark | Rattle O3 | LLVM | LLVM without `nsw`/`nuw` | `rustc -O` | `rustc -O`, overflow checks on |
+|---|---|---|---|---|---|
+| `collatz.rs` | 623 ms | 779 ms* | 614 ms* | 399 ms | 618 ms |
+| `collatz_wrapping.rs` | 422 ms | 374 ms | 374 ms | 400 ms | 399 ms |
+| `sieve_matmul.rs` | 63.2 ms | 54.2 ms | 54.2 ms | 51.5 ms | 56.7 ms |
+| `mpmc_handwritten.rs` | 508 ms | 517 ms | 554 ms | 535 ms† | 532 ms† |
+
+\* The two collatz LLVM builds have identical instructions. Only the loop's address differs, by 16
+bytes. Built with `-falign-loops=64`, both run in 784 ms. With
+`-mbranches-within-32B-boundaries` (the mitigation for Intel's jump-conditional-code erratum),
+the time moves but stays sensitive to placement. Treat about ±25% on a tight loop as
+code-placement noise on this CPU, not a difference between back ends.
+
+† Baseline `x86-64` rustc. The queue is bound by contention: the four builds span 508 to 554 ms
+with runs from 418 to 670 ms, so it does not discriminate between back ends. All are within F2's
+10% of `rustc -O`.
+
+`sieve_matmul.rs` prints its two phases (performance core):
+
+| | sieve to 20,000,000 | 256×256 `u32` matmul ×4 |
+|---|---|---|
+| LLVM | 49.8 ms | 3.8 ms |
+| `rustc -O`, `x86-64-v3` | 47.8 ms | 4.0 to 4.4 ms |
+| Rattle O3 | 46.1 ms | 15.9 ms |
+
+Both sides check bounds, so the bounds checks cost nothing that `rustc -O` does not also pay.
+LLVM vectorizes the multiply (`vpmulld`), and the multiply ties. The sieve's 4% is the overflow
+checks on `p * p` and `multiple += p`. Rattle O3 has the fastest sieve but does not vectorize the
+multiply.
+
+Compile times for collatz, measured once: `mir-llvm emit` 84 ms, `clang -O3` 1,071 ms, Rattle O3
+127 ms, Rattle dev 22 ms, `rustc -O` 183 ms for collatz. Binary sizes: LLVM 76 KB, Rattle O3
+185 KB, rustc 4.5 MB (std linked statically, unstripped).
 
 ## Asked by the Danger front end
 
-What the prototype's native output (`danger build --backend llvm`) needed from `tools/mir-llvm`,
-and how the front end works around each until the tool has it:
+What the prototype's native output (`danger build --backend llvm`) needed from `tools/mir-llvm`:
 
-- **128-bit division and remainder.** `udiv` and `urem` on `i128` become calls to compiler-rt's
-  `__udivti3` and `__umodti3`, and the freestanding link has no compiler-rt, so `ld.lld` fails with
-  an undefined symbol. `clang-19 -O3` emits `__udivti3`, `__umodti3`, `__divti3` and `__modti3`
-  for `i128` division and remainder on both targets. The ask: link clang's builtins
-  archive (`libclang_rt.builtins-<arch>.a`) or add them to `runtime.c`, for both targets, plus a
-  differential program that divides `u128`s. The workaround: `danger-rt`'s `choose_range`
-  computes its modulo in 64 bits.
+- **128-bit division and remainder.** `udiv`, `urem`, `sdiv` and `srem` on `i128` become calls to
+  compiler-rt's `__udivti3`, `__umodti3`, `__divti3` and `__modti3`. `runtime.c` now defines all
+  four, on both targets. `tests/programs/floats.rs` reaches the unsigned pair through std's float
+  formatting. The signed pair has no differential program yet. `danger-rt`'s `choose_range` can
+  drop its 64-bit workaround.
 
 ## What is trusted
 
@@ -339,10 +447,11 @@ proved.
 
 | Component | Size | Why it is trusted |
 |---|---|---|
-| `mir-llvm` (decoder, layout port, emitter) | ~4,900 lines of Rust | translation from MIR to LLVM IR; checked only by differential tests |
+| `mir-llvm` (decoder, layout port, emitter) | ~5,450 lines of Rust | translation from MIR to LLVM IR; checked only by differential tests |
+| `mir-llvm` encoder and ops test | ~1,100 lines of Rust | test-only; trusted to build the MIR the ops test means (the round trip checks the encoder) |
 | LLVM 19 (`opt`, `llc` via clang) | | optimizer and code generator |
 | `ld.lld` | | linker |
-| `runtime.c` | ~290 lines of C | syscalls, threads, futex and TLS, outside `logic/semantics` |
+| `runtime.c` | ~600 lines of C | syscalls, threads, futex, TLS, guard pages and the overflow handler, `fmod`, 128-bit division, bit operations and SHA-256 steps, outside `logic/semantics` |
 | `qemu-aarch64` | | AArch64 evidence so far comes from emulation, not hardware |
 | kernel syscall tables | | `system_calls.rs` is generated from the host's headers |
 
@@ -353,15 +462,16 @@ its own test, comparing `size_of` and tag placement for every type in std agains
 
 ## Next
 
-1. **Stack-overflow probes and thread guard pages.** This closes the one known divergence.
-2. **The fence-as-swap question.** Pick either a library change or an emitter rule.
-3. **The remaining vector operations,** `Label`/coroutines and `CFunctionPointer`, plus more
-   differential programs. Start with Rattle's own `tests/programs` and the dialect tests, run in
-   bulk.
-4. **Port the tool into the fork as `compiler/llvm`, in Rattle,** behind a `rattle llvm` step,
+1. **Proofs for the open items above:** poison is a fault (`nsw`/`nuw`), the stack-overflow
+   abort point, closed-world tables, and user `SeqCst` RMWs on local memory.
+2. **Port the tool into the fork as `compiler/llvm`, in Rattle,** behind a `rattle llvm` step,
    keeping this Rust version as the oracle until they agree.
+3. **Proof-driven check removal.** The remaining CPU gap to `rustc -O` is the overflow checks.
+   Each removal needs a lemma, such as a range invariant, that the front end can carry into MIR.
+4. **The last two table shapes** (generic arguments and constants read from a runtime table) and a
+   C-ABI `extern "C"` path.
 5. **Danger `relaxed`:** once MIR has it, emit `monotonic` on x86-64 and `acquire` on AArch64,
    with the `llc` table above as a regression test.
-6. **Lemma-gated attributes** (`nsw`, `inbounds`, `noalias`), each tied to a fault in
-   `logic/semantics`.
+6. **A layout test** that compares `size_of` and tag placement for every std type against
+   `compiler/backend/abi/layout`.
 7. **Real AArch64 hardware** for timing. qemu gives correctness, not speed.
