@@ -191,6 +191,156 @@ mir-llvm lowers `relaxed_*` this way only once both theorems hold:
 Core's `relaxed_load`, `relaxed_store` and `relaxed_fetch_*` come with that change: each calls its
 method with `Ordering::Relaxed` and promises only `relaxed_row`.
 
+## `Weak`: relaxed mode and C11 fences (design)
+
+This is the design for form (a) above. It lets mir-llvm lower relaxed stores to plain `str`
+without `stlr`. Until it is proved, mir-llvm lowers them to `stlr` (form (b)). Fork `rattle-lemmas`
+is the base: `logic/semantics/language/src/Syntax.antt`, `logic/semantics/machine/src/History.antt`
+and `World.antt`.
+
+### Machine
+
+- **Orderings.** `Ordering` becomes `relaxed | acquire_release | seq_cst`. The `fence` intrinsic
+  takes a `FenceKind`: `acquire | release | acquire_release | seq_cst`. Today's `fence` becomes
+  `fence seq_cst`. Core's `acquire_fence`, `release_fence` and `acquire_release_fence`
+  (`library/core/src/sync/atomic.rt`, 06fefca26) call the matching intrinsic instead of having
+  empty bodies.
+- **Three more views per thread** in `History`, beside `views`, which stays the thread's
+  happens-before view and is what race checks read:
+  - `observed : ThreadId → View` holds the writes the thread has read or made at each location.
+    `message_at_age` and the futex `wait` check against `join views observed`, so a thread never
+    reads a message older than one it has read (CoRR) without happening after the message's
+    writer. As in ORC11's split of views, every view that the machine passes along is a pair: a
+    happens-before part, which joins into `views`, and a coherence part, which joins into
+    `observed`. A `Message` carries both. An acquire read and an acquire fence join both parts,
+    and a release write or release fence publishes both. So a thread that relaxed-reads `x` and
+    then releases passes on what it has read of `x`, as C11 and AArch64 require
+    (`rfe; bob; rfe; bob; fre` is a cycle).
+  - `released : ThreadId → View` is the thread's view at its last release fence. It is always a
+    subset of `views`.
+  - `pending : ThreadId → View` joins the message views of what its relaxed reads have read since
+    its last acquire fence.
+- **The relaxed step** in `perform_atomic`. Coherence (`insert_message`, `is_update`) and
+  `record_access` are as today, so relaxed accesses are still atomic and still race-checked
+  against plain ones.
+  - **Read.** The step adds the message's own access to `observed` and the message's view to
+    `pending`. It does not `learn` the message's view.
+  - **Write.** The new message's view is `released me`, plus the write's own access, plus
+    `found.view` when the operation also reads. The last part is C11's release sequence through
+    read-modify-writes.
+- **Fences.**
+  - `acquire` joins `pending me` into `views me`.
+  - `release` sets `released me` to `views me`.
+  - `acquire_release` does both, acquiring first.
+  - `seq_cst` does `acquire_release`, then today's `after_fence`.
+- **Unchanged.** The `acquire_release` and `seq_cst` steps stay as they are, except that a read
+  also adds its message's access to `observed`. Accesses keep execution-order numbers, so `Weak`
+  still has no load buffering (`the_machine_has_no_reads_from_cycle`).
+
+### Logic
+
+Core's formulas are read at one thread view (`fseen`, `fat`; `logic/ownership`). `Weak` reads
+them at the triple (`views`, `released`, `pending`). It adds two modalities, following iRC11
+(Dang, Jourdan, Kaiser and Dreyer, POPL 2020):
+
+- `frel P` holds when P holds at the thread's `released` view.
+- `facq P` holds when P holds at the thread's view after its next acquire fence.
+
+The rules:
+
+- `release_fence` takes P to `frel P`, and a duplicable P to `P ⋆ frel P`.
+- `acquire_fence` takes `facq P` to P.
+- `relaxed_row` gains a `relaxed_released` case: a relaxed write may keep a non-`pure` invariant
+  I if the writer gives `frel (I new)`. A relaxed read of such a message gets `facq (I old)`.
+
+Its existing `pure` cases are unchanged.
+
+### Theorems
+
+1. **`Weak` contains today's machine.** A program with no relaxed step and only `seq_cst` fences
+   has the same runs. Every proof made today carries over.
+2. **The `acquire_release` step simulates the relaxed one, up to faults.** Take a run of today's
+   machine in which a relaxed call takes an `acquire_release` step. `Weak` matches each of its
+   steps, or faults first. Matched states keep `views`, `observed`, `released`, `pending`, message
+   views and `fenced` pointwise no larger. The faults can't be dropped. When T0 writes `data`
+   plainly and then relaxed-stores `x`, and T1 relaxed-loads `x` and then reads `data`, today's
+   step makes T1 learn T0's view, while `Weak` reports a race, as C11 does. The proof needs each
+   `assume` (`message_at_age`, `skips_nothing_fenced`, `insert_message`) to be anti-monotone in the
+   views. x86-64's lowering (plain `mov` for relaxed operations) inherits its proof through
+   theorem 3, because a proved program never faults in `Weak`.
+3. **Adequacy over `Weak`.** Each row in core's atomic spec, `relaxed_row` and the two fence rules
+   included, is sound for `Weak`'s step, and the existing adequacy theorem holds over `Weak`.
+4. **Mapping, AArch64.** Every execution that `aarch64.cat` allows for mir-llvm's output under the
+   table below is a run of `Weak`.
+
+| Relaxed | LLVM | AArch64 |
+|---|---|---|
+| load | `acquire` | `ldapr` |
+| store | `monotonic` | `str` |
+| `swap`, `fetch_add` | `acquire` | `swpa`, `ldadda` |
+| fence acquire / release / acq_rel / seq_cst | `fence` | `dmb ishld` / `dmb ish` / `dmb ish` / `dmb ish` |
+
+The proof does not replay just any linear extension of `po ∪ rf`. The global views (`fenced`,
+which `after_fence` and the `SeqCst` steps join and publish, and `woken`) synchronise outside
+C11's `hb`. Take T0 doing `str x=1; dmb ish` and T1 doing `dmb ish; ldapr x`, which reads 0.
+`aarch64.cat` allows it, yet in the order T0-then-T1 T1's fence learns T0's write. So the order
+extends `po ∪ rf ∪ ob|SC`, where `ob|SC` is `ob` restricted to `SeqCst` fences, `SeqCst` accesses,
+waits and wakes. Two facts are proved:
+
+- `po ∪ rf ∪ ob|SC` is acyclic, from `ob`'s acyclicity;
+- an `ob` path from F0 to F1 makes T1's later reads see what T0 published, because
+  `W →bob F0 →ob F1 →bob R →fre W` is a cycle.
+
+At each read the replay shows that `join views observed` does not pass over the read message. That
+follows from `hb ; eco` irreflexivity, with `hb` built from:
+
+- acquire/release `sw`;
+- C11 fence synchronisation (`[F_rel]; po; rf; po; [F_acq]`);
+- release sequences through read-modify-writes;
+- `woken`;
+- the `fenced` edges above.
+
+Each new `ob` fact gets a litmus test in `proofs/litmus/`:
+
+- message passing through `dmb ish` and `dmb ishld`, with `str` and `ldapr` around them;
+- a release sequence through another thread's `ldadda`;
+- CoRR with `ldapr`;
+- the R shape above;
+- `str x; dmb ish` against `ldar y; ldapr x`;
+- a relaxed read passed on by a release write (the `rfe; bob; rfe; bob; fre` cycle).
+
+### Ripple
+
+In fork `rattle-lemmas` the change reaches:
+
+- **50 `.antt` files** that cite `perform_atomic` or `after_fence`: the backend's refinement lemmas
+  under `compiler/backend/codegen/*/refinement` and `compiler/backend/passes/*/theory`, the
+  `Synchronizing` lemmas, and `bootstrap/proof`. Theorem 1 keeps their statements. Their proofs
+  gain a case for each new step.
+- **46 files** that use `fseen` or `fat`, which see formulas read at the triple of views.
+- **159 `.antt` and `.rt` files** that match on `acquire_release` or `seq_cst`, which the new
+  `Ordering` constructor and `FenceKind` reach across the language, MIR lowering and codegen.
+- **`relaxed_load`** in `Atomic.antt`, which hands out `fat W (K old)` for invariants that are not
+  `pure`. Its soundness proof is redone with the smaller W.
+
+### Settled by review
+
+An independent review settled these points:
+
+- **The flaws it found.** Theorem 2 needed "up to faults". Theorem 4 needed the `fenced` and
+  `woken` edges in its order. `frel` duplicated resources. The coherence part was never published.
+  `wait` ignored `observed`.
+- **Checked by reasoning over `aarch64.cat`, not yet by herd7:**
+  - message passing through fences;
+  - the release sequence through `ldadda`;
+  - CoRR (a read takes a prefix of the messages, so marking the message it read is enough);
+  - SB with `stlr` then `ldapr`;
+  - `is_update` with relaxed read-modify-writes;
+  - a relaxed read followed by a plain read counting as a race.
+
+A relaxed read adds the message's access to `observed`, not to `views`, so the race checks stay
+C11's.
+
 ## `noalias`, `readonly` and `dereferenceable`: Tree Borrows
 
 Each attribute comes from a `.references` header that the trusted compiler writes, but no proof
