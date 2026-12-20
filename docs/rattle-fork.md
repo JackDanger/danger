@@ -173,19 +173,24 @@ runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each 
 **Build it from `compiler/interpreter`,** which already steps threads over MIR one statement at a
 time, with atomics, futexes and deadlock detection. It needs four changes:
 1. **Enumerated choices.** `Choices` (`src/choices.rt`) becomes an oracle that replays a recorded
-   choice vector and enumerates the next choice. Counterexamples are rebuilt by replay, so the
-   explorer never needs to clone a machine. This is the prototype's design.
+   choice vector and enumerates the next choice. A state is kept as its fingerprint, its parent
+   and its step's picks, and is rebuilt by replay from the nearest ancestor in a small cache of
+   snapshots; counterexamples are replayed from the start. Snapshots share unwritten blocks and
+   one table of types, so a state's memory is its node, not a machine.
 2. **Canonical state hashing.**
    - Addresses and function pointers are deliberately random, so states must be canonicalized
-     before hashing: walk each thread's frames and the reachable heap in a fixed order, and
-     number blocks by first visit.
-   - `World`'s `HashMap`s are hashed in sorted order.
+     before hashing. Each block is named when it is made, by what it is (a static, a thread's
+     copy of a thread local) or by the lowest free slot of the thread that made it, and a pointer
+     hashes as its block's name and offset.
+   - Memory hashes as a sum of per-block hashes, each cached while its block is unwritten, so a
+     step rehashes only what it wrote.
 3. **Coarse interleaving.**
-   - Only Danger's interleaving points switch threads: the intrinsics that `shared` operations,
-     `lock` and `receive` lower to.
-   - A step runs from one interleaving point to the next, `(R | N) L*`.
-   - `--fine` splits at sends and unlocks, and `rattle test` requires the two modes to agree, as
-     the prototype's `danger test` does.
+   - A step runs one thread to its next visible operation: an atomic access, a fence, a futex
+     wait or wake, or a spawn, `N* V`. Native MIR has no proven left movers (a futex wake and a
+     release store are not), so the prototype's `(R | N) L*` folding doesn't carry over.
+   - `--fine` also splits at every plain access, and the two modes must agree.
+   - `--opaque CRATE,...` takes a crate's operations, such as the allocator's, as part of the
+     step around them; without it the runtime's own atomics multiply the states.
 4. **Predicates as MIR functions.**
    - Invariants, transitions, property bodies, refinement maps, spec actions and monitors compile
      to ordinary Rattle functions over a generated view of the state.
@@ -194,6 +199,9 @@ time, with atomics, futexes and deadlock detection. It needs four changes:
 
 Fairness, liveness lassos, refinement checking and the `--spec` explorer move over from
 `danger-rt/src/check.rs`, rewritten in Rattle.
+
+**Where it stands:** [explorer.md](explorer.md) has what `rattle interpret --explore` does, its
+proof obligations, its runs on native programs and the prototype's examples, and its speed.
 
 **Gate:**
 - `rattle test` on every ported example reproduces every verdict in its `expect` lines, in both
