@@ -638,10 +638,9 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    be checked against the MIR, so a lowering change would silently weaken the wrong operation. The
    design: core gains `#[inline]` `relaxed_load`, `relaxed_store` and `relaxed_fetch_*`, whose
    bodies are today's acquire/release intrinsics, so MIR, its proofs and the back end are unchanged;
-   `mir-llvm` recognizes them by path and emits `monotonic`, except under `--verified`
-   (`is_relaxed_atomic` in `tools/mir-llvm/src/emit.rs`: any `core::sync::atomic::` function whose
-   name begins `relaxed_`). With `llc-19 -O3`, AArch64 v8.2 then gives `ldr`, `str` and `ldadd`
-   where it gave `ldar`, `stlr` and `ldaddal`; x86-64 code is the same either way. Core waits on
+   `mir-llvm` recognizes them by path and weakens them as far as the proof below allows, except
+   under `--verified` (`is_relaxed_atomic` in `tools/mir-llvm/src/emit.rs`: any
+   `core::sync::atomic::` function whose name begins `relaxed_`). Core waits on
    one change and one lemma for the proof track. The change: core's spec for `Relaxed` stops
    promising acquire and release (today `atomic.rt` says every read acquires), since otherwise code
    verified under that promise would race on AArch64, and Danger's checker would inherit the gap.
@@ -673,9 +672,30 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    Still open: that every AArch64 execution of the lowered code is a run of Rattle's machine with
    the relaxed row. That needs a linear order of program order and reads-from, which the theorem
    above gives, and that each read's message is one its thread's view allows. The views the fences
-   carry must then match `ob`'s barrier edges. Until that lemma is proved, `mir-llvm` must not
-   emit a bare `monotonic` load. Its path for `relaxed_*` outside `--verified` does so today, and
-   is unsound against the machine.
+   carry must then match `ob`'s barrier edges.
+
+   So `mir-llvm` never emits a `monotonic` read. Under `relaxed_*` a load is `acquire`, a
+   read-modify-write and a compare-exchange are `acquire`, and only a plain store is `monotonic`
+   (`AtomicOrder` in `tools/mir-llvm/src/emit.rs`). The store may stay plain because the theorem's
+   premise is about loads: every atomic load is then ordered before every later write of its
+   thread by its own acquire, and a non-atomic load cannot read another thread's concurrent write
+   in a program that typechecks. A read-modify-write needs the acquire for its read half. `llc-19
+   -O3` on AArch64 gives, for a relaxed load, store and `fetch_add`:
+
+   | Target | Before | Now |
+   |---|---|---|
+   | `armv8.2-a`, the default | `ldr`, `str`, `ldadd` | `ldar`, `str`, `ldadda` |
+   | `+rcpc` or `neoverse-n1` | `ldr`, `str`, `ldadd` | `ldapr`, `str`, `ldadda` |
+   | x86-64 | `movl`, `movl`, `lock xaddl` | the same |
+
+   The default target stays the baseline, which is what rustc's `aarch64-unknown-linux-gnu`
+   assumes, because `ldapr` faults on a core without RCpc such as Cortex-A72 (Raspberry Pi 4) or
+   Graviton1. `compile.sh --target-cpu NAME` and `--target-feature +rcpc` opt in, as rustc's
+   `-C target-cpu` and `-C target-feature` do. `tools/mir-llvm/tests/rcpc.sh` checks it: the
+   default build of `store_buffering.rs` has no `ldapr`, the `+rcpc` build has 249 and the
+   `neoverse-n1` build 248, and the `+rcpc` build prints what the default build prints under
+   `qemu-aarch64`. qemu shows that `ldapr` runs, not the ordering, since it runs AArch64 threads
+   with the host's stronger order.
 6. **A layout test** that compares `size_of` and tag placement for every std type against
    `compiler/backend/abi/layout`.
 7. **Real AArch64 hardware** for timing. qemu gives correctness, not speed.
