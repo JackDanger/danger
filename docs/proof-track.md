@@ -49,10 +49,14 @@ A new MIR intrinsic, faulting or only flagged, would need every verified back en
 proofs to change, and the back ends would no longer match upstream's byte for byte. The statement
 instead goes through a contract and one theorem:
 
-- **`core::ptr::with_addr_inbounds(p, a)`** is `#[inline]`, and its body is `with_addr(p, a)`.
-  Its contract borrows, and gives back, a share of the bytes from `p` up to `a` (or of the places
-  there; an owned place owns its padding, `remainder` in `logic/ownership/src/Place.antt`). The
-  four steps in `patterns.rt` call it, and their proofs already hold those elements.
+- **`core::ptr::with_addr_inbounds<#[may_dangle] T>(start, address)`** (`library/core/src/ptr.rt`)
+  is `#[inline]`, and its body is `with_addr(start, address)`. Its contract takes and gives back the
+  places of `models` from `start` (`values_at`; an owned place owns its padding, `remainder` in
+  `logic/ownership/src/Place.antt`), asks `index ≤ length models` and
+  `address ≡ element start index`, and ensures `result ≡ element start index`. `split_first_mut`
+  and `split_last_mut` call it: their proofs (`Sequences/Slice/Matching.antt`) open the `&mut`
+  borrow over the elements they step across, pass those places, and close it again. `middle` and
+  `middle_mut` still step with `with_addr`.
 - **The claim lists the functions.** `Claim` gains `steps : List FunctionId`, which the compiler
   fills with `with_addr_inbounds`'s instances, as it fills `limit`. Listing a function whose
   contract doesn't give the fact only makes the proof fail.
@@ -63,9 +67,11 @@ instead goes through a contract and one theorem:
   and `size ≤ isize::MAX`, so the offset doesn't wrap as an `i64`. Or `a` is `p`'s address.
 - **Core's lemma states only that the precondition owns those bytes.** Adequacy applies
   `find_bytes` (`logic/sep/src/State/Accessing.antt`) once, so core's proofs don't depend on how
-  memory is represented. The hard part is in adequacy: `seat_fact` (`Adequate/Books.antt`) drops
-  the memory state, so a variant must keep it and show that a call node's rule holds the callee's
-  precondition, read through the thread's view.
+  memory is represented. `seat_fact` (`Adequate/Books.antt`) drops the memory state; `call_fact`
+  (`logic/sep/src/Adequate/Limits.antt`) keeps it: for a thread about to call `i`, any fact that
+  `machine_state w n ∗ L.pre u i z` gives for every row `z` the caller may pick holds. It reads the
+  precondition through the thread's view by `seat_shows` (`Adequate/Settled.antt`). What remains
+  is the lemma from `machine_state` and the owned places to `keeps_steps`'s fact, by `find_bytes`.
 - **mir-llvm marks `inbounds` by id, never by path:** only in a function whose id is in the
   verdict's `steps` and whose MIR body is exactly `WithAddr` of its two parameters. Its lowering
   must keep each Rattle block one LLVM object: each stack local its own `alloca`, and an
