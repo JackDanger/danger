@@ -287,7 +287,7 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
     out.push_str(
         "    if !L.__pending.is_empty() {\n        match L.__pending.remove(0) {\n            danger_rt::Pending::Send(to, message) => __deliver(__net, to, __me, message, __o),\n            danger_rt::Pending::Unlock(lock) => __unlock(__g, lock, __me),\n        }\n        return Status::Ran;\n    }\n",
     );
-    out.push_str("    if L.pc == DONE { return Status::Done; }\n    let mut __pc = L.pc;\n");
+    out.push_str("    if L.pc == DONE { return Status::Done; }\n    let mut __pc = L.pc;\n    let mut __step_acquired: u64 = 0;\n");
     for h in &info.hoisted {
         let unwrap = if saved_type(&h.ty) == h.ty { "" } else { ".0" };
         writeln!(out, "    let mut {0}: {1} = std::mem::take(&mut L.{0}){unwrap};", h.name, h.ty).unwrap();
@@ -539,9 +539,23 @@ impl Lowerer<'_> {
         format!("__other => panic!(\"{} received a message no arm handles: {{:?}}\", __other),", self.proc.name)
     }
 
+    /// Releases a lock, as its own later transition under `--fine`, or when liveness is checked and
+    /// this step took the lock: folding the release into the step that took it hides the state
+    /// where the lock is held, which can make a weakly fair lasso look unfair
+    /// (`proofs/src/Lassos.antt`, `weak_fairness_does_not_carry_over`).
     fn unlock(&self, lock: &str) -> String {
-        let index = self.symbols.mutexes.keys().position(|m| m == lock).expect("sema checked the lock");
-        format!("if danger_rt::fine() {{ L.__pending.push(danger_rt::Pending::Unlock({index})); }} else {{ __unlock(__g, {index}, __me); }}")
+        let index = self.lock_index(lock);
+        let taken_here = match index {
+            0..64 => format!("__step_acquired & (1u64 << {index}) != 0"),
+            _ => "true".to_string(),
+        };
+        format!(
+            "if danger_rt::fine() || (danger_rt::splits_locks() && {taken_here}) {{ L.__pending.push(danger_rt::Pending::Unlock({index})); }} else {{ __unlock(__g, {index}, __me); }}"
+        )
+    }
+
+    fn lock_index(&self, lock: &str) -> usize {
+        self.symbols.mutexes.keys().position(|m| m == lock).expect("sema checked the lock")
     }
 
     /// Unlocks, innermost first, every lock held beyond the first `keep`.
@@ -605,8 +619,10 @@ impl Lowerer<'_> {
                         None => String::new(),
                     };
                     let hb = if self.tracked() { format!(" __g.__hb.lock(__me, loc::{lock}(0));") } else { String::new() };
+                    let index = self.lock_index(lock);
+                    let noted = if index < 64 { format!(" __step_acquired |= 1u64 << {index};") } else { String::new() };
                     let head = format!(
-                        "if __g.{lock}__owner.is_some() {{ break 'run Status::BlockedOnLock; }} {condition}__g.{lock}__owner = Some(__me);{hb}"
+                        "if __g.{lock}__owner.is_some() {{ break 'run Status::BlockedOnLock; }} {condition}__g.{lock}__owner = Some(__me);{hb}{noted}"
                     );
                     self.guards.push((guard.clone(), lock.clone()));
                     let acquired = self.boundary(cur, s, head);

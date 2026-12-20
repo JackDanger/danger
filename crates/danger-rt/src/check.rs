@@ -153,6 +153,14 @@ pub fn fine() -> bool {
     FINE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static SPLITS_LOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an unlock in the step that took its lock is its own transition, as it must be when a
+/// liveness property is checked (`proofs/src/Lassos.antt`).
+pub fn splits_locks() -> bool {
+    SPLITS_LOCKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Options {
     pub fn from_args() -> Self {
         let mut options = Options { max_states: 50_000_000, check_liveness: true };
@@ -346,7 +354,9 @@ impl<M: Model> Explorer<M> {
         assert!(processes <= 64, "the prototype checker supports at most 64 processes");
         let properties = if options.check_liveness { M::properties() } else { Vec::new() };
         let persistence = if options.check_liveness { M::persistence() } else { Vec::new() };
-        let liveness = (!properties.is_empty() || !persistence.is_empty()).then(|| Liveness {
+        let checks_liveness = !properties.is_empty() || !persistence.is_empty();
+        SPLITS_LOCKS.store(checks_liveness, std::sync::atomic::Ordering::Relaxed);
+        let liveness = checks_liveness.then(|| Liveness {
             edges: Vec::new(),
             enabled: Vec::new(),
             p: vec![Vec::new(); properties.len()],

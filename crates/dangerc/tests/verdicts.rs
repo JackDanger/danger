@@ -46,3 +46,8 @@ fn a_dormant_process_runs_once_started() {
 fn constraints_bound_the_search_and_spurious_failures_owe_no_fairness() {
     expectations_hold("bounded.dg");
 }
+
+#[test]
+fn a_lock_taken_and_released_in_one_step_can_starve_a_weakly_fair_process() {
+    expectations_hold("lock_lasso.dg");
+}
