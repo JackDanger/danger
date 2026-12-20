@@ -528,10 +528,11 @@ proofs and the model results are the same artifacts either way.
 1. **Core equality.** For every MIR function without threads, the same result bits or the same
    abort kind as the MIR interpreter.
 2. **Envelope refinement.** Every concurrent behavior is one that MIR⁺'s machine allows.
-3. **No undefined behavior that MIR does not have.** No `nsw`, `nuw`, `exact`, `inbounds`,
-   `noalias`, `noundef`, `dereferenceable` or `unreachable` except from a check in the same
-   function or a proof checked in this build. MIR has no aliasing model, so `&mut` alone
-   justifies no `noalias`.
+3. **No undefined behavior beyond MIR's and Rust's aliasing rules.** No `nsw`, `nuw`, `exact`,
+   `inbounds`, `noundef`, `dereferenceable` or `unreachable` except from a check in the same
+   function or a proof checked in this build. `noalias` follows Rust's rules for reference
+   parameters, as the ledger row on `noalias` says, so `unsafe` code must obey Rust's aliasing
+   rules (Tree Borrows), which neither MIR nor the checker enforces.
 4. **Atomic order is kept.** No atomic load moves after a later atomic store.
 5. **Layout is the front end's.** Field order, size, alignment and niches come from MIR's layout
    rules for the target, never from LLVM's defaults.
@@ -1100,10 +1101,10 @@ Ranked by what they would cost in three years.
    atomics must each match by construction and by test. The differential suite is the only
    defense, and it needs AArch64 and RISC-V hardware in CI, plus a port of the runtime and the
    `os` layer to each target before a single test can run there.
-5. **`noalias` and "fastest in the world".** Without an aliasing model, unproved Danger gives LLVM
-   less than Rust does. Proof-licensed facts may win it back in proved code. Whether they do is
-   unmeasured, and the F2 gate (within 10% of hand-written Rust on the queue) should be run on the
-   LLVM path before the claim is made.
+5. **`noalias` rests on `unsafe` code obeying Rust's aliasing rules.** Release speed comes first
+   ([AGENTS.md](../AGENTS.md)), so the LLVM path emits `noalias` as rustc does, and an `unsafe`
+   block that breaks Tree Borrows miscompiles there as it would under rustc. Neither MIR's
+   semantics nor the checker detects such a break. Closing that takes an aliasing model in MIR.
 6. **`send` and `receive` only inside a `proc` or `machine`.** A protocol helper that sends cannot
    be a function. `macro_rules!` covers small cases. The real fix is a typed capability, such as
    `&Inbox<M>`, that a function can take, and I did not design it.
