@@ -62,7 +62,8 @@ checked by AnTT in CI. [proofs/README.md](../proofs/README.md) states each one p
   trace that stops partway through a step is finished.
 - **What a property sees** (`Stuttering.antt`): with left movers invisible to properties, a fine
   run and its coarse reordering differ only by repeated states, so finite leads-to and
-  refinement checks agree.
+  refinement checks agree, and so do `model` constraints and a lasso's leads-to verdict
+  (`Lassos.antt`).
 - **Commutation** (`Mailboxes.antt`, `Locks.antt`, `World.antt`): sends and unlocks are left
   movers over the product of channels and locks.
 - **Memory orderings** (`AcquireOrder.antt`, `LoadBuffering.antt`): from the ARMv8 model's
@@ -76,16 +77,33 @@ checked by AnTT in CI. [proofs/README.md](../proofs/README.md) states each one p
 
 These are trusted, and each is named here so nobody mistakes it for proved:
 
-- Liveness and refinement on infinite runs, and `model` constraints, over coarse steps.
-  `Stuttering.antt` proves the finite part. If no left mover changes what a property sees, a
-  fine run and its coarse reordering show the same states once repeats are merged. So every
-  leads-to and refinement check on a finite run gives the same answer in both modes, and so do the
-  pending left movers that weak fairness makes a step finish. A property that sees a left mover's
-  effect can disagree (`a_seen_mover_changes_the_view`). Today no property can name a mailbox or
-  a lock's owner, and the checker must keep it so. Not proved: the step to infinite runs, which
-  needs every coarse run to be the limit of its coarsened prefixes (no process takes infinitely
-  many left movers in a row), and `model` constraints. `danger test` runs every expectation in
-  both atomicity modes as a cross-check.
+- Weak fairness for a lock acquire over coarse steps. A process that takes and releases a lock
+  in one step starves another in a weakly fair fine run, and that run's coarse image is unfair
+  (`Lassos.antt`, `weak_fairness_does_not_carry_over`). So coarse mode can pass a liveness
+  property that `--fine` fails. A liveness verdict that rests on weak fairness for an acquire
+  needs `--fine` until the checker handles it. The rest is proved over coarse steps:
+  - Finite runs (`Stuttering.antt`). If no left mover changes what a property sees, a fine run
+    and its coarse reordering show the same states once repeats are merged. So finite leads-to
+    and refinement checks agree, and so do the pending left movers that weak fairness makes a
+    step finish. A property that sees a left mover's effect can disagree
+    (`a_seen_mover_changes_the_view`).
+  - Lassos, the shape the explorer finds (`Lassos.antt`). A lasso's leads-to verdict depends only
+    on its views up to repeats (`the_lasso_verdict_ignores_stutter`). Mapping each fine state to
+    the state its pending left movers reach keeps every view
+    (`the_coarse_image_keeps_the_verdict`).
+  - Weak fairness carries over from a fine lasso to that image in two cases. One is when no
+    other process's pending left mover enables a process's step
+    (`fairness_carries_over_without_help`). The other is when what a left mover enables stays
+    enabled until the process moves, as a receive does, given that the fine loop enables it
+    somewhere (`fairness_carries_over_when_enabling_persists`).
+  - `model` constraints prune both modes alike under the same condition (`constraints_agree`).
+    The compiler evaluates them in the invariants' view, which cannot name a mailbox or a lock's
+    owner. A constraint on a mailbox length, as in DESIGN's `mailbox_len` example, would break
+    this (`a_constraint_that_sees_a_mover_prunes_one_mode`).
+  - Assumed, not proved: that this map takes each fine step to a coarse step or a repeat. This is
+    Lipton's lemma on states; `Reduction.antt` proves it on traces.
+  - Today no property can name a mailbox or a lock's owner, and the checker must keep it so.
+    `danger test` runs every expectation in both atomicity modes as a cross-check.
 - That sends always complete. The prototype's native network panics past 32 queued messages,
   where the proofs assume a send never blocks.
 - That the prototype's step semantics is an instance of RC11, which its DRF-SC refusal relies
