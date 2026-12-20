@@ -26,6 +26,8 @@ pub struct Program {
     pub monitors: Vec<Monitor>,
     pub models: Vec<ModelConfig>,
     pub expectations: Vec<Expectation>,
+    /// `#![panic(unwind)]`: a panic unwinds, and only the fork's explorer judges what a caught one does.
+    pub unwinds: bool,
 }
 
 impl Program {
@@ -128,6 +130,8 @@ pub struct Proc {
     pub unfair: bool,
     pub dormant: bool,
     pub total: bool,
+    /// `#[may_panic]`: a panic that reaches its root ends it in `panicked`, not in a violation.
+    pub may_panic: bool,
     pub mailbox: Option<Mailbox>,
     pub only: Option<Only>,
     pub body: Vec<Stmt>,
@@ -258,6 +262,7 @@ pub enum Verdict {
     Overflow,
     Deadlock,
     Leak,
+    Barrier,
 }
 
 impl std::fmt::Display for Verdict {
@@ -269,6 +274,7 @@ impl std::fmt::Display for Verdict {
             Verdict::Overflow => write!(f, "overflow"),
             Verdict::Deadlock => write!(f, "deadlock"),
             Verdict::Leak => write!(f, "leak"),
+            Verdict::Barrier => write!(f, "barrier"),
         }
     }
 }

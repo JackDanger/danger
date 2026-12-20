@@ -1,0 +1,63 @@
+#![panic(unwind)]
+
+// A worker that panics while it holds a lock, and a supervisor loop that catches the panic and
+// starts the worker's next round (docs/unwinding.md, "Danger's own lock").
+//
+// A panic inside a `lock` block unlocks and unwinds. Rattle's own `Mutex` has no poison flag, so
+// the next holder sees the data as the panic left it. In the base program the worker checks
+// before it writes, so a panic leaves the pair whole. With `torn` it writes one half, panics, and
+// never writes the other: the invariant fails, with a trace through the tail's unlock.
+//
+// Only the fork's explorer gives the unwind meaning: `danger test` lists these expectations as
+// deferred, and scripts/fork-model.sh judges them.
+
+param ROUNDS: u64 = 1_000;
+model { ROUNDS = 3; }
+
+variant torn;
+
+#[derive(Clone, Copy)]
+struct Pair {
+    debit: u64,
+    credit: u64,
+}
+
+shared ledger: Mutex<Pair> = Pair { debit: 0, credit: 0 };
+
+fn fails_in(round: u64) -> bool {
+    round == 1
+}
+
+proc worker {
+    let mut round: u64 = 0;
+    while round < ROUNDS {
+        let caught = std::panic::catch_unwind(|| {
+            lock entry = ledger {
+                if torn {
+                    entry.debit += 1;
+                    if fails_in(round) { panic!("the worker failed in round {round}"); }
+                    entry.credit += 1;
+                } else {
+                    if fails_in(round) { panic!("the worker failed in round {round}"); }
+                    entry.debit += 1;
+                    entry.credit += 1;
+                }
+            }
+        });
+        if caught.is_err() {
+            log!("the supervisor caught the worker's panic in round {round}");
+        }
+        round += 1;
+    }
+}
+
+proc auditor {
+    lock entry = ledger {
+        aux { assert!(entry.debit == entry.credit, "the ledger is torn: {} debits, {} credits", entry.debit, entry.credit); }
+    }
+}
+
+invariant balanced: ledger.debit == ledger.credit;
+
+expect [] => pass;
+expect [torn] => violates balanced;

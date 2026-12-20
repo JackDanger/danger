@@ -269,6 +269,9 @@ fn drive() -> Result<ExitCode, String> {
         println!("{}", source.build_native(&invocation)?.display());
         return Ok(ExitCode::SUCCESS);
     }
+    if invocation.command == "check" && source.program.unwinds {
+        print!("{}", UNWIND_NOTICE);
+    }
     let mut run = if invocation.command == "check" {
         Command::new(source.build_checker(&invocation.variants)?)
     } else {
@@ -323,6 +326,9 @@ impl Run {
 fn test(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
     if source.program.expectations.is_empty() {
         return Err(format!("{} states no `expect`", source.display));
+    }
+    if source.program.unwinds {
+        return Ok(defer_unwind_expectations(source, invocation));
     }
     let mut runs = Vec::new();
     for e in &source.program.expectations {
@@ -394,6 +400,30 @@ fn test(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// What the prototype prints in place of the `panics` line of an unwind verdict
+/// (`docs/unwinding.md`, section 8): it runs a step under `catch_unwind` and calls every panic a
+/// failure, so it cannot hold a thread partway through a tail.
+const UNWIND_NOTICE: &str = concat!(
+    "  meaning:    unwind (reference: MIR interpreter, compiler/interpreter)\n",
+    "  panics:     unwind crate: caught panics are not explored\n",
+    "              every panic is reported as a violation here; scripts/fork-model.sh judges the unwind meaning\n",
+);
+
+/// An unwind file's expectations are about the unwind meaning, which only the fork's explorer
+/// gives. The prototype lists them as deferred, so a verdict it cannot give is never scored.
+fn defer_unwind_expectations(source: &Source, invocation: &Invocation) -> ExitCode {
+    print!("{}", UNWIND_NOTICE);
+    for e in &source.program.expectations {
+        if e.slow && invocation.quick {
+            continue;
+        }
+        let run = Run { mode: "unwind", variants: e.variants.clone(), model: e.model.clone(), spec: None, expected: e.verdict.clone() };
+        println!("{:<8} {:<34} {:<6} expected {:<24} judged by scripts/fork-model.sh", "deferred", run.describe(), run.mode, run.expected.to_string());
+    }
+    println!("{}: unwind crate: its expectations are judged by the fork's explorer", source.display);
+    ExitCode::SUCCESS
+}
+
 fn verdict_of(output: &str) -> Option<Verdict> {
     for line in output.lines() {
         for kind in ["INVARIANT", "TRANSITION", "REFINEMENT", "LIVENESS"] {
@@ -414,6 +444,9 @@ fn verdict_of(output: &str) -> Option<Verdict> {
         }
         if line.starts_with("LEAK") {
             return Some(Verdict::Leak);
+        }
+        if line.starts_with("BARRIER ABORT") {
+            return Some(Verdict::Barrier);
         }
         if line.starts_with("RESULT: PASS") {
             return Some(Verdict::Pass);

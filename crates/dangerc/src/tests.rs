@@ -438,3 +438,15 @@ fn a_refinement_maps_every_spec_variable() {
 fn a_waiting_load_names_its_value() {
     rejected_with("shared x: u64 = 0;\nproc p { load x until x > 0; }", "names the loaded value");
 }
+
+#[test]
+fn the_panic_setting_opens_the_file_and_may_panic_needs_it() {
+    let tokens = crate::lexer::lex("#![panic(unwind)]\n#[may_panic]\nproc p { }\nexpect [] => barrier;").unwrap();
+    let program = crate::parser::parse(tokens).unwrap();
+    assert!(program.unwinds);
+    assert!(program.procs[0].may_panic);
+    assert_eq!(program.expectations[0].verdict, crate::ast::Verdict::Barrier);
+    rejected_with("#[may_panic]\nproc p { }", "needs `#![panic(unwind)]`");
+    rejected_with("#![panic(unwind)]\n#[total]\n#[may_panic]\nproc p { }", "takes no `#[may_panic]`");
+    rejected_with("#![panic(sometimes)]\nproc p { }", "the panic setting is");
+}

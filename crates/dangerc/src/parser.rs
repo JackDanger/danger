@@ -31,6 +31,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     reject_reserved_and_v2(&tokens)?;
     let mut p = Parser { tokens, at: 0, fresh: 0, machine_states: None };
     let mut program = Program::default();
+    program.unwinds = p.panic_setting()?;
     while !p.done() {
         let attrs = p.attributes()?;
         let line = p.line();
@@ -64,11 +65,15 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                 program.variants.push(Variant { name, line });
             }
             "proc" | "machine" if next_is_ident => {
-                let (only, total) = proc_attributes(&attrs, &word, line)?;
+                let (only, total, may_panic) = proc_attributes(&attrs, &word, line)?;
+                if may_panic && !program.unwinds {
+                    return Err(Error::at(line, format!("`#[may_panic]` needs `#![panic(unwind)]`: without it a panic aborts, so no `{word}` ends in `panicked`")));
+                }
                 p.bump();
                 let mut proc = if word == "proc" { p.proc_item(line)? } else { p.machine(line)? };
                 proc.only = only;
                 proc.total = total;
+                proc.may_panic = may_panic;
                 program.procs.push(proc);
             }
             "invariant" | "transition" if next_is_ident => {
@@ -174,17 +179,23 @@ fn attribute_groups(attrs: &[Token]) -> Vec<Tokens> {
     groups
 }
 
-fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<(Option<Only>, bool)> {
-    let (mut only, mut total) = (None, false);
+fn proc_attributes(attrs: &[Token], what: &str, line: u32) -> Result<(Option<Only>, bool, bool)> {
+    let (mut only, mut total, mut may_panic) = (None, false, false);
     for group in attribute_groups(attrs) {
         match render(&group).as_str() {
             "# [ model ]" => only = Some(Only::Model),
             "# [ native ]" => only = Some(Only::Native),
             "# [ total ]" => total = true,
-            _ => return Err(Error::at(line, format!("a `{what}` takes only `#[model]`, `#[native]` or `#[total]`"))),
+            "# [ may_panic ]" => may_panic = true,
+            _ => {
+                return Err(Error::at(line, format!("a `{what}` takes only `#[model]`, `#[native]`, `#[total]` or `#[may_panic]`")))
+            }
         }
     }
-    Ok((only, total))
+    if total && may_panic {
+        return Err(Error::at(line, format!("a `#[total]` `{what}` cannot panic, so it takes no `#[may_panic]`")));
+    }
+    Ok((only, total, may_panic))
 }
 
 /// Rewrites `announce(E)` in `aux` code to hand `E` to every monitor; each keeps the events of the
@@ -357,6 +368,22 @@ impl Parser {
             Ok(())
         } else {
             Err(Error::at(self.line(), format!("attributes are not allowed on `{what}`")))
+        }
+    }
+
+    /// `#![panic(unwind)]`, which may only open the file, as a crate's options do in Rattle.
+    fn panic_setting(&mut self) -> Result<bool> {
+        if !(self.peek_is("#") && self.peek_at_is(1, "!") && self.peek_at_is(2, "[") && self.peek_at_is(3, "panic")) {
+            return Ok(false);
+        }
+        let line = self.line();
+        self.bump();
+        self.bump();
+        let group = self.balanced()?;
+        match render(&group).as_str() {
+            "[ panic ( unwind ) ]" => Ok(true),
+            "[ panic ( abort ) ]" => Ok(false),
+            other => Err(Error::at(line, format!("`#!{other}`: the panic setting is `#![panic(unwind)]` or `#![panic(abort)]`"))),
         }
     }
 
@@ -573,6 +600,7 @@ impl Parser {
             unfair: false,
             dormant: false,
             total: false,
+            may_panic: false,
             mailbox: None,
             only: None,
             body: Vec::new(),
@@ -1116,6 +1144,7 @@ impl Parser {
             "overflow" => Verdict::Overflow,
             "deadlock" => Verdict::Deadlock,
             "leak" => Verdict::Leak,
+            "barrier" => Verdict::Barrier,
             "race" => {
                 return Err(Error::at(
                     line,
@@ -1123,7 +1152,7 @@ impl Parser {
                 ))
             }
             other => {
-                return Err(Error::at(line, format!("unknown verdict `{other}`: expected pass, violates NAME, assertion, overflow, deadlock or leak")))
+                return Err(Error::at(line, format!("unknown verdict `{other}`: expected pass, violates NAME, assertion, overflow, deadlock, leak or barrier")))
             }
         };
         self.expect(";")?;

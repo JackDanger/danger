@@ -65,6 +65,7 @@ verdict_of() {
     echo "violates $name"
     return
   fi
+  if grep -a -q -E '^BARRIER ABORT' "$log"; then echo barrier; return; fi
   if grep -a -q -E '^OVERFLOW|Overflow|attempt to (add|subtract|multiply|negate|shift left|shift right) with overflow|overflowed' "$log"; then echo overflow; return; fi
   if grep -a -q -E '^ASSERTION FAILED|panicked|Panic|aborted' "$log"; then echo assertion; return; fi
   if grep -a -q -E '^DEADLOCK|BLOCKED FOREVER|deadlocked' "$log"; then echo deadlock; return; fi
