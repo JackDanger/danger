@@ -16,6 +16,7 @@ This repository holds:
 | | |
 |---|---|
 | [DESIGN.md](DESIGN.md) | The language design. Section 2 gives the step semantics, the mover table and the reduction theorem, section 3 the language layers, section 6 the compile-time architecture. |
+| [docs/power.md](docs/power.md) | Whether Danger is more powerful than Rust and Rattle, part by part: what is proved, what a script reruns, and where the answer is still no. |
 | [docs/design-review.md](docs/design-review.md) | A critical review of design v1 by Claude Fable 5.2. It found real soundness bugs, and the design and the prototype were both changed to fix them. |
 | [docs/syntax-v3.md](docs/syntax-v3.md) | Grammar v3, the language the prototype implements: processes, P-style machines with typed mailboxes and linear messages, operations as expressions with the five memory orderings, leveled locks, contracts, invariants, temporal properties, TLA+-style specs and refinement, monitors, and in-file expectations. Its section "The prototype" says what `dangerc` implements and checks differently. |
 | [docs/syntax.md](docs/syntax.md) | Grammar v2, superseded by v3. Fable's review of its first draft is in [docs/syntax-review.md](docs/syntax-review.md). |
