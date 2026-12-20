@@ -882,5 +882,23 @@ standing.
    request leaks per panic.
 5. **Two flavors of library code** double part of the binary in a mixed program. If that costs
    speed through the instruction cache, U8 will show it.
-6. **A proc's panic.** `#[may_panic]` and `panicked(..)` are new words in the grammar. They need
+6. **How the library changes without changing a no-unwind program.** Section 7 promises
+   byte-identical IR for a program with no unwind crate, which uses the library's abort-mode MIR.
+   But U3 changes code that every program reaches: `core::panicking::report` and
+   `std::rt::end_in_panic` must call `raise`, and `std::panic::hook::report` must put the hook
+   back instead of forgetting it. Rattle allows no condition but `test` in a file that can hold
+   AnTT (`compiler/syntax/expand/src/conditions.rt`, `allows_any`), so the library has no
+   compile-time switch, and any such edit changes the abort-mode MIR and every program's IR.
+   The ways out:
+   - **`cfg(panic = "unwind")` in library files.** Abort-mode MIR stays today's byte for byte,
+     and `rattle mir --panic unwind` sees the unwind code. The rule behind `allows_any` is that
+     proofs see all code, so the library is then proved twice, once per mode, which doubles
+     Bazel's proof time for the library.
+   - **`mir-llvm` substitutes by path,** in the unwind flavor only: the abort in `report` and
+     `end_in_panic` becomes `raise`, and the hook's `forget` becomes the put-back. No library
+     change, and the IR of a no-unwind program cannot move. It is a trusted rewrite of named
+     functions that no proof sees.
+   - **Accept a changed panic path** in no-unwind programs, cold code only, and gate on
+     `bench-quiet.sh` and the disassembly of hot functions instead of byte-identical IR.
+7. **A proc's panic.** `#[may_panic]` and `panicked(..)` are new words in the grammar. They need
    the parser work that every contextual word needs ([rattle-fork.md](rattle-fork.md), F1).
