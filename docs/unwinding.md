@@ -31,29 +31,46 @@ Each claim below is marked by how it is known:
 
 ## The setting
 
-A crate root says `#![panic(unwind)]`. There are three modes:
+**A build has one panic setting,** `--panic abort` (the default) or `--panic unwind`, given to
+every crate of the program, as `rustc -C panic=..` is. Bazel's switch
+`--//bazel:panic_unwind=true` passes it to every crate, the way `library_debug_assertions`
+reaches the library's. A build without it compiles today's library, byte for byte.
 
-| Mode | Written | Who has it | Meaning |
-|---|---|---|---|
-| abort | nothing | every crate today | A panic aborts. Unwinding never passes through this crate's frames. |
-| unwind | `#![panic(unwind)]` | a user crate that asks | A panic unwinds, and this crate's frames run their cleanup. |
-| inherit | `#![panic(inherit)]` | `core`, `os`, `access`, `heap`, `global`, `alloc`, `std` | Each function is compiled for its caller's mode. |
+**A crate's mode** says whether its frames may be unwound through:
 
-The setting is a crate attribute and not a build-rule attribute, because a `.dg` file is the whole
-experiment ([syntax-v3.md](syntax-v3.md), principle 9) and the prototype has no build rules. A
-`rattle_library` rule reads it from the root, as it reads `#![targets(..)]`.
+| Mode | Written | Meaning |
+|---|---|---|
+| abort | nothing | A panic aborts. Unwinding never passes this crate's frames: each of its calls is a barrier. |
+| unwind | `#![panic(unwind)]`, in any root, `.rs` too | A panic unwinds, and this crate's frames run their cleanup, except at barriers. |
+| library | a crate of `--library-crates`, in an unwind build | As unwind, with no attribute. |
 
-- **Where it is read.** `compiler/resolve/src/collect.rt` already handles root inner attributes
-  (**read**: the `ItemKind::InnerAttribute` arm for `module.id() == self.names.root()`). The mode
-  joins `targets` in the crate's interface (`compiler/resolve/src/interface.rt`).
-- **Rattle's back ends refuse an unwind crate.** `compiler/driver` reports "crate NAME is
-  `#![panic(unwind)]`, which only the LLVM back end runs" at `Step::Build`, before code
-  generation. This follows principle 1 of syntax-v3: a back end that cannot run a program with
+No crate unwinds unless it says so, a `.rs` root included, so that a program's meaning never
+changes because a build switch flipped. `rustc` refuses the attribute, so a comparison with
+`rustc` strips the line, and the `.dg` emitter writes it only for the LLVM back end, and only when
+the `.dg` program asks.
+
+- **`cfg(panic = "unwind")` and `cfg(panic = "abort")`** hold as the build's setting says. A `.rt`
+  file accepts them on an item, beside `test`, and nowhere else
+  (`compiler/syntax/expand/src/conditions.rt`). The library uses them on the few functions that
+  differ: the panic report, `end_in_panic`, `catch_unwind`, `resume_unwind`, `panic_any`, the hook,
+  and the module `core::panicking::unwind`, which exists only in an unwind build. Proofs see the
+  items of the build's setting, so the library is proved once per setting, as it is once per
+  `debug_assertions`.
+- **Where the attribute is read.** `#![panic(unwind)]` is a crate option beside `targets`
+  (`compiler/resolve/src/collect/options.rt`). In an abort build it is refused: "crate NAME is
+  `#![panic(unwind)]`, which needs `--panic unwind`, which only the LLVM back end runs". The
+  mode is read when the crate resolves, and a change to it resolves the crate again.
+- **One setting per program.** The interface records `--panic` (`Contents.unwinds`,
+  `specs/Formats/InterfaceContents.antt`), and a crate refuses a dependency built with the other
+  setting: "a dependency was built with the other `--panic` setting". The driver's cache key
+  (`options_of`) includes it.
+- **Rattle's back ends refuse `--panic unwind`.** The steps that write Rattle code (`build`,
+  `object`, `link`) refuse the option, so `rattle build` of an unwind crate fails with the
+  message above. This follows principle 1 of syntax-v3: a back end that cannot run a program with
   its meaning rejects it. `compiler/backend` is not touched.
-- **An inherit crate builds as before under Rattle's back ends.** Its cleanup code is written
-  only when the driver is asked: `rattle mir --panic unwind`.
-- **A program is an unwind program** when any crate in it is in unwind mode. Only then does the
-  build use the library's `--panic unwind` MIR and link the unwinder.
+- **Barriers are decided by `mir-llvm` from the compiler's facts in the `.rtu` file** ("Where
+  barriers come from", section 2), never from MIR alone. The library is
+  compiled once per setting, so an instance's key does not change.
 
 ## 1. Where cleanup paths come from
 
@@ -113,18 +130,22 @@ Cond(Copy(u), tail, [])
 `tail` is ordinary MIR. It drops what is full, in reverse declaration order, through the shared
 tails that `sharing.rt` writes, and ends in a call to `core::panicking::unwind::resume`.
 
+`attempt` is generic and calls `f` itself, so no frame with a raw pointer stands between the
+catch and the caller's code: such a frame would be a barrier ("Where barriers come from").
+`raise` takes raw parts, and the safe library function that makes them returns before `raise` is
+called, so the frame that calls `raise` passes the test.
+
 The functions live in a new file, `library/core/src/panicking/unwind.rt`. Each has a body
 that gives the abort meaning, so the MIR is well formed and means something under the unchanged
 semantics:
 
 | Function | Body (the abort meaning) | Unwind meaning |
 |---|---|---|
-| `raise() -> !` | the `abort` intrinsic | start unwinding with the thread's pending payload |
+| `raise(data: *mut u8, table: *const u8) -> !` | the `abort` intrinsic | start unwinding with this payload, the parts of a `Box<dyn Any + Drop + Send>` |
 | `unwound() -> bool` | `false` | whether the call just before it unwound |
 | `resume() -> !` | the `abort` intrinsic | go on unwinding out of this function |
-| `stuck() -> !` | the `abort` intrinsic | this site is a barrier |
-| `attempt(run: fn(*mut u8), data: *mut u8) -> bool` | `run(data); false` | run it, and say whether it unwound; a panic it stops is caught |
-| `caught() -> Caught` | an empty value | take the payload of the panic just caught |
+| `attempt<F: FnOnce()>(f: F) -> bool` | `f(); false` | the one call in its body becomes an `invoke` whose pad catches and returns `true` |
+| `caught() -> (*mut u8, *const u8)` | two null pointers | take the parts of the payload of the panic just caught |
 | `unwinding() -> bool` | `false` | whether this thread has a panic in flight |
 
 The rules for the form:
@@ -133,11 +154,12 @@ The rules for the form:
   body is empty. `mir-llvm` and the interpreter refuse any other use of `unwound`.
 - **The destination is not written when the call unwinds.** The elaborator computes the tail with
   the destination empty and the moved arguments empty.
-- **A call with no check passes unwinding through,** in a function of an unwind or inherit crate.
+- **A call with no check passes unwinding through,** in a function of an unwind crate or the library.
   The elaborator leaves the check out only when nothing is full at the call. It never decides
   that a callee cannot unwind: a generic callee is known only after monomorphization, and a
   second guess there that disagreed with `mir-llvm`'s would leave a full value with no tail.
-- **A barrier site** has the check, and its tail is `Call(_, stuck, [])` then `Unreachable`.
+- **Barriers are not written in the MIR** ("Where barriers come from"). A barrier is a filter pad
+  that `mir-llvm` gives a call, and it takes priority over a check at the same call.
 - **Every call inside a tail is a barrier.** A panic that escapes a destructor during cleanup
   aborts, as in Rust. `mir-llvm` and the interpreter apply this by position, so the elaborator
   writes no check inside a tail.
@@ -237,13 +259,6 @@ Paths under `tools/mir-llvm/`.
 - **`attempt`** is replaced by an `invoke` of `run` whose pad is `catch ptr null`. The pad calls
   `@rattle_caught` and returns `true`.
 - **`raise`** is `call void @rattle_raise()`, then `unreachable`.
-- **Flavors.** A function instance's key (item id and concrete arguments, `src/terms.rs`) gains
-  the caller's mode. A function of an unwind crate is always compiled in the unwind flavor, and
-  one of an abort crate in the abort flavor. A function of an inherit crate takes the flavor of
-  the instance that calls it directly. Reached through a table or a function pointer in an
-  unwind program, it is in the unwind flavor, because there is one table per witness.
-- **The abort flavor ignores checks.** `unwound` is `false`, `raise` is `@rattle_user_abort`, and
-  `unwinding` is `false`. LLVM deletes the tails and the unread flags.
 - **No definition in an unwind program is `nounwind`.** LLVM's function-attribute pass infers it
   from the IR, which is sound by construction. A hand-computed fixpoint is not: a callee it missed,
   such as a closure that reaches `attempt` as a data pointer, would make an instance `nounwind`
@@ -265,9 +280,9 @@ Paths under `tools/mir-llvm/`.
 
 ## 2. Linear types
 
-**The rule: a call site where a linear value is live is a barrier.** The elaborator writes the
-barrier form when any part that is full or `Either` at the call has no `Drop` witness and is not
-`Copy`.
+**The rule: a call site where a linear value is live is a barrier.** A part is linear when it is
+full or `Either` at the call, has no `Drop` witness and is not `Copy`. `mir-llvm` makes the barrier
+from the compiler's facts ("Where barriers come from").
 
 **Why abort and not leak.** Rattle's GUIDE says linearity does not rule out leaks, through a
 static or an `Rc` cycle. Those leaks keep the value alive. Unwinding pops the frame the value
@@ -304,9 +319,9 @@ file beside each crate's `.rtm`, `NAME.rtu`:
   type parameters can be. A written `impl<T: Drop> Drop for Vec<T>` gives "when parameter 0 can
   be". An impl with any bound other than `Drop` gives "never".
 
-In a tail, the elaborator marks such a value with `Call(_, core::panicking::unwind::owed::<T>,
-[])`, whose abort body is empty. `mir-llvm` reads the mark for each instance. A site whose tail
-can reach an `owed` of a linear type is a barrier.
+Until U5, a function whose typed body must move a bare `T` is a barrier function, so no such
+value is leaked or popped. U5 decides it per instance: the `.rtu` file then also lists each
+type definition's droppability, and a site is a barrier only where the concrete type is linear.
 
 **The cost of the leak rule:** a caught panic under library generic code leaks what that code
 held, such as the half-built `Vec` in `collect`. That is safe, and it is a memory leak per caught
@@ -315,6 +330,35 @@ its type parameters a `Drop` bound. It does: a dialect function drops a bare `T`
 function in Rattle is refused (**checked**: `fork/dialect_parameter_drops.rs` and
 `fork/rattle_parameter_is_linear.rt`; the rule is `implicit_drop` in `tests/dialect/README.md`). Milestone U10
 closes the leak by passing a hidden `Drop` witness for each type parameter in unwind builds.
+
+### Where barriers come from
+
+`lower` carries proved specs, and MIR has erased what the test needs: references and raw pointers
+are one kind of place, a move is a copy, and most unsafe operations (`Transmute`, `Offset`,
+`CopyNonoverlapping`, a union read, a `static mut` store) are not calls. So barriers are not
+decided from MIR. `rattle mir --panic unwind` writes facts from the compiler beside each `.rtm`,
+in `NAME.rtu`, with the `.rtm`'s checksum, and `mir-llvm` applies them:
+
+- **The facts, per function item, closures being items of their own:** whether typeck required
+  `unsafe` anywhere in its body (`require_unsafe`, `compiler/typeck/src/checker/calls.rt`),
+  whether its typed body must move any value (`Function::must_move`, a bare type parameter
+  with no `Drop` bound included), and whether it writes or `&mut`-borrows a field of a type that
+  has a `ghost` invariant, an `unsafe` method or a `Drop` with `unsafe` in it. Per crate: its
+  mode.
+- **A barrier function** is one of an abort crate, an `extern "C" fn`, a coroutine's `poll`, or
+  one with any of those three facts. Every raise point in it is a barrier: each call gets a
+  filter pad, and a raise of its own aborts.
+- **Every other function passes a panic on** at every call.
+- **Known functions take priority:** a call of `attempt`, `caught` or `unwinding` is never a
+  barrier site, even in a barrier function.
+
+This is coarse: a frame that holds a linear value anywhere, or touches an invariant anywhere, is a
+barrier for all its calls. That is sound, and costs aborts that Rust would not have. U5 refines
+the linear rule to call sites, with a set of the linear places that may be full at each call
+written by `borrowck` (`compiler/borrowck/src/moves.rt`, which already tracks them), keyed by the
+call's index in the typed body. **To prove** before U5 relies on it: `barrier_facts_agree`, each
+fact of the `.rtu` file holds of the crate's typed items, and `call_indices_agree`, the typed
+body's calls and the MIR's `Call` statements correspond one to one in order.
 
 ## 3. The runtime
 
@@ -577,18 +621,14 @@ destructor run. Seen from the abort crate, a callee's panic aborts, which is its
 **`catch_unwind` written in an abort crate** returns only if its closure does, as its
 documentation says today. The closure is the abort crate's code, so its frame is a barrier.
 
-**An unwind crate calling an abort crate.** A panic raised in the abort crate's own code, or in
-library code it calls, is in the abort flavor: `raise` is `ud2` on the spot. No unwinder runs.
+**An unwind crate calling an abort crate.** A panic raised under the abort crate's code meets the
+abort crate's frame, a barrier, and the search aborts before any destructor runs.
 
-**Library code is compiled once per mode that calls it** (section 1, "Flavors"). So an abort
-crate's functions, and the library functions they call directly, are the instructions they are
-today. The exceptions are the calls an abort crate makes into an unwind crate, or through a table
-or function pointer. Those become barrier `invoke`s, which add table entries and no
-instructions. The cost is code size: a library function used from both modes is emitted twice.
-
-**A table or function pointer** made anywhere refers to the unwind flavor of a library function.
-A panic under such a call from an abort crate meets that crate's barrier and aborts at the panic
-point.
+**Library code is the build's.** In an unwind build the library is compiled once, with
+`cfg(panic = "unwind")`, and called alike from every crate. An abort crate's own functions keep
+their instructions, but each of their calls is a barrier `invoke`, and library code inlined into
+them brings its own pads. A table or function pointer made anywhere refers to that one library
+code.
 
 **`extern "C"`.** A panic that reaches an `extern "C" fn` defined in Danger aborts, in both
 directions, as in Rust since 1.81. The LLVM path cannot call through the C ABI at all yet
@@ -796,11 +836,17 @@ a panic inside a tail, a nested caught panic, the 16-thread loop, the 160 KB fra
 *Done when:* every fixture prints its expected lines and exit status on x86 and arm, and a link
 with no `malloc` succeeds.
 
-**U3. The setting, the known functions, flavors and catching.** `#![panic(..)]` in
-`compiler/resolve`, the driver's refusal, and the `.rtu` file with the crate's mode.
-`library/core/src/panicking/unwind.rt` with abort bodies. The library's panic paths call `raise`. `catch_unwind`, `resume_unwind` and
-`panic_any` are rewritten. The hook is put back. `mir-llvm` gains the item-id matches, the
-flavor in the instance key and the may-unwind fixpoint.
+**U3. The setting, the known functions, barriers and catching.** `--panic`, `cfg(panic = ..)` in
+`.rt` files, `#![panic(unwind)]` in `compiler/resolve`, the refusals, the Bazel switch, and the
+`.rtu` file. Under `cfg(panic = "unwind")`: `library/core/src/panicking/unwind.rt`, panic paths
+that call `raise`, `catch_unwind`, `resume_unwind` and `panic_any`, and a hook that is put back.
+The compiler's facts of "Where barriers come from" come here and not in U6, because no frame may
+pass a panic on before they exist. Under `--panic unwind`, `catch_unwind` asks `F: Drop` and
+`R: Drop`, so that the frame that calls `f` must move nothing. `mir-llvm` gains the item-id
+matches, the barrier functions, `invoke` for `attempt`, and an unwind mode with no `nounwind`
+definitions, personalities, `uwtable` and the thread area. Until U4, a frame that
+passes a panic on leaks what it holds, which is safe because what can't be leaked is linear and
+a barrier.
 *Done when:*
 - `tests/programs/unwind_catch.rs` (a panic caught across frames that hold nothing to drop)
   prints the same lines as the same file built by `rustc`;
@@ -820,7 +866,7 @@ meaning. `mir-llvm` emits `invoke`, pads and `resume`, and gains `erase`.
 - the erasure test passes for every function of the seven library crates.
 
 **U5. Linear values and generic code.** The barrier form at sites with a live linear value. The
-drop facts in the `.rtu` file. `owed` in tails.
+drop facts in the `.rtu` file, and `borrowck`'s per-call sets of full linear places.
 *Done when:*
 - `tests/programs/unwind_linear.rt` (a panic under a frame holding a linear value, inside
   `catch_unwind`, with a destructor that prints in a frame below) exits 132 and prints nothing
@@ -842,7 +888,8 @@ program's `Mutex<T>` has the same size and code as before.
 **U7. Mixing.** Fixtures with one abort crate and one unwind crate, calling each way, through a
 closure and through a `Box<dyn Fn>`.
 *Done when:* each exits as section 5 says, and the disassembly of every abort-crate function
-matches its disassembly in a program with no unwind crate, except at barrier call sites.
+matches its disassembly in a program with no unwind crate, except at barrier call sites, for
+each function into which no library code was inlined.
 
 **U8. The speed gate.** `bench/` with the setting.
 *Done when:* the table of section 7's gate is in [llvm-backend.md](llvm-backend.md), each row
@@ -888,25 +935,8 @@ standing.
    table.
 4. **The leak in generic code** until U10. It is safe, and a server that catches a panic per
    request leaks per panic.
-5. **Two flavors of library code** double part of the binary in a mixed program. If that costs
-   speed through the instruction cache, U8 will show it.
-6. **How the library changes without changing a no-unwind program.** Section 7 promises
-   byte-identical IR for a program with no unwind crate, which uses the library's abort-mode MIR.
-   But U3 changes code that every program reaches: `core::panicking::report` and
-   `std::rt::end_in_panic` must call `raise`, and `std::panic::hook::report` must put the hook
-   back instead of forgetting it. Rattle allows no condition but `test` in a file that can hold
-   AnTT (`compiler/syntax/expand/src/conditions.rt`, `allows_any`), so the library has no
-   compile-time switch, and any such edit changes the abort-mode MIR and every program's IR.
-   The ways out:
-   - **`cfg(panic = "unwind")` in library files.** Abort-mode MIR stays today's byte for byte,
-     and `rattle mir --panic unwind` sees the unwind code. The rule behind `allows_any` is that
-     proofs see all code, so the library is then proved twice, once per mode, which doubles
-     Bazel's proof time for the library.
-   - **`mir-llvm` substitutes by path,** in the unwind flavor only: the abort in `report` and
-     `end_in_panic` becomes `raise`, and the hook's `forget` becomes the put-back. No library
-     change, and the IR of a no-unwind program cannot move. It is a trusted rewrite of named
-     functions that no proof sees.
-   - **Accept a changed panic path** in no-unwind programs, cold code only, and gate on
-     `bench-quiet.sh` and the disassembly of hot functions instead of byte-identical IR.
-7. **A proc's panic.** `#[may_panic]` and `panicked(..)` are new words in the grammar. They need
+5. **The coarse barrier rule** of U3 aborts any panic under a frame that holds a linear value or
+   touches an invariant anywhere. U5's per-call sets narrow the first; the second waits on
+   `#[unwinds]` (U10).
+6. **A proc's panic.** `#[may_panic]` and `panicked(..)` are new words in the grammar. They need
    the parser work that every contextual word needs ([rattle-fork.md](rattle-fork.md), F1).
