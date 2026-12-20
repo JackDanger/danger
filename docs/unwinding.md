@@ -554,11 +554,35 @@ invariant between two calls and restore it before the borrow ends.
 - **Functions with `unsafe` are barriers.** So is any function that writes an invariant-carrying
   field. A panic whose search reaches one aborts at the panic point, before any destructor runs,
   exactly as every panic does today.
-- **A barrier is lifted only by proof.** `#[unwinds]` on a function states: at each call that
-  may unwind, every value a tail will drop and every value behind a `&mut` the function holds
-  satisfies its type's invariant. The mark is accepted only when `compiler/proving` generates
-  that goal and the goal checks (U10). Until that goal exists, the mark is refused. There is no
-  audited list, and a verdict never assumes one.
+- **A barrier is lifted only by proof.** `#[unwinds]` on a function states, at each call that
+  may unwind, a goal over its *footprint*: every place outside the frame that it can write,
+  through a `&mut`, a raw pointer, interior mutability or a static. The goal has three parts:
+  1. every place it lets the callee write satisfies its type's invariant at the call;
+  2. its tail, run from the state at the call with those places taken as valid, drops only values
+     that satisfy their invariants;
+  3. after the tail, every place in its footprint satisfies its invariant.
+
+  The mark is accepted only when `compiler/proving` generates that goal and the goal checks
+  (U10). Until that goal exists, the mark is refused. There is no audited list, and a verdict
+  never assumes one. `proofs/src/Unwinds.antt` proves the goal sound
+  (`unwinds_goal_is_sound`). Unwinding from a raise to a catcher through frames that are each
+  safe or `#[unwinds]`, with the goal holding for each, gives three results:
+  - every tail drops only valid values;
+  - every place in the footprint of the frame the catcher called is valid;
+  - every place no popped frame can write is as it was when the catcher made its call.
+
+  The places left over are locals of the popped frames, which nothing can reach. The goal first
+  written here was "every value a tail will drop and every value behind a `&mut` the function
+  holds is valid at the call". It is wrong in both directions, as checked counterexamples show:
+  - It is too weak: a write through a raw pointer is outside it, and leaves the catcher a
+    broken value (`the_written_goal_misses_a_raw_pointer_write`).
+  - It is too strong: it refuses a guard whose `Drop` repairs the state in the tail, the way
+    Rust's `sort_by` fills its hole (`the_written_goal_refuses_a_guard_that_repairs`,
+    `a_guard_that_repairs_meets_the_goal`).
+
+  The deliberately broken mark, a `set_len` before a call that may panic, fails the goal
+  (`a_set_len_before_a_call_fails_the_goal`). Unwound anyway, it hands the catcher a broken
+  `Vec` (`unwound_anyway_the_catcher_sees_a_broken_vec`).
 
 The default is therefore the abort meaning Danger has today, so the worst case of a missing proof
 is an abort Rust would not have had, never a double free.
@@ -933,7 +957,8 @@ and `panicked(..)`. The verdict lines of section 8. The prototype's notice.
 - `scripts/verify.sh` passes.
 
 **U10. Closing the gaps.** A hidden `Drop` witness for each type parameter in unwind builds, so
-generic code drops and does not leak. A proof goal in `compiler/proving` for `#[unwinds]`, and
+generic code drops and does not leak. A proof goal in `compiler/proving` for `#[unwinds]`, the
+footprint goal of section 4 that `Unwinds.antt` proves sound, and
 the marks it admits on the library, starting with `Vec`'s `push`, `extend` and `retain` and
 `sort_by`. `extern "C-unwind"`, after the C ABI path.
 *Done when:* `unwind_generic.rs` shows the `String` key's destructor running and `rustc` agrees,
