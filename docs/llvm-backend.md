@@ -49,6 +49,23 @@ ld.lld -static -nostdlib  ->  executable
 The whole program, std included, is compiled from MIR every time. On the queue benchmark that is
 880 functions and 57,047 lines of IR. Emission takes 84 ms and `clang -O3` takes 1.07 s.
 
+A proved build compiles the MIR that the verdict proved, and nothing else:
+
+```
+rattle verdict --mir ... --output prog.mir    (the whole program, its checksum in its last 8 bytes)
+sha256sum prog.mir                            (recorded when the verdict passes)
+compile.sh --verified prog.mir --sha256 HEX [--references X.rtm.references]... --output EXECUTABLE
+```
+
+`mir-llvm emit --verified` checks the SHA-256 before it decodes anything, then the checksum the
+verdict wrote at the file's end. The verdict step has no types, and MIR erases references to
+`NonNull`, so the alias facts cannot be derived from the proved units; they come from the `.references` files
+that `rattle mir` writes for the program and `tools/mir-llvm/library.sh` for the library. A fact
+is used only where its header matches the verified MIR on every parameter, so a stale file costs
+speed, never meaning. On `alias_kernel` and `mpmc_handwritten`, the verdict's build has 267 and 306
+`noalias` attributes, against 268 and 306 from the sources (95 and 77 without the files), the same
+output, and run times within noise of the sources' builds, with or without the files (measured).
+
 ## Types and layout
 
 Layout is not LLVM's. `layout.rs` ports Rattle's algorithm, so that every value has the same
@@ -558,7 +575,8 @@ proved.
 | `ld.lld` | | linker |
 | `wrapping_overflow` in the fork's elaborator | ~90 lines of Rattle | release overflow wraps; `emit/arithmetic.rt` writes the wrapping intrinsics in place of a checked operator. Its contracts are copied from the checked forms, but the bootstrap from the seed checks no theorems, so they are not yet checked |
 | `noalias`, `readonly` and `align` on reference and slice parameters | ~200 lines of Rust | correct only for programs that obey Rust's aliasing rules (Tree Borrows) |
-| `rattle mir`'s `.references` file | ~120 lines of Rattle | names each `&T` and `&mut T` parameter and its pointee; the emitter checks it against the MIR before it trusts it |
+| `rattle mir`'s `.references` file | ~120 lines of Rattle | names each `&T` and `&mut T` parameter and its pointee; the emitter checks it against the MIR before it trusts it. A proved build takes it from outside the verdict |
+| `decode::whole_program` and `sha256.rs` | ~120 lines of Rust | read the verdict's `MirFile` and check its SHA-256 against the one recorded when the verdict passed |
 | `runtime.c` | ~600 lines of C | syscalls, threads and their teardown, futex, TLS, guard pages and the overflow handler, `fmod`, bit operations and SHA-256 steps, outside `logic/semantics` |
 | `runtime/compiler-rt/` | ~2,000 lines of C | LLVM's own 128-bit division and float-conversion builtins, unchanged |
 | `library.sh` | ~80 lines of Bash | builds the release standard library with the steps Bazel runs, without debug assertions |
