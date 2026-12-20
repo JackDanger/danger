@@ -11,8 +11,9 @@ which are in this repo.
 Each claim below is marked by how it is known:
 
 - **read**: read in the code at the path given.
-- **to check**: a fact about LLVM, lld, libunwind or the fork that nothing here has run.
-  Milestone U0 runs every one before any code depends on it.
+- **checked**: a fact about LLVM, lld, libunwind or the fork that
+  `tools/mir-llvm/tests/unwind/facts.sh` runs, on x86-64 natively and on AArch64 under
+  `qemu-aarch64` (milestone U0).
 - **to prove**: a soundness claim with a named proof to add to `proofs/`.
 
 ## The decisions
@@ -147,8 +148,9 @@ The rules for the form:
 
 **No type in `compiler/mir` or `compiler/body` changes.** At the typed-body level the check is an
 existing `Call` and `Branch`, so the borrow checker sees the tail as a branch that ends in a call
-to a function returning `!`. **To check:** that it accepts a live linear value on such a branch.
-It should, because every panic path today is one.
+to a function returning `!`. It accepts a live linear value on such a branch, and refuses the
+same value lost by a `return` (**checked**: `fork/linear_on_diverging_branch.rt` and
+`fork/linear_lost_on_return.rt` beside `facts.sh`).
 
 ### The reference meaning
 
@@ -273,8 +275,9 @@ can reach an `owed` of a linear type is a barrier.
 **The cost of the leak rule:** a caught panic under library generic code leaks what that code
 held, such as the half-built `Vec` in `collect`. That is safe, and it is a memory leak per caught
 panic that Rust does not have. Code in the Rust dialect is not affected where the dialect gives
-its type parameters a `Drop` bound. **To check:** that it does
-(`compiler/elaborate/src/context.rt`, `is_linear`; `tests/dialect/README.md`). Milestone U10
+its type parameters a `Drop` bound. It does: a dialect function drops a bare `T`, and the same
+function in Rattle is refused (**checked**: `fork/dialect_parameter_drops.rs` and
+`fork/rattle_parameter_is_linear.rt`; the rule is `implicit_drop` in `tests/dialect/README.md`). Milestone U10
 closes the leak by passing a hidden `Drop` witness for each type parameter in unwind builds.
 
 ## 3. The runtime
@@ -306,15 +309,15 @@ A new file, `tools/mir-llvm/runtime/unwind.c`, supplies what libunwind needs fro
 `compile.sh` adds `-Wl,--eh-frame-hdr` and compiles `runtime.c` with `-funwind-tables` for an
 unwind program.
 
-**To check (U0):**
+**Checked (U0):**
 
-| Fact | How |
+| Fact | Found |
 |---|---|
-| libunwind links freestanding | Build it with `-ffreestanding -fno-exceptions -fno-rtti -nostdinc++ -D_LIBUNWIND_IS_NATIVE_ONLY -DNDEBUG`. `llvm-nm -u` on the archive must list only `memcpy`, `memset`, `memmove`, `strlen`, `abort`, `dl_iterate_phdr` and the `pthread_rwlock` calls. Anything else gets a definition in `unwind.c` or a build flag. |
-| lld defines `__ehdr_start` and writes `PT_GNU_EH_FRAME` in a static link | Link a test, then `llvm-readelf -l` and `llvm-nm`. |
-| libunwind allocates nothing on this path | Link with no `malloc` defined. The link must succeed. |
-| It is safe on many threads | 16 threads each raise and catch 1,000,000 panics. The binary must finish with the right count, natively on x86-64 and under `qemu-aarch64`. |
-| Frames with `"probe-stack"="inline-asm"` unwind | Raise through a function with a 160 KB frame, on both targets. |
+| libunwind links freestanding | Yes, built by `runtime/unwinder.sh` with `-ffreestanding -fno-exceptions -fno-rtti -nostdinc++ -D_LIBUNWIND_IS_NATIVE_ONLY -DNDEBUG` and three more flags: `-D_LIBUNWIND_USE_DLADDR=0`, `-D_LIBUNWIND_NO_HEAP` and `-D_LIBUNWIND_REMEMBER_STACK_ALLOC`. It then needs `memcpy`, `memset`, `abort`, `dl_iterate_phdr` and the three `pthread_rwlock` calls, as expected, and also `dlsym`, `fprintf`, `fflush` and `stderr`, and on AArch64 `syscall` and `__errno_location`. `unwind.c` defines each. `dlsym` returns null, so libunwind falls back from glibc's `_dl_find_object` to `dl_iterate_phdr`. `fprintf` writes its format string unformatted, since libunwind prints only just before it aborts. `syscall` serves AArch64's check for a signal-return frame, and `errno` is a word in the thread's unwind area. |
+| lld defines `__ehdr_start` and writes `PT_GNU_EH_FRAME` in a static link | Yes, with `-Wl,--eh-frame-hdr`. |
+| libunwind allocates nothing on this path | Yes. The linked program has no `malloc` and nothing undefined. |
+| It is safe on many threads | Yes. 16 threads each raise and catch 1,000,000 panics and the count is right, on both targets. `pthread_rwlock` is a reader-writer lock over the runtime's futex. |
+| Frames with `"probe-stack"="inline-asm"` unwind | Yes, through a 160 KB frame on both targets. |
 
 ### The personality function
 
@@ -335,16 +338,19 @@ the action's filter.
 "Abort now" is `rattle_user_abort`: `ud2` or `udf #0`, status 132, as for any panic today. The
 panic's message was already printed before `raise`.
 
-**To check (U0),** each with a ten-line `.ll` file, `llc-19` on both targets, and
-`llvm-readelf --unwind` plus `llvm-objdump -s -j .gcc_except_table`:
+**Checked (U0),** each with a ten-line `.ll` file in `tests/unwind/facts/`, `llc-19` and `opt-19`
+on both targets:
 
-| Fact | Why it matters |
+| Fact | Found |
 |---|---|
-| A function with a personality whose name LLVM does not know, `uwtable`, and no landing pad still gets a data area | An abort-flavor function with no `invoke` must not be skipped silently. If LLVM emits none, such a function has no personality and the unwinder passes through it. The fix would be to give every abort-flavor function that makes a call that may unwind at least the barrier pad, which the design already does; the check confirms nothing else is needed. |
-| `filter [0 x ptr] zeroinitializer` gives an action with a negative filter, and `catch ptr null` a positive one | The personality tells a barrier from a catch by sign. |
-| After `opt -O3` inlines a function with a barrier pad into a caller with a catch pad, the inlined call site's action chain lists the filter before the catch | A barrier must stop the search before an outer catch. If the order is otherwise, barriers use a distinct catch type and the personality reads the type table. |
-| `opt -O3` does not turn a barrier `invoke` into a `call` | The same. |
-| A `call` that may throw, in a function with pads, gets a call-site entry with no landing pad | Pass-through sites rely on it. |
+| A function with a personality whose name LLVM does not know, `uwtable`, and no landing pad still gets a data area | Yes. Its call-site table covers the call with no landing pad, so the personality continues there. |
+| `filter [0 x ptr] zeroinitializer` gives an action with a negative filter, and `catch ptr null` a positive one | Yes: -1 and +1. `cleanup` alone is action 0. |
+| After `opt -O3` inlines a function with a barrier pad into a caller with a catch pad, the inlined call site's action chain lists the filter before the catch | Yes, and more: the inlined pad keeps only the filter, because LLVM drops every clause after an empty filter. The barrier's abort call must be declared `nounwind`; otherwise the inliner turns it into an `invoke` that unwinds to the outer catch. `mir-llvm` declares `@rattle_user_abort` `nounwind` in an unwind program. |
+| `opt -O3` does not turn a barrier `invoke` into a `call` | Yes. |
+| A `call` that may throw, in a function with pads, gets a call-site entry with no landing pad | Yes. |
+
+The whole path runs too: a raise caught five frames up, a cleanup that resumes into a catch, and
+a barrier under a catch, which exits with status 132 before the cleanup below it runs.
 
 ### The exception object
 
@@ -358,8 +364,11 @@ struct rattle_panic {
 ```
 
 - **Class:** the eight bytes `DANGER\0\1`.
-- **Where it lives:** a pool of 8 in the thread's block, beside the guard address that
-  `runtime.c` already keeps there. Raising a panic allocates nothing, so it cannot fail for want
+- **Where it lives:** a pool of 8 in the thread's unwind area, at byte 48 of the thread's
+  block, after the five words that `runtime.c` keeps there. `_Unwind_Exception` is 16-byte
+  aligned, so the area starts at 48 and not 40. In an unwind program `mir-llvm` reserves the
+  block's first 4,096 bytes for the runtime and places the program's thread-locals after them. A
+  program with no unwind crate keeps today's 40. Raising a panic allocates nothing, so it cannot fail for want
   of heap.
 - **A ninth panic in flight on one thread is a resource abort,** status 133. It takes eight
   destructors, each catching a panic raised inside the one before. When a resource abort strikes
@@ -549,8 +558,10 @@ directions, as in Rust since 1.81. The LLVM path cannot call through the C ABI a
 - C++ frames need their own personality from `libstdc++` or `libc++abi`, which a freestanding
   static link does not have. Linking one is a separate decision.
 
-**To check:** whether the parser accepts `"C-unwind"` as an ABI string today
-(`compiler/syntax/src/parser/items.rt`).
+The parser accepts any ABI string, and resolve refuses every one but `"C"` on a function, with
+"not supported yet: an `extern fn` whose ABI isn't "C"" (`compiler/resolve/src/headers/extern_function.rt`,
+`check_abi`). So `"C-unwind"` is refused today, and stays refused with no change (**checked**:
+`fork/c_unwind_refused.rt`).
 
 ## 6. The model and the checker
 
@@ -710,11 +721,12 @@ The rules:
 Each milestone ends with a test that shows it done. `x86` means natively on x86-64 and `arm`
 means under `qemu-aarch64`.
 
-**U0. The outside facts.** `tools/mir-llvm/tests/unwind/facts.sh` runs every "to check" on this page, the fork facts with `grep` and a test crate and the rest
-with `llc-19`, `opt-19`, `ld.lld` and `llvm-readelf`.
-*Done when:* the script passes on both targets, and this page's "to check" marks are replaced by
-what the script found. A row that fails changes the design at the place its "why it matters"
-names, before U1 starts.
+**U0. The outside facts.** `tools/mir-llvm/tests/unwind/facts.sh` runs every fact marked
+**checked** on this page: the fork facts with test crates (`--rattle-build`), the rest with
+`llc-19`, `opt-19`, `ld.lld`, `llvm-readelf` and a harness of hand-written `.ll` landing pads over
+`runtime.c`, `unwind.c` and libunwind.
+*Done when:* the script passes on both targets. A fact that fails changes the design where it
+matters before U1 starts.
 
 **U1. The proofs the form rests on.** `proofs/src/Landing.antt` with
 `tables_agree_with_checked_returns`, `runs_agree_before_the_first_raise`,
