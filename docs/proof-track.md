@@ -382,9 +382,84 @@ In fork `rattle-lemmas` the change reaches:
 - **`relaxed_load`** in `Atomic.antt`, which hands out `fat W (K old)` for invariants that are not
   `pure`. Its soundness proof is redone with the smaller W.
 
+### Placement: a machine beside today's (amended before implementation)
+
+Built literally, the design above changes `Message`, today's `acquire_release` and `seq_cst`
+steps, and `Ordering`. In fork `danger`, 36 of the 51 files that cite `perform_atomic` or
+`after_fence`, and the 17 files that build `Message` literals, sit under `compiler/backend`. Fork
+principle 1 ([rattle-fork.md](rattle-fork.md)) keeps that tree byte-identical to upstream. So
+`Weak` changes no existing definition.
+
+- **A new module.** `logic/semantics/machine/src/Weak.antt` defines `Weak`'s state as today's
+  `World` plus `Extra`: `observed`, `released` and `pending` per thread, and each message's
+  coherence part, keyed by its access number. In `Weak` the `World`'s `views` are the
+  happens-before views, which are smaller than today's.
+  - **Its own step.** `Weak` has its own step relation beside `Machine.Step`, because `StepBy` is
+    fixed to `World` and `perform` and `ThreadStep.calls` enters every call.
+  - **Existing requests.** A request today's machine has runs through `World.perform` unchanged.
+    `Weak` adds two things around it:
+    - **First, an `assume`.** Before each atomic and each `wait`, `Weak` assumes that no message the
+      request passes over (`take age messages`) is in `observed me`. Without it, `perform` checks
+      only `views me`, and CoRR is lost.
+    - **Then the `Extra` update,** made from the state before the request. `Weak` re-finds the
+      message read with `message_at_age` at the same age. That is deterministic, because the age
+      indexes one fixed list. It joins that message's coherence part into `observed`, and gives a
+      new message the writer's `observed`.
+  - **The oldest message.** `messages_at` makes the oldest message up, with `access = 0`, which is
+    a real write's number. `Weak` adds nothing to `Extra` for it.
+  - **The seq_cst fence.** Core's `fence(SeqCst)` is a `SeqCst` swap on a local `AtomicU32`, not
+    the `fence` intrinsic. It moves to its own function, `seq_cst_fence`, which `relaxing` names.
+    `Weak` treats a call to it as `acquire_release` followed by `after_fence`, and publishes
+    `observed` into a coherence twin of `fenced`. mir-llvm's `FENCE_BY_SWAP` moves to that
+    function.
+- **Relaxed calls are known by callee.** `Weak` takes `relaxing : FunctionId → Option
+  RelaxedCall`, which names core's `relaxed_load`, `relaxed_store`, `relaxed_swap`,
+  `relaxed_fetch_*` and `relaxed_compare_exchange`, and `acquire_fence`, `release_fence` and
+  `acquire_release_fence`. A call to one of them is a single `Weak` step, the relaxed step or the
+  fence above, and its body is not entered.
+  - Core's `load`, `store` and the others call these functions for `Ordering::Relaxed`.
+  - Their bodies stay the `acquire_release` intrinsics, so Rattle's x86-64 back end compiles them,
+    and today's machine runs them, exactly as now.
+  - mir-llvm knows only `core::sync::atomic::fence` by path. It does not know `acquire_fence`,
+    `release_fence` or `acquire_release_fence`. It already weakens any `relaxed_*` body in an
+    unverified build (`relaxed_atomics = !verified`). So before M2 adds `relaxed_store`, mir-llvm
+    must emit `fence acquire`, `fence release` and `fence acq_rel` for the three functions.
+    Otherwise an unverified AArch64 build emits `str` behind an empty `fence(Release)`. One list
+    generates both `relaxing` and mir-llvm's `is_relaxed_atomic`.
+  - The `impl-Atomic-$T` functions are monomorphic, so the function id fixes the size. Each
+    `relaxed_*` body stays one intrinsic. Calls through function pointers or `dyn` reach the same
+    `Callee.id`. mir-llvm decides per instance, so it and `Weak` agree.
+- **The theorems, restated.**
+  1. With `relaxing = λ _. none`, `Weak`'s runs are today's runs, on the same `World`. The proof
+     rests on an invariant that holds while no relaxing call has run: `observed ⊆ views`,
+     `released ⊆ views`, and `pending = ∅`.
+  2. **Not needed for x86-64.** x86-64 stays proved on today's machine. The logic keeps one syntax
+     with two models, and today's model reads `frel` and `facq` as the identity. The new
+     `relaxed_released` case is not `by_relaxing`, so its soundness on today's machine is a
+     theorem of its own.
+  3. **Adequacy over `Weak`.** A program proved with core's rows has `Weak` runs, with `relaxing`
+     naming core's functions, that are free of faults and races and end in their postconditions.
+     Each `relaxing` function's contract (`relaxed_row`, the fence rules) must hold both for its
+     `Weak` step and for its body on today's machine.
+  4. Proved in Danger (`WeakReplay.antt`) over a litmus-level `Weak`. Milestone M4 links it to
+     Rattle's `Weak.antt`.
+- **Milestones.**
+  - **M1.** `Weak.antt`'s step and theorem 1, in the machine library, with no existing module
+    edited.
+  - **M2.** Core's relaxed functions, `seq_cst_fence` and the `Relaxed` dispatch, each with its
+    own row, with core's and std's proofs passing under the trusted bootstrap and Bazel. It lands
+    after or with mir-llvm's fences for the fence functions.
+  - **M3.** `frel` and `facq` in the logic, and adequacy over `Weak` (theorem 3). This ports the
+    adequacy proved against `Machine.Step` (about 10 files in `logic/sep/src/Adequate`) to
+    `Weak`'s step, and proves the `relaxed_released` case on today's machine.
+  - **M4.** A simulation from Rattle's `Weak.antt` to the model in Danger's `WeakReplay.antt`.
+  - mir-llvm may lower relaxed stores to plain `str` only after M3.
+
 ### Settled by review
 
-An independent review settled these points:
+Two independent reviews settled these points. The second, of the placement, found the
+seq_cst fence and mir-llvm fence gaps, the oldest-message collision and the need for a step of
+`Weak`'s own, all folded in above. The first, of the design, found:
 
 - **The flaws it found.** Theorem 2 needed "up to faults". Theorem 4 needed the `fenced` and
   `woken` edges in its order. `frel` duplicated resources. The coherence part was never published.
