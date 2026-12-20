@@ -156,10 +156,13 @@ The unwind meaning of that MIR is defined on the MIR interpreter (`compiler/inte
 one addition to a thread's state: the panic in flight, if any.
 
 1. **`raise` searches first.** It walks the thread's frames from the innermost. Each frame is
-   waiting at a call. The search stops at the first frame that is one of:
-   - a frame of `attempt`: the panic will be caught there;
-   - a frame at a barrier site, or any frame of an abort-mode function: the thread executes
-     `Abort(UserAbort)` at the panic point, and nothing else runs.
+   waiting at a call. At each frame it tests, in this order:
+   - a frame at a barrier site, or any frame of an abort-mode function, including an abort-mode
+     `attempt`: the thread executes `Abort(UserAbort)` at the panic point, and nothing else runs;
+   - a frame of an unwind-mode `attempt`: the panic will be caught there.
+
+   The order matters: an abort crate's `catch_unwind` around an unwind crate's function must
+   abort, as the tables do (`Landing.antt`, `tables_agree_with_checked_returns`).
    If the search runs off the stack, it also aborts.
 2. **Then it unwinds by checked returns.** Each frame returns without writing its destination.
    In the caller, a following `unwound` gives `true` and the tail runs. With no check, the caller
@@ -718,10 +721,9 @@ names, before U1 starts.
 `a_tail_drops_each_full_part_once`, `a_linear_value_is_never_popped` and
 `safe_code_stays_typed_after_a_tail`, or the barriers that stand in for its open cases.
 *Done when:* `proofs/check.sh` passes and `proofs/README.md` has their rows.
-- Proved, `tables_agree_with_checked_returns`: only for a search that tests a frame's flavor
-  before `attempt`. As written, step 1 catches at an abort-flavor `attempt` that the tables
-  abort at (`the_written_search_catches_in_an_abort_crate`, `the_tables_abort_there`), so step 1
-  is to read "a frame of an abort-mode function, or one at a barrier site" first.
+- Proved, `tables_agree_with_checked_returns`, for the search order of "The reference meaning",
+  which tests a frame's flavor before `attempt`. The opposite order is refuted
+  (`the_written_search_catches_in_an_abort_crate`, `the_tables_abort_there`).
 - Proved, `runs_agree_before_the_first_raise`: the unwind run is the abort run up to the first
   `raise`, then the tail that follows it.
 - Proved, `a_tail_drops_each_full_part_once`: given that each `Either` part's flag equals its
