@@ -318,14 +318,16 @@ defines, gets `--model-heap` unless `--no-model-heap` says otherwise.
 
 ## Gaps
 
-- Two threads that both loop forever writing one atomic never repeat a state. An endless
-  test-and-set loop closes at 869 states alone (`SeqCst`, `--model-heap`), but `lock_lasso.rs`,
-  two such loops on one lock, runs past 400,000. Even one endless loop beside a thread that
-  spawns, does nothing and is joined runs past 200,000. Dangling pointers and futex wake views are
-  not the cause. Under `--preemptions 2` or `3` the search ends, but the starving cycle costs a
-  preemption each round, so it is not in the bounded graph. Until the growth is found, the
-  explorer's counterexample for the lock split, `explore/lock_lasso.rs`, cannot show its `FAIL`,
-  and no liveness check over two endless writers terminates.
+- Two endless threads cost tens of thousands of states, and two endless writers to one atomic
+  more than the explorer reaches. With `SeqCst`, `--model-heap` and `main` joining both, a store
+  loop beside a load loop closes at 57,031 states, and stores to two different atomics at 84,956,
+  but stores or swaps to one atomic run past 100,000, and `lock_lasso.rs`, two test-and-set loops
+  on one lock, past 1,000,000. A likely cause is that each atomic keeps its 16 newest writes, each
+  with its own view, even those no thread can read any more: a `SeqCst` access never reads below
+  the global view. Dropping a write older than every thread's oldest readable one would merge
+  them; its obligation is that such a write is never read nor placed after again. Under
+  `--preemptions 2` or `3` the search ends, but the starving cycle costs a preemption each round,
+  so it is not in the bounded graph. Until then, `lock_lasso.rs` cannot show its `FAIL`.
 - Refinement, strong fairness and the `--spec` explorer are not ported. Strong fairness is per
   receive from a sender, which needs the mailbox events that the model lowering's hooks will give.
 - `danger emit`'s native Rust drops labels, `invariant`s and aux code, so only a bug that a
