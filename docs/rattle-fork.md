@@ -327,6 +327,8 @@ time, with atomics, futexes and deadlock detection. It needs four changes:
    - `--fine` also splits at every plain access, and the two modes must agree.
    - `--opaque CRATE,...` takes a crate's operations, such as the allocator's, as part of the
      step around them; without it the runtime's own atomics multiply the states.
+   - A call into `std::danger` (a mailbox, a `lock` block, a gate) is one visible operation, so
+     the locks and futexes inside it add no interleavings.
 4. **Predicates as MIR functions.**
    - Invariants, transitions, property bodies, refinement maps, spec actions and monitors compile
      to ordinary Rattle functions over a generated view of the state.
@@ -334,7 +336,9 @@ time, with atomics, futexes and deadlock detection. It needs four changes:
      compiler as the code it judges.
 
 Fairness, liveness lassos, refinement checking and the `--spec` explorer move over from
-`danger-rt/src/check.rs`, rewritten in Rattle.
+`danger-rt/src/check.rs`, rewritten in Rattle. Weak fairness and `~>` lassos have
+(`--leads-to P,Q`, `--fair PROC,...`); strong fairness, `eventually always`, refinement and
+`--spec` have not.
 
 **Where it stands:** [explorer.md](explorer.md) has what `rattle interpret --explore` does, its
 proof obligations, its runs on native programs and the prototype's examples, and its speed.

@@ -39,6 +39,9 @@ first that fails. The code is in the fork's `compiler/interpreter/src/explore.rt
    `Oracle` does. The choices are the thread to step, the write an atomic read finds, the waiter a
    futex wake takes (indexed in thread order, which the hash also uses), whether a sleeper's
    timeout fires, and whether a new mapping reuses the address unmapped last or a fresh one. A
+   fresh mapping goes just below the lowest live one, and unmapping the lowest raises that mark
+   again, as Linux places them: the heap relies on it to get 2 MB-aligned segments without
+   mapping twice, and random fresh addresses made each step run 2.5 times as many statements. A
    stack block always gets a fresh address under a script, and a heap object the address its
    allocator gives it, so heap reuse is that allocator's policy and no other's.
 2. **Canonical state hashing.** A block is named by what it is when it is a static or a thread's
@@ -49,7 +52,9 @@ first that fails. The code is in the fork's `compiler/interpreter/src/explore.rt
    falls in, or else as its address. Time, deadlines, streams and the generator are left out.
 3. **Coarse interleaving with `--fine`.** A step runs one thread to its next visible operation: an
    atomic access, a fence, a futex wait or wake, or a spawn. `--fine` also ends a step at every
-   plain access after the first spawn.
+   plain access after the first spawn. A call into `std::danger` (a mailbox's send or receive, a
+   `lock` block, a gate) is one visible operation: the step ends where the call starts, and the next
+   runs the whole call, the locks and futexes inside it folded in, unless it blocks.
 4. **Predicates as MIR functions:** the interim form above.
 
 **Bounding the runtime.** A native program's state space includes its runtime: every atomic in the
@@ -67,9 +72,10 @@ message age. Three options keep that in reach:
 - `--depth-first` expands the newest state first.
 
 **States are rebuilt, not stored.** A state keeps its fingerprint, its parent and the picks of the
-step from it. To expand one, the explorer restores the nearest ancestor that a cache of 64
-snapshots holds and replays the steps from there; the first state, and the first where the
-threads' runs part, stay pinned. A snapshot shares every unwritten block with the machine it was
+step from it. A state waiting to be expanded keeps the snapshot it was reached in, up to
+`--waiting` of them (8,192 by default); past that, the explorer restores the nearest ancestor that
+a cache of 64 snapshots holds and replays the steps from there. The first state, and the first
+where the threads' runs part, stay pinned. A snapshot shares every unwritten block with the machine it was
 taken from, and all snapshots share one table of types and the program's MIR. `--by-replay`
 replays every state from the start on a fresh machine, which checks the cache.
 
@@ -83,7 +89,9 @@ replays every state from the start on a fresh machine, which checks the cache.
 | `--fine` | sends and unlocks get their own transitions | plain accesses get their own transitions |
 | Weak memory | release/acquire views per location | the interpreter's: message ages chosen per atomic read, `SeqCst` through a fenced view |
 | Races | a robustness check (`Races.antt`) | the interpreter's happens-before race detector, a fault |
-| Fairness, liveness, refinement | yes | not yet |
+| Fairness, liveness | weak per process, strong per mailbox sender | weak per thread, `--fair` naming the fair procs; no strong fairness yet |
+| Refinement | yes | not yet |
+| Process names | `NAME[k]` | a thread whose outermost function is `proc_NAME` is `NAME[k]`, `k` counting that proc's threads in spawn order |
 
 The step forms differ because native MIR has no proven left movers. A futex wake is not one, and a
 release store is not one under the interpreter's memory model, so the explorer cannot fold them
@@ -141,67 +149,109 @@ None of these is proved yet. Each is stated so that a proof in `proofs/` can dis
   again whenever it is reached with fewer preemptions, which the explorer does, and if the last
   thread to step is part of the state, which the hash includes under the bound. A run with more
   preemptions is never claimed: the verdict is `INCOMPLETE` whenever one was cut.
+- **Liveness over coarse steps.** `--leads-to P,Q` judges `P` and `Q` only at step boundaries and
+  finds lassos in the graph of coarse steps. That is sound and complete for weakly fair runs of
+  single statements if (a) the step reduction above holds for infinite runs too, which needs every
+  step to be finite: a thread that loops forever without a visible operation exhausts the step
+  budget and fails, so no fair run hides inside one step; and (b) a thread is enabled in a state
+  exactly when the explorer took a step of it there, so weak fairness on coarse steps is weak
+  fairness on statements. Both are to be proved.
+- **Eventual visibility.** As `check.rs` assumes under weak orderings, every write becomes visible
+  to every thread eventually: a step whose atomic access took a write older than the latest is
+  never part of a fair cycle. A cycle repeats its states, so such a step would read the same stale
+  write forever. This can hide a lasso only where the program rewrites the same value again and
+  again, so that a stale read and a fresh one are indistinguishable; that is to be proved harmless.
+- **Fairness by thread number.** Without `--fair` every thread is fair. With it, a thread is fair
+  when the proc it was seen running is one `--fair` names, or when it was never seen running a
+  proc, as `main` and the runtime's threads are not. Threads are numbered in spawn order, so if two runs give one number to threads of
+  different procs, the number is fair when either is. Danger's `main` spawns each proc's threads
+  in a fixed order, which rules that out; another program may need it checked.
+- **Liveness within bounds.** Under `--preemptions` the graph has only steps within the bound. A
+  thread whose step was cut still counts as enabled, so a cycle that leaves it out is not taken
+  for fair: a reported lasso is a real fair run. No lasso found is a `PASS` only without the bound,
+  and a search that `--max-states` stops checks no property.
 - **The prefix before the first spawn.** No history is recorded before a second thread exists, so
   the hash of that prefix depends only on memory, which one thread determines.
 
 ## Results
 
 Measured on CT 222, one run at a time, each under a 6 GB address limit, with the fork's `-O3`
-build unless marked. The programs are in the fork's `compiler/interpreter/explore/`. Every run
-with `--preemptions` also has `--opaque heap,global,alloc,std::sync::arc`.
+build. The programs are in the fork's `compiler/interpreter/explore/`. Every run with
+`--preemptions` also has `--opaque heap,global,alloc,std::sync::arc`.
 
 | Program | Options | Verdict | States | Time |
 |---|---|---|---|---|
-| racy counter | `--preemptions 1` | FAIL (lost update) | 4,460 | 114 s (dev build) |
-| racy counter | no bound, breadth or depth first | not found in 600 s | 30,001+ | |
-| Peterson | `--preemptions 2 --invariant at_most_one_inside` | INCOMPLETE, holds within the bound | 29,511 | 31 s |
-| Peterson `bug` | the same | FAIL (invariant) | 3,923 | 2.1 s |
-| shrunk MPMC `publish_first` | `--preemptions 2` | FAIL (assertion) | 8,643 | 133 s (dev build) |
-| `opaque_drop`: a lost update in a `Drop` run from `Arc::drop` | `--preemptions 2` | FAIL (assertion) | 30,172 | 33 s |
-| `blocked --feature bug`: `main` returns while a thread waits | `--preemptions 2` | FAIL (BLOCKED FOREVER) | 320 | 5.8 s (dev build) |
-| `blocked` | `--preemptions 2` | INCOMPLETE, holds within the bound | 20,834 | 30 s |
+| racy counter | `--preemptions 1` | FAIL (lost update) | 745 | 0.19 s |
+| Peterson | `--preemptions 2 --invariant at_most_one_inside` | INCOMPLETE, holds within the bound | 4,921 | 0.92 s |
+| Peterson `bug` | the same | FAIL (invariant) | 678 | 0.17 s |
+| Peterson `weak` | the same | FAIL (invariant) | 502 | |
+| shrunk MPMC | `--preemptions 2` | INCOMPLETE, holds within the bound | 6,228 | 1.2 s |
+| shrunk MPMC `publish_first` | `--preemptions 2` | FAIL (assertion) | 1,563 | 0.66 s |
+| `opaque_drop`: a lost update in a `Drop` run from `Arc::drop` | `--preemptions 2` | FAIL (assertion) | 5,042 | 1.9 s |
+| `blocked --feature bug`: `main` returns while a thread waits | `--preemptions 2` | FAIL (BLOCKED FOREVER) | 55 | |
+| `blocked` | `--preemptions 2` | INCOMPLETE, holds within the bound | 3,474 | 0.35 s |
+| `leads_to`: a spin wait for a flag another proc sets | `--leads-to always,done` | PASS | 1,465 | 9.7 s (dev build) |
+| `leads_to --feature bug`: the flag is never set | the same | FAIL (a fair lasso) | 210 | 2.1 s (dev build) |
+| `leads_to` | `--leads-to always,done --fair waiter` | FAIL (the setter may never run) | 1,465 | 11 s (dev build) |
+| `leads_to` | `--leads-to always,done --fair waiter,setter` | PASS | 1,465 | 12 s (dev build) |
 
 Every counterexample's replay is checked: none printed `REPLAY NOT FAITHFUL`. `--replay` with
 buggy Peterson's vector reports its invariant, and an out-of-range vector `REPLAY DIVERGED`.
 
-**Emitted Danger examples,** run before `--opaque` looked only at the innermost frame (so these
-folded too much and are only a lower bound on the work): with two preemptions, none of
-`mpmc_queue`'s, `alternating_bit`'s, `epoch_reclamation`'s or `termination`'s bug variants was
-found within 300 s. `mpmc_queue` (the prototype's failing variant) and `crossbeam_fix` held in
-47,156 and 67,005 states; `crossbeam_fix,publish_first` held in 83,080 states with two
-preemptions and reached the 300,000-state cap with three. The others ran out of time. Paxos was
-not tried: the prototype needs 4.7 million model states, and each native state costs the runtime's
-states too.
+**Emitted Danger examples.** Of the bugs native code can show (see Gaps), `termination
+unsigned_counter` fails in 464 states and 11 s with two preemptions: a debug-build overflow, after
+about 83,000 statements a state, most of them the runtime's. `epoch_reclamation`'s variants
+expand about 340 states a second at 3,300 statements a state, but each waiting snapshot holds
+about 700 KB, since every step writes dozens of 512-byte chunks and a byte is 16 bytes with its
+provenance: with the default `--waiting` they reach the 6 GB limit in about 8,000 states.
+Paxos was not tried: the prototype needs 4.7 million model states, and each native state costs
+the runtime's states too.
 
-**Speed.** With the fixes, the `-O3` build expands about 1,900 states per second on the racy
-counter, 2,800 on Peterson without opaque crates, and 700 to 950 with them; emitted `mpmc_queue`
-ran at about 500. The prototype explores `mpmc_queue` (`crossbeam_fix`) at about 217,000 states
-per second: per state the explorer is about 80 to 300 times slower on small programs and 440 on
-emitted Danger. Before the fixes the same runs reached 4,000 and 4,900, and they now interpret 2.5
-times as many statements per state; that change came with rebasing on other work in the fork and
-is not yet explained. The wins so far, each on the racy counter's first 300 states: snapshots
-instead of replay from the start (5 to 35 states per second, dev build), blocks shared until
-written (55), naming blocks and caching each block's and each 512-byte chunk's hash while it is
-unwritten (166), and `-O3`. What is left: the hash walks every block a step wrote, including the
-runtime's; a step goes through the interpreter's dispatch per statement; and each expansion
-restores a snapshot even when the parent is the state just expanded.
+**Speed.** Per state the `-O3` build expands about 4,700 states a second on Peterson's first
+20,000, 5,300 within two preemptions, and 2,600 on the racy counter's first 300. The prototype
+explores `mpmc_queue` (`crossbeam_fix`) at about 217,000 states a second, so on these small
+programs the explorer is about 40 to 80 times slower per state, and an emitted Danger example,
+whose states each run thousands of the runtime's statements, slower again. Against the version
+the review left, the runs above are 12 to 85 times faster in all: Peterson within two preemptions
+went from 31 s and 29,511 states to 0.92 s and 4,921, `blocked` from 30 s to 0.35 s. Three changes
+made that:
+- **Mappings where the heap expects them.** A fresh mapping goes just below the lowest live one.
+  Random fresh addresses had broken the heap's assumption that a new mapping ends where the last
+  began, so it mapped twice for every aligned segment and each step ran 2.5 times the statements;
+  with them in place the heap's states merge too, which cut the bounded Peterson search's states
+  sixfold.
+- **Shared parts.** A snapshot shares a world's blocks in 64 parts, and its statics and their
+  addresses, so taking one no longer copies every block's entry; the hash keeps a sum per part.
+- **Waiting snapshots.** Breadth first, a state's ancestors have left the 64-snapshot cache by the
+  time it is expanded: rebuilding them ran 84% of all statements. A waiting state now keeps its
+  snapshot, and rebuilding runs none.
 
-**Memory.** A state costs its fingerprint, its parent and its step's picks, plus the cache's 64
-snapshots and the hash caches, which keep no bytes alive. Peterson's first 20,000 states peaked
-at 263 MB resident, about 13 KB a state with every cache full. A snapshot per state, before
-rebuilding by replay, reached 35 GB.
+A profile of the bounded Peterson search after these finds dropping values 19%, the allocator
+about 15%, interpretation about 40%, snapshots about 10% and hashing about 6%.
+
+**Memory.** A state costs its fingerprint, its parent and its step's picks, plus its snapshot while
+it waits. Peterson's first 20,000 states peak at 787 MB with 8,192 snapshots waiting, the bounded
+search at 18 MB. A snapshot costs what its steps wrote since the state before: a few kilobytes for
+Peterson, 700 KB for emitted `epoch_reclamation`.
 
 **Against `danger check`.** The verdicts agree where the native program keeps what the model
 checks, but the state counts cannot: the explorer counts the runtime's states (allocator, `Arc`,
 threads, `Mutex` and `Condvar` futexes) and the prototype the model's. `peterson` has 74 states in
-`danger check` and its native program 29,511 within two preemptions.
+`danger check` and its native program 4,921 within two preemptions.
 
 ## Gaps
 
-- Fairness, liveness lassos, refinement and the `--spec` explorer are not ported.
-- `danger emit`'s native Rust drops labels and `invariant`s, so `peterson`'s `mutual_exclusion`,
-  `termination`'s `no_false_alarm` and `paxos`'s `agreement` have nothing native to check.
+- Refinement, `eventually always` properties, strong fairness and the `--spec` explorer are not
+  ported.
+- `danger emit`'s native Rust drops labels, `invariant`s and aux code, so only a bug that a
+  native `assert!` or a debug-build overflow catches can show: `epoch_reclamation`'s three
+  variants (`assert!(value != POISON)`) and `termination`'s `unsigned_counter`. `mpmc_queue`'s
+  failures are aux checks ("an enqueue that finished before it began is still queued"),
+  `alternating_bit`'s are invariants on what was delivered, and `peterson`'s `mutual_exclusion`,
+  `termination`'s `no_false_alarm` and `paxos`'s `agreement` are invariants: none has anything
+  native to fail.
 - The interpreter's `theorem_test` does not cover the explorer.
-- No emitted Danger example's bug was found natively within the time and preemption bounds.
+- A snapshot's bytes cost 16 bytes each with their provenance, so a program whose steps write
+  much memory, such as emitted `epoch_reclamation`, needs a smaller `--waiting`.
 - Spurious futex wakes and weak compare-exchange failures are not explored, and a use of a freed
   heap object is not a fault; every verdict says so.
