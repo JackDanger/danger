@@ -230,9 +230,10 @@ runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each 
 
 **What calls `std::danger`.** The module is in the Rust dialect, proved safe like the rest of
 `std`, and is `danger-rt`'s native runtime ported:
-- `Mailboxes<M>`: a queue of `(sender, message)` per process under a `Mutex` with a `Condvar`.
-  `send` appends and wakes; `receive` takes the oldest message that a filter accepts, waiting, or
-  until a deadline.
+- `Mailboxes<M>`: a queue of `(sender, message)` per process under a `Mutex`, and a count of its
+  sends. `send` appends, counts and wakes; `receive` reads the count, takes the oldest message
+  that a filter accepts, and otherwise sleeps on the count, for good or until a deadline. The lock
+  is never held across a sleep, so the explorer never finds it taken and spins.
 - `Pid<M>`, `Sender`, `NoMailbox`: as in `danger-rt`.
 - `Gates`: the start gates of `dormant` processes.
 - `lock`, which waits on the lock's `Condvar` until its condition holds, and `Locked`, whose drop
@@ -280,31 +281,79 @@ release binary carries none of this.
   it, because coarse and fine checking agree on liveness and refinement only if none observes one
   (`proofs/src/Stuttering.antt`).
 - The values of the unnamed `model { P = v; }` replace those of its `param`s, lock levels
-  included; a named `model` and the `expect` lines that name one are not lowered yet.
-- `aux` items are the fields of `__DgAux`, kept in `__DgGlobals.__dg_aux`, a `std::danger::Aux`.
-  An `aux { .. }` block runs as one call of `Aux::with`, an `aux let` binds what one such call
-  returns, and an `aux` name anywhere else is refused.
+  included. A named `model NAME { .. }` is chosen by the build's feature `NAME`, as a variant is,
+  and its values replace the unnamed one's; the build then states only the `expect` lines that
+  name it, and a build with no named model only those that name none.
+- `#[native]` items leave the model build, and `#[model]` items the native one.
+- `aux` items are the fields of `__DgAux`, kept in `__DgGlobals.__dg_aux`, a
+  `std::danger_aux::Aux`. An `aux { .. }` block runs as one call of `Aux::with`, an `aux let`
+  binds what one such call returns, and an `aux` name anywhere else is refused. `aux` code reads
+  a `shared` atomic with `std::danger_aux::peek`.
+- The explorer ends a step just before a call into `std::danger` and runs the whole call in the
+  next one; after any other visible operation it ends the step at once. So a model build runs
+  each atomic operation as one call, `std::danger::model::operation(|| ..)`, with its place and
+  operands bound before it, and a step is an operation and the code after it up to the next:
+  `aux` code belongs to the step of its process's last operation. `std::danger_aux` stays out of
+  `std::danger` for the same reason, and the options mark it, `std::lang::rust::sync`,
+  `std::sync::mutex` and `os::lock` opaque, so `Aux::with` and its lock run inside the step.
 - `label NAME;` stores `model::label_id("NAME")` in its process's atomic slot of
   `std::danger::model::Model`, in the program's own code, so the explorer stops after it; a
-  process with labels calls `model::leave` just before each operation, which `--opaque
-  std::danger` makes part of that operation's step. `p[i].at(NAME)` therefore holds from the
-  label until the process takes its next operation, at every step boundary in between.
+  process with labels calls `model::leave` inside each operation's call, and before a mailbox,
+  `lock` or gate operation in a call of its own just before it. `p[i].at(NAME)` therefore holds from the
+  label until the process takes its next operation, at every step boundary in between. The
+  lowering works out each label's number itself, so no step hashes a name. A `proc` whose body
+  returns calls `model::finish`, and `p[i].done()` holds from then on; `p[0]` names a `proc`
+  with no index.
+- A model build's `main` joins its daemons too, so a run goes on while they can move. The
+  options name them with `--daemon PROC,..`, for the explorer to take a state where every
+  thread left is a daemon blocked forever as the run's end, as `danger check` does.
+- A function's parameters shadow `aux` names in its body.
 - Each `invariant` is lowered as a predicate: a `shared` atomic or array element is read with
-  `model::peek`, an `aux` name reads `__DgAux`, `p[i].at(NAME)` asks the model, and
+  `danger_aux::peek`, an `aux` name reads `__DgAux`, `p[i].at(NAME)` asks the model, and
   `forall`/`exists n in SET { .. }` runs over the set's process indices or any iterable. The
   invariants together become `__dg_violated`, which names the first false one; `main` publishes
-  it with `std::danger::model::publish` before it starts a process.
+  it with `std::danger::model::publish` before it starts a process. Each is also the crate's
+  `__dg_invariant__NAME() -> bool`, which `--invariant` can name so that a report names it.
+- A predicate may read a process's own variable, `node[i].active`, `n.active` for `n` over a
+  process set, or `p.active` for a single process. The variable must be declared with `let` at
+  the top of the `proc`'s body, with a type or a `bool` or suffixed integer value, or be a
+  machine's `var`; its type must be `std::danger::model::Word`, as `bool` and the integers are.
+  With each operation after its declaration, the process calls `model::note` with its value,
+  as it does `model::leave`, so at every step boundary a
+  predicate reads the value the process had when it took its last operation. Until a process's
+  first operation after the declaration it reads 0, or `false`.
+- Each `property` gives the crate one function per side, judged as an invariant is:
+  `P leads_to Q` is `__dg_from__NAME` and `__dg_to__NAME`, `always eventually P` is
+  `true leads_to P`, `eventually always P` is `__dg_to__NAME` alone, and `eventually P` leads to
+  `P` from the first state, before `main` publishes. `property NAME for i in A..B` is one property
+  per `i`, `NAME__i`, so its ends must be integers or `param`s with integer values. Before any
+  process starts, `main` prints `danger: explore OPTIONS` on stderr through
+  `std::danger::model::explore`: an `--invariant` per invariant, a `--leads-to` or
+  `--eventually-always` per property, and `--fair` with every proc but the `unfair` ones when
+  there is one, naming each function by the crate's name. `fair` items are not lowered: without
+  them each proc is weakly fair, which is what `--fair` gives; strong fairness per mailbox sender
+  waits on the explorer.
+- A `transition` reads `shared` atomics as they were, `old.NAME`, and as they are. The crate gets
+  `__DgView`, the shared atomics as plain data, `__dg_view() -> __DgView`, and
+  `__dg_next(old: &__DgView, new: &__DgView) -> bool`, which holds when every transition does
+  (`__dg_transition_violated` names the first that doesn't). These are the mapping and the `next`
+  of a refinement check with an `init` that always holds; the explorer judges them once it takes
+  them.
+- A `monitor` is a field of `__DgAux` holding its state and `var`s, and its handlers are one
+  function, `__dg_on_NAME`, that matches the state and the event. `announce(e)` in `aux` code
+  calls it through `__DgObserve`, the trait every observed type implements, inside the same
+  `Aux::with`; an `assert!` there fails the step as any panic does. `NAME.var` in `aux` code reads
+  a monitor's `var`. A `hot` state, an `entry` and two monitors that observe one type are refused.
 - **The explorer's hook** is `std::danger::model::violated() -> Option<&'static str>`, judged in
   the first state and after every step, as `--invariant` functions are; `--invariant
   std::danger::model::holds` judges the same through the existing option. The check never waits:
   positions are atomics, and `aux` state is read with a `try_lock`, which is busy only while a
   process is inside `aux` code; the check passes over such a state, which is not one of the
-  program's own. Explore with `--opaque std::danger`.
+  program's own. Explore with the options `main` prints.
 - Each `expect` line whose variants are exactly the build's features prints
   `danger: expect VERDICT [PROPERTY]` on stderr, through `std::danger::model::expect`, before any
   process starts.
-- Not lowered yet: a predicate over a process's own variables (`n.active`) is refused with a
-  message, and `transition`, `property`, `monitor` and `announce` stay erased.
+- Not lowered yet: `refines`, `spec` and `fair` items stay erased.
 
 **Lock levels are checked at the lowering.** `shared m: Mutex<T> level N` records `N`, which must be
 an integer literal or a `param`. A `lock` lexically inside another `lock`'s body must take a
