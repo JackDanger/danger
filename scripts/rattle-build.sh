@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--feature NAME]... SOURCE.rs OUTPUT
+usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Builds a single-file Danger native program with the Rattle fork, on the build host. With --release,
 the program and its standard library are built without debug assertions, so integer overflow wraps
@@ -30,7 +30,7 @@ while [ $# -gt 0 ]; do
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
 source_file=${positional[0]} output=${positional[1]}
-name=$(basename "$source_file" .rs)
+name=$(basename "$source_file"); name=${name%.*}
 build_mode=debug
 [ -n "$release" ] && build_mode=release
 
