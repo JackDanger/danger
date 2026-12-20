@@ -168,6 +168,100 @@ runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each 
   every example with the rustc build. That measures the gate's back ends before the desugaring
   exists, but Rattle then checks the emitted Rust, not Danger's syntax.
 
+#### Design
+
+**Where the lowering runs.**
+- A `.dg` file is its own extension in the driver. After `expansion::erase_in_file` has erased its
+  `cfg`s, `expansion::lower_danger` reads the proved parser's tree of the file and of each body,
+  and writes the same file as plain Rattle in the Rust dialect. The driver parses that text afresh,
+  as it does after erasing.
+  - No pass from `resolve` on knows Danger, the parser's theorem covers the tree they read, and
+    the MIR is ordinary MIR that calls `std::danger`.
+  - Each item and statement is rewritten in place. Its own text and its children's keep their
+    lines, the glue has no line breaks, and what is generated for the whole file goes after its
+    last line, so every error names the `.dg` line.
+- This is the erasure's route, not `elaborate`'s. A typed lowering would add Danger's nodes to
+  `typeck`, `elaborate` and their proofs and give the same MIR. `resolve` and `typeck` keep their
+  refusals, so Danger syntax in a `.rt` or `.rs` file is still refused there.
+- A `.dg` file has the Rust dialect's settings until the Danger dialect exists, and `cfg(feature)`
+  holds in it as in a `.rs` file. That is the prototype's meaning too, since rustc compiles its
+  output.
+
+**What calls `std::danger`.** The module is in the Rust dialect, proved safe like the rest of
+`std`, and is `danger-rt`'s native runtime ported:
+- `Mailboxes<M>`: a queue of `(sender, message)` per process under a `Mutex` with a `Condvar`.
+  `send` appends and wakes; `receive` takes the oldest message that a filter accepts, waiting, or
+  until a deadline.
+- `Pid<M>`, `Sender`, `NoMailbox`: as in `danger-rt`.
+- `Gates`: the start gates of `dormant` processes.
+- `lock`, which waits on the lock's `Condvar` until its condition holds, and `Locked`, whose drop
+  unlocks and wakes every waiter.
+- `spin_wait`, for `load .. until`, and `choose(lo..hi)`, a thread-local xorshift.
+
+The file's generated part is `__Globals`, one field per `shared` item (an atomic, an array of
+atomics, or a `Mutex` with its `Condvar`), leaked once by `main` and passed to every process as
+`&'static`; `__Message`, one variant per mailbox type, with `__Envelope` and `__addressed` so a
+send is type-checked against its receiver; `pid` functions; one function per `proc` or `machine`,
+named `proc_NAME`, taking the globals, the mailboxes, the gates, its own index and its set index;
+and a `main` that spawns each member as a thread named `NAME[k]`, joins the non-daemon ones, then
+the `dormant` ones that were started, and exits 0. These are the prototype's names, so the
+explorer finds a process by its function and a mailbox operation by its call into
+`std::danger::Mailboxes`.
+
+**Statements.** Each is the prototype's native text:
+- `load`, `store`, `swap`, `fetch`, `cas`, `cas_weak` and `fence` call the place's atomic with
+  the written orderings. A `cas` with one ordering fails with the strongest load ordering that
+  ordering implies, and `fetch +=` and `-=` check overflow when debug assertions are on.
+- `load .. until |v| C` spins with `spin_wait` until a load satisfies `C`.
+- `send to T: m;` wraps `m` in `__Message`; `T` of the form `set[k]` or `name` names a process.
+- `receive` passes a filter that refuses the deferred patterns, then matches its arms, binding
+  `from` as a `Pid<R>` or a `Sender`. `else after d` waits `d`, a bare `else` 20 ms; a message no
+  arm takes panics.
+- `lock g = m until C { .. }` binds `g` to `&mut` data for the block; `choose { a => .. }` picks
+  its branch with `choose(0..n)`; `start s[k];` opens a gate.
+- A `machine` is the prototype's `proc`: its `var`s are locals, and a loop runs a state's `entry`
+  on arrival and then one `receive` over its handlers, whose `goto` sets the next state.
+
+**What erases natively:** `aux` items, blocks and `let`s, `announce`, `invariant`,
+`transition`, `property`, `fair`, `spec`, `refines`, `monitor`, `model`, `expect`, `#[model]`
+items, and the clauses and laws of procs, machines and handlers. `label NAME;` stays, as a call
+of `std::danger::label("NAME")`, which does nothing and inlines away at O3, so the MIR keeps the
+point a property names. A `param` is a `const` and a `variant` a `const` that `cfg(feature)` sets.
+
+**Names.** Every generated name starts with `__dg_`, except `proc_NAME`; library paths are
+written `::std::danger::..`, and each spliced expression is parenthesized. A `.dg` item whose name
+starts with `__dg_` or `proc_` is refused.
+
+**The model build will not reuse this erasure.** The fork's ghost decision puts model-only code in
+MIR, in a region `compiler/lower` leaves out natively; until the explorer needs it, `aux` code is
+erased here. `choose` and the clock that `else after` reads are each one entry point of
+`std::danger`, so the explorer can enumerate them instead of running them.
+
+**Lock levels are checked at the lowering.** `shared m: Mutex<T> level N` records `N`, which must be
+an integer literal or a `param`. A `lock` lexically inside another `lock`'s body must take a
+strictly lower level, and inside a leveled lock's body a `receive`, a `load .. until`, a
+`lock .. until` and a lock with no level are refused. Calls are not followed, as in the prototype.
+
+**What the lowering refuses**, each with its own message at the form's line:
+- what the parser takes more loosely than v3: a `choose` arm with a guard, a pattern that is not a
+  name, a body that is not a block, or a repeated name; a `receive` whose `else` is not last, or a
+  second `else`; `aux` or `param` without an initializer; `fair` with a word that is not `weak` or
+  `strong`; an atomic place that is not a `shared` name or one element of a `shared` array; an
+  ordering that is not one of the five; `store` or `swap` with an operator, or `fetch` with `=`;
+- a statement out of place: `send` or `receive` outside a `proc` or `machine`, `goto` outside a
+  handler or to no state, and an atomic operation in a function, which the prototype does not
+  lower either;
+- a program that has its own `main` beside a `proc`, or a `mod`: the process table, the
+  mailboxes' message type and `main` are built per file, so a Danger program is one file;
+- `start` of a set that is not `dormant`, a statement after a `goto`, and `send`, `receive` or
+  `goto` inside a closure.
+
+**Open:** errors in generated glue point at the file's end, and columns inside a rewritten form
+are those of the lowered text; `shared` items are fields of one leaked struct, as in the
+prototype, not statics, so functions cannot reach them and the explorer sees one block; levels are
+not followed through calls; and integer `as` keeps the Rust dialect's truncation, which the Danger
+dialect will make a checked conversion.
+
 ### F3: the explorer
 
 **Build it from `compiler/interpreter`,** which already steps threads over MIR one statement at a
