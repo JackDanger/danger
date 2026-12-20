@@ -23,7 +23,8 @@ leaves \`current\` as it was.
 
 With --release-library, the library is the one Bazel proved with
 --//bazel:library_debug_assertions=false, and the kit becomes \`current-release\`, which
-\`rattle-verdict.sh --release\` reads.
+\`rattle-verdict.sh --release\` reads. Both modes write the same Bazel outputs, so make each kit right after
+Bazel builds its mode.
 
 For the LLVM back end, the kit also holds the library's sources and each crate's .references,
 which the kit's compiler writes with \`rattle mir\` in the library's mode. They are mir-llvm's
@@ -148,7 +149,7 @@ add_library_references() {
       --export-output "$staging/references/$crate.rtg" "${interfaces[@]}" "library/$crate/src/lib.rt"
     for kind in rti rtc rtb; do
       cmp -s "$staging/references/$crate.$kind" "$staging/library/$crate/$crate.$kind" || {
-        echo "$library_sources/$crate doesn't give the $crate.$kind that Bazel proved, so its .references would describe other code" >&2
+        echo "$library_sources/$crate doesn't give the $crate.$kind that Bazel proved, so its .references would describe other code. Both library modes write the same Bazel outputs, so build this kit's mode last" >&2
         exit 1
       }
     done
