@@ -71,7 +71,9 @@ The rest of the small tier is in the order below: `core::arch`, `#[target_featur
 ## Order and estimate
 
 The steps that both the corpus and gzippy need come first. Then come gzippy's own steps, the
-cheap corpus steps, and the large ones.
+cheap corpus steps, and the large ones. Step 2 runs before step 1. Without `is_x86_feature_detected!`
+and `#[target_feature]`, crc32fast's `pclmulqdq` path compiles out, and its table runs 667M
+instructions where rustc's build runs 96M. That makes gzippy's decode 1.2× slower than rustc's.
 
 Columns:
 - **Corpus, upper bound:** the share of the 200 that would compile once this step and every one
