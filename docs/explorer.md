@@ -18,9 +18,10 @@ first that fails. The code is in the fork's `compiler/interpreter/src/explore.rt
   mapping, an overflow in a debug build), a deadlock, a thread still waiting with no timeout when
   the run ends, an exit status other than 0, or an invariant that is false, judged after every
   step and on the state a run ends in.
-- **Not a failure:** a use of a freed heap object. The heap is the program's own allocator over
-  mapped pages, so the interpreter sees pages, not objects; a freed object inside a live page
-  reads as the allocator left it.
+- **Not a failure without `--model-heap`:** a use of a freed heap object. The heap is the
+  program's own allocator over mapped pages, so the interpreter sees pages, not objects; a freed
+  object inside a live page reads as the allocator left it. With `--model-heap` each object is a
+  block, and such a use is a fault.
 - **Counterexamples:** each step's thread and where it went, and the choice vector that reaches
   the failure. The explorer replays the vector on a fresh machine and says
   `REPLAY NOT FAITHFUL` unless the replay ends in the same failure with no pick out of range.
@@ -89,7 +90,7 @@ replays every state from the start on a fresh machine, which checks the cache.
 | `--fine` | sends and unlocks get their own transitions | plain accesses get their own transitions |
 | Weak memory | release/acquire views per location | the interpreter's: message ages chosen per atomic read, `SeqCst` through a fenced view |
 | Races | a robustness check (`Races.antt`) | the interpreter's happens-before race detector, a fault |
-| Fairness, liveness | weak per process, strong per mailbox sender | weak per thread, `--fair` naming the fair procs; no strong fairness yet |
+| Fairness, liveness | weak per process, strong per mailbox sender; `~>` and `eventually always` | weak per thread, `--fair` naming the fair procs; `--leads-to` and `--eventually-always`; no strong fairness yet |
 | Refinement | yes | not yet |
 | Process names | `NAME[k]` | a thread whose outermost function is `proc_NAME` is `NAME[k]`, `k` counting that proc's threads in spawn order |
 
@@ -137,6 +138,12 @@ None of these is proved yet. Each is stated so that a proof in `proofs/` can dis
   and a step runs a thread until its next visible operation instead of for a random length. MIR
   has one compare-exchange, so a weak one never fails spuriously either. A program correct only
   because neither happens is outside what a `PASS` covers, and the verdict says so.
+- **`--model-heap`.** Taking the heap's entry points over is sound for a program that uses the
+  heap only through them and relies on nothing but their contracts: a fresh, aligned, uninitialized
+  (or zeroed) block of the size asked, its bytes kept by `reallocate` up to the smaller size, and
+  nothing of a freed block. Under a script each object gets a fresh address, so a bug that needs
+  the allocator to reuse an address, such as an ABA on a recycled node, is not explored; nor is a
+  bug in the heap itself. A use of a freed object faults, as the real heap cannot show.
 - **`--opaque`.** Folding an opaque crate's visible operations into the step around them is
   sound when each call into the crate, from entry to return, is linearizable and the program
   cannot observe the crate's internal state between its visible operations. For the allocator
@@ -198,23 +205,33 @@ build. The programs are in the fork's `compiler/interpreter/explore/`. Every run
 Every counterexample's replay is checked: none printed `REPLAY NOT FAITHFUL`. `--replay` with
 buggy Peterson's vector reports its invariant, and an out-of-range vector `REPLAY DIVERGED`.
 
-**Emitted Danger examples.** Of the bugs native code can show (see Gaps), with two preemptions,
-`--opaque heap,global,alloc,std::sync::arc` and `--waiting 1024`, on the bootstrapped compiler:
+**Emitted Danger examples.** Of the bugs native code can show (see Gaps), with
+`--opaque heap,global,alloc,std::sync::arc --model-heap --waiting 1024` on the `-O3` build:
 
-| Example | Verdict | States | Time |
-|---|---|---|---|
-| `termination unsigned_counter` | FAIL (debug-build overflow) | 464 | 11 s |
-| `epoch_reclamation load_before_pin` | FAIL (`assert!(value != POISON)`) | 71,196 | 499 s |
-| `epoch_reclamation skip_stale` | FAIL (the same) | 70,868 | 501 s |
-| `epoch_reclamation lag_one` | not found in 600 s | 77,124+ | |
+| Example | Preemptions | Verdict | States | Time |
+|---|---|---|---|---|
+| `termination unsigned_counter` | 2 | FAIL (debug-build overflow) | 464 | 11 s (without `--model-heap`) |
+| `epoch_reclamation load_before_pin` | 2 | FAIL (`assert!(value != POISON)`) | 70,213 | 73 s |
+| `epoch_reclamation skip_stale` | 2 | FAIL (the same) | 71,149 | 76 s |
+| `epoch_reclamation lag_one` | 2 | not found in 600 s | | |
+| `epoch_reclamation lag_one` | 3 | FAIL (the same) | 307,945 | 250 s |
 
-Both epoch counterexamples are 45 picks and replay faithfully. An emitted epoch state runs about
-4,700 statements, most of them the runtime's mailboxes, gates and allocator, so these go at about
-140 states a second against Peterson's 5,000. Memory peaks at 4.5 GB: each waiting snapshot holds
-about 700 KB, since every step writes dozens of 512-byte chunks and a byte is 16 bytes with its
-provenance, and beyond the snapshots each state costs about 125 KB that is not yet explained; the
-hash caches are capped and hold no bytes. With the default `--waiting` these runs reach the 6 GB
-limit in about 8,000 states.
+Every counterexample replays faithfully. `lag_one` needs three preemptions: `POISON` stays in a
+freed slot only until the writer's next step reuses it, and the reader must pin after the
+writer's first advance (a switch away from the writer), load `head` before the writer swaps it
+(a switch back), and read in that one step (a third). The writer never blocks and the other
+reader cannot help, so no run with two preemptions reaches it.
+
+**Where an emitted state's cost went.** `--count-statements` attributes every statement to the
+function it ran in, and takes a census of the snapshots. Without `--model-heap`, 60% of emitted
+epoch's 4,700 statements a state were the heap cycling pages (`page::extend`, `free_empty_pages`,
+`segment::map`), and its procs ran 2%. A waiting snapshot cost about 3 MB, almost all the race
+detector's history: `page::extend` writes across each new page, making a line of history per 256
+bytes, and a snapshot copies its history whole. `--model-heap` takes the heap's four entry points
+over, as Miri does: each object is a block of its own, so none of the heap's code runs. That cut
+emitted epoch to 413 statements a state, raised it from about 140 to 950 states a second, and
+lowered its peak from 4.5 GB to 366 MB; 506 waiting snapshots then hold 5 MB of chunks and 19,000
+lines of history in all.
 Paxos was not tried: the prototype needs 4.7 million model states, and each native state costs
 the runtime's states too.
 
@@ -252,8 +269,8 @@ threads, `Mutex` and `Condvar` futexes) and the prototype the model's. `peterson
 
 ## Gaps
 
-- Refinement, `eventually always` properties, strong fairness and the `--spec` explorer are not
-  ported.
+- Refinement, strong fairness and the `--spec` explorer are not ported. Strong fairness is per
+  receive from a sender, which needs the mailbox events that the model lowering's hooks will give.
 - `danger emit`'s native Rust drops labels, `invariant`s and aux code, so only a bug that a
   native `assert!` or a debug-build overflow catches can show: `epoch_reclamation`'s three
   variants (`assert!(value != POISON)`) and `termination`'s `unsigned_counter`. `mpmc_queue`'s
@@ -262,9 +279,7 @@ threads, `Mutex` and `Condvar` futexes) and the prototype the model's. `peterson
   `termination`'s `no_false_alarm` and `paxos`'s `agreement` are invariants: none has anything
   native to fail.
 - The interpreter's `theorem_test` does not cover the explorer.
-- A snapshot's bytes cost 16 bytes each with their provenance, so a program whose steps write
-  much memory, such as emitted `epoch_reclamation`, needs a smaller `--waiting`, and about 125 KB
-  a state there is unaccounted for.
-- `epoch_reclamation lag_one` was not found within 600 s.
+- Without `--model-heap`, the heap's pages make each emitted state cost 4,700 statements and each
+  waiting snapshot 3 MB.
 - Spurious futex wakes and weak compare-exchange failures are not explored, and a use of a freed
   heap object is not a fault; every verdict says so.

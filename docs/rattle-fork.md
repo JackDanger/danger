@@ -338,9 +338,9 @@ time, with atomics, futexes and deadlock detection. It needs four changes:
      compiler as the code it judges.
 
 Fairness, liveness lassos, refinement checking and the `--spec` explorer move over from
-`danger-rt/src/check.rs`, rewritten in Rattle. Weak fairness and `~>` lassos have
-(`--leads-to P,Q`, `--fair PROC,...`); strong fairness, `eventually always`, refinement and
-`--spec` have not.
+`danger-rt/src/check.rs`, rewritten in Rattle. Weak fairness, `~>` lassos and `eventually always`
+have (`--leads-to P,Q`, `--eventually-always P`, `--fair PROC,...`); strong fairness, refinement
+and `--spec` have not.
 
 **Where it stands:** [explorer.md](explorer.md) has what `rattle interpret --explore` does, its
 proof obligations, its runs on native programs and the prototype's examples, and its speed.
