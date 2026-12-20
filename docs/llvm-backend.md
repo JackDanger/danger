@@ -251,22 +251,29 @@ wider than 64 bits does not fit one register, so it goes through a stack slot wh
    lemma, integer `sum` and `product` can combine through Rust-dialect helpers and wrap in a
    release library, as rustc's do.
 5. *Pointer steps in bounds:* rustc emits `getelementptr inbounds` for field and index
-   projections and for `ptr::add`. In `bench/generic_dispatch.rs`, adding `inbounds` to every
-   pointer step cut the static phase from about 295 ms to 200–240 ms (rustc: 177 ms). The step that
-   matters is the slice iterator's `ptr.add(1)`. Without `inbounds`, LLVM cannot show the new
-   pointer is non-null, so each loop keeps an `icmp eq ptr %next, null` exit, its trip count stays
-   unknown, and it is not vectorized. MIR's `Offset` wraps (`core::ptr`'s `offset` is
-   `with_addr(wrapping_add(..))`), so `inbounds` on every `Offset` would add UB. Two lemmas would
-   allow it where it is true:
-   - **Steps:** core gets an in-bounds step, say `ptr::add_in_bounds(p, n)`, whose contract
-     requires that `p` and `p + n * size_of::<T>()` both lie in one live allocation or one past its
-     end. The slice iterators use it, and `mir-llvm` recognizes it by path. The lemma: on every
-     execution that meets that contract, LLVM's `getelementptr inbounds T, ptr p, i64 n` gives the
-     same address as MIR's wrapping `Offset`, and no live allocation contains address 0, so the
-     result is non-null whenever `p` is.
-   - **Projections:** for every place projection (field or index) evaluated in a proved program,
-     the address stays within the base's allocation or one past its end. With that,
-     projections carry `inbounds` too.
+   projections and for `ptr::add`. In `bench/generic_dispatch.rs` the static loops use
+   `iter_mut()`, whose `next` calls `core::slice::patterns::split_first_mut`. That function makes
+   the rest of the slice with the MIR intrinsic `WithAddr(first, Add(Strict, Addr(first),
+   SizeOf(T)))`, which `mir-llvm` lowers as `ptrtoint`, `sub` and `getelementptr i8` without
+   `inbounds`, since `WithAddr` may move a pointer anywhere. The loop's exit tests the
+   `Option<&mut T>` niche, `icmp eq ptr %rest_start, null`, which LLVM cannot fold, so the trip
+   count stays unknown and nothing vectorizes. Marking just the `WithAddr` step of the four
+   `split_first_mut` instances `inbounds` removes those four null exits, the static loops
+   vectorize (154 `<4 x i64>` operations in `main`, from none), and the output is unchanged.
+   No new library function is needed. Each call's dominating check, `IterMut::next`'s
+   `len == 0`, discharges `split_first_mut`'s `requires { 1 ≤ length slice.old }`. The lemma
+   for the proof track: in a proved program, whenever `split_first_mut`'s precondition and the
+   `MutSlice` validity of its argument hold (`start` points to `len` elements of `T` in one live
+   allocation), `addr(first) + size_of::<T>()` lies in `first`'s allocation or one past its end.
+   So `getelementptr inbounds i8, ptr first, i64 size_of::<T>()` gives the same pointer as
+   `WithAddr`, with the same provenance. And since no live allocation contains address 0, it is
+   non-null. With that lemma, `mir-llvm` marks that one step `inbounds` by the function's path, as
+   it recognizes `relaxed_*`. `split_last_mut` and any other `with_addr` step in core need the
+   same lemma for their own preconditions. MIR's `Offset` wraps (`core::ptr`'s `offset` is
+   `with_addr(wrapping_add(..))`), so `inbounds` on every `Offset` or `WithAddr` would add UB.
+   Place projections (field or index, as `slice::Iter::next`'s `&items[index]`) need the second
+   lemma: for every projection evaluated in a proved program, the address stays within the
+   base's allocation or one past its end.
 **Release builds wrap, as Rust's do.** In a crate built with `--no-debug-assertions`, which
 `danger build --release` passes, the fork's elaborator
 (`compiler/elaborate/src/emit/arithmetic.rt`) emits the Rust dialect's checked `+`, `-` and `*`
@@ -550,12 +557,11 @@ measurable here.
 without it LLVM still leads rustc by a quarter. `word_frequency.rs` is where `noalias` pays, 132
 against 203 ms, through the hash map's `&mut self` methods.
 
-`generic_dispatch.rs` is the one benchmark where `rustc -O` leads. Its static phase, a generic
-`fold` over a slice iterator, takes about 295 ms under LLVM and 177 under rustc: rustc's
-`inbounds` on the iterator's pointer arithmetic lets LLVM drop a null test and vectorize, and MIR's
-`Offset` wraps, so emitting `inbounds` waits on the projections lemma ("Next"). With it, an
-experiment ran the phase in 200 to 240 ms. Rattle O3 also beats LLVM on it and on
-`word_frequency.rs`; why is not yet examined.
+`generic_dispatch.rs` is the one benchmark where `rustc -O` leads. Its static phase, generic
+loops over `iter_mut()`, takes about 295 ms under LLVM and 177 under rustc. rustc's `inbounds` on
+the iterator's pointer step lets LLVM drop a null test and vectorize. Here that step is a
+`WithAddr` in `split_first_mut`, so emitting `inbounds` there waits on its lemma ("Next"). Rattle
+O3 also beats LLVM on it and on `word_frequency.rs`; why is not yet examined.
 
 Compile times for collatz, measured once: `mir-llvm emit` 84 ms, `clang -O3` 1,071 ms, Rattle O3
 127 ms, Rattle dev 22 ms, `rustc -O` 183 ms for collatz. Binary sizes: LLVM 76 KB, Rattle O3
@@ -605,7 +611,7 @@ its own test, comparing `size_of` and tag placement for every type in std agains
 2. **Port the tool into the fork as `compiler/llvm`, in Rattle,** behind a `rattle llvm` step,
    keeping this Rust version as the oracle until they agree.
 3. **`bench/generic_dispatch.rs`,** where `rustc -O` leads by its static phase. It waits on the
-   projections lemma above.
+   `split_first_mut` lemma above.
 4. **The last two table shapes** (generic arguments and constants read from a runtime table) and a
    C-ABI `extern "C"` path.
 5. **`Relaxed` as rustc emits it** (`ldr`/`str` on AArch64, not `ldar`/`stlr`). A new MIR
