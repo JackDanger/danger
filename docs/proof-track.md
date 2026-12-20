@@ -155,9 +155,22 @@ mir-llvm lowers `relaxed_*` this way only once both theorems hold:
    races and ends in its postcondition. This is the existing adequacy theorem, restated over
    `Weak`.
 2. **Mapping.** Every execution that `aarch64.cat` allows for mir-llvm's output under the table
-   above is a run of `Weak`. `Relaxed.antt` proves the part that rules out reads-from cycles. The
-   open part is that such an execution keeps `Weak`'s view rules: coherence per location, and
-   the views fences join and publish.
+   above is a run of `Weak`. `Relaxed.antt` proves three parts of it from `aarch64.cat`'s facts:
+   - **No reads-from cycle.** Program order with reads-from is acyclic
+     (`ordering_loads_before_later_writes_forbids_every_reads_from_cycle`).
+   - **An execution order.** Any finite set of events under a decidable acyclic relation has a
+     duplicate-free list of them that puts every edge's source first
+     (`every_finite_acyclic_relation_has_a_linear_extension`), so each execution has an order that
+     extends program order and reads-from (`every_mapped_execution_has_an_execution_order`).
+   - **Views.** In C11's terms, `hb ; eco` is irreflexive, where `hb = (po ∪ sw)+` and
+     `sw = [F_rel]; po; rf; po; [F_acq]`
+     (`happens_before_never_meets_coherence_backwards`). This needs only coherence per location,
+     acyclic `ob`, external `rf`, `co` and `fr` inside `ob`, and the `bob` edges of `dmb ish` and
+     `dmb ishld`. It does not need `ldapr`.
+
+   The open part is that an execution with such an order and such views is a run of `Weak`. That
+   needs `Weak` itself written in AnTT, as Rattle's machine with the relaxed mode above. The fields
+   of `FencedExecution` and `Mapped` are read off `aarch64.cat` by hand, not derived from it.
 
 Core's `relaxed_load`, `relaxed_store` and `relaxed_fetch_*` come with that change: each calls its
 method with `Ordering::Relaxed` and promises only `relaxed_row`.

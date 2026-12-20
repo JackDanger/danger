@@ -661,7 +661,11 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    be inline assembly after the `monotonic` load, so LLVM cannot remove it. That LLVM keeps the
    assembly where it stands is the assembly's contract, not proved. Message passing through
    `fence release` and `fence acquire` (`dmb ish`, `dmb ishld`) keeps its order
-   (`fences_forbid_stale_message_passing`).
+   (`fences_forbid_stale_message_passing`). Each such execution also has an execution order that
+   extends program order and reads-from (`every_mapped_execution_has_an_execution_order`).
+   Through those fences it satisfies C11's coherence with views, `hb ; eco` irreflexive
+   (`happens_before_never_meets_coherence_backwards`). What remains open is `Weak` itself written
+   in AnTT, and the proof that these executions are its runs.
 
    herd7 7.56.3 checked each verdict on the tests in `proofs/litmus/`, built from source on the
    build host with `herd.exe -set-libdir herd/libdir -model aarch64.cat T.litmus`:
