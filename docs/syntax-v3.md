@@ -131,7 +131,7 @@ clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "tot
 | `proc`, `machine` | A set of threads. A machine is a proc that loops over one `receive` per state. |
 | `invariant`, `transition`, `property` | As v2. `leads_to` replaces `~>`, and `eventually always` is added. |
 | `fair weak A;`, `fair strong A;` | Fairness on a named action. |
-| `spec`, `refines`, `monitor`, `model`, `expect` | As v2. `model` may hold `constraint EXPR;`. Verdicts gain `race` and `leak`. |
+| `spec`, `refines`, `monitor`, `model`, `expect` | As v2. `model` may hold `constraint EXPR;`, which reads what an invariant reads and never a mailbox or a lock's owner, so both atomicity modes prune alike (`proofs/src/Stuttering.antt`, `constraints_agree`). Verdicts gain `race` and `leak`. |
 
 `#[model]` and `#[native]` keep an item in one build. `#[inductive]` on an `invariant` asks for the
 proof obligations of [proved invariants](#beyond-the-bounds). `#[total]` applies to a `proc`,

@@ -98,8 +98,8 @@ These are trusted, and each is named here so nobody mistakes it for proved:
     somewhere (`fairness_carries_over_when_enabling_persists`).
   - `model` constraints prune both modes alike under the same condition (`constraints_agree`).
     The compiler evaluates them in the invariants' view, which cannot name a mailbox or a lock's
-    owner. A constraint on a mailbox length, as in DESIGN's `mailbox_len` example, would break
-    this (`a_constraint_that_sees_a_mover_prunes_one_mode`).
+    owner, and DESIGN and syntax-v3 say a constraint may not. One that read a mailbox length
+    would break this (`a_constraint_that_sees_a_mover_prunes_one_mode`).
   - Assumed, not proved: that this map takes each fine step to a coarse step or a repeat. This is
     Lipton's lemma on states; `Reduction.antt` proves it on traces.
   - Today no property can name a mailbox or a lock's owner, and the checker must keep it so.

@@ -500,7 +500,7 @@ fairness strong(net.deliver);             // SF on one alternative of a choose
 model small for Paxos {
     const N_ACCEPTORS = 3;  const N_PROPOSERS = 2;  const MAX_BALLOT = 3;
     symmetric AcceptorId;
-    constraint mailbox_len <= 4;
+    constraint max_ballot_seen <= MAX_BALLOT;
     view |s| s.without(history_log);
     check agreement, progress;
 }
@@ -516,7 +516,10 @@ TLC's `.cfg` lives in the source.
   non-symmetric arrays — so the reduction is sound by construction rather than by the user's promise
   as in TLC. Symmetry is applied to safety checks only (§4.1).
 * **`constraint`** (TLC's CONSTRAINT / ACTION-CONSTRAINT) and `bound … assume` truncate the search.
-  They make every result *bounded*, and can hide liveness violations; results say so.
+  They make every result *bounded*, and can hide liveness violations; results say so. A constraint
+  reads what an invariant reads, and never a mailbox or a lock's owner: sends and unlocks change
+  those as left movers, so a constraint on them would prune the two atomicity modes differently
+  (`proofs/src/Stuttering.antt`, `constraints_agree` and `a_constraint_that_sees_a_mover_prunes_one_mode`).
 * **`view`** — the state abstraction used for fingerprints (TLC's VIEW), typically to drop
   history variables.
 * `danger check` refuses unbounded types in reachable state unless the model bounds them.
