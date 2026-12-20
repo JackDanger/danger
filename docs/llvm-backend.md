@@ -599,8 +599,18 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    projections lemma above.
 4. **The last two table shapes** (generic arguments and constants read from a runtime table) and a
    C-ABI `extern "C"` path.
-5. **Danger `relaxed`:** once MIR has it, emit `monotonic` on x86-64 and `acquire` on AArch64,
-   with the `llc` table above as a regression test.
+5. **`Relaxed` as rustc emits it** (`ldr`/`str` on AArch64, not `ldar`/`stlr`). A new MIR
+   ordering would change `compiler/backend`, and a side file naming atomics by position could not
+   be checked against the MIR, so a lowering change would silently weaken the wrong operation. The
+   design: core gains `#[inline]` `relaxed_load`, `relaxed_store` and `relaxed_fetch_*`, whose
+   bodies are today's acquire/release intrinsics, so MIR, its proofs and the back end are unchanged;
+   `mir-llvm` recognizes them by path and emits `monotonic`, except under `--verified`. It waits on
+   one change and one lemma for the proof track. The change: core's spec for `Relaxed` stops
+   promising acquire and release (today `atomic.rt` says every read acquires), since otherwise code
+   verified under that promise would race on AArch64, and Danger's checker would inherit the gap.
+   The lemma: LLVM's `monotonic` load, store and read-modify-write refine that new `Relaxed` spec
+   row, keeping coherence and atomicity and transferring no view. It is not that `monotonic`
+   refines MIR's `AcquireRelease`, which is false.
 6. **A layout test** that compares `size_of` and tag placement for every std type against
    `compiler/backend/abi/layout`.
 7. **Real AArch64 hardware** for timing. qemu gives correctness, not speed.
