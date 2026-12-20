@@ -25,7 +25,7 @@ for example in "$root"/examples/*.dg; do
         failures=$((failures + 1))
       fi
     done
-    found=$(timeout 1800 "$danger" check "$example" "${flags[@]}" 2>&1 | grep -E "^[A-Z][A-Z ]+(VIOLATED|FAILED|DEADLOCK|LEAK)" -m1)
+    found=$(timeout 1800 "$danger" check "$example" "${flags[@]}" 2>&1 | grep -E "^[A-Z][A-Z ]+(VIOLATED|FAILED|DEADLOCK|LEAK)|^OVERFLOW" -m1)
     if [ -n "$found" ]; then
       echo "$name [$variants]: compiled by ${accepted[*]}; danger check: $found"
     else

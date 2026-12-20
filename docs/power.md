@@ -12,32 +12,32 @@ Danger is more powerful than a language L when four things hold:
 2. **No guarantee lost.** Every property L checks at compile time, Danger checks too.
 3. **Strictly more.** Danger states and checks properties of concurrent programs that L cannot,
    and so refuses programs L accepts that are wrong by their own stated properties.
-4. **No speed lost.** Danger programs run as fast as the same program built by L.
+4. **No speed lost.** A Danger release binary runs as fast as the same program built by L.
 
 ## Against Rattle
 
 | Part | Holds? | Evidence |
 |---|---|---|
-| Conservative | Yes, for the grammar and the library | The fork adds only contextual words, each behind a parser test (`at_shared` and its kin), and the parser theorem (`//compiler/syntax:syntax_test`) is rechecked with every addition. `scripts/conservative.sh` compiles all seven Rattle library crates with upstream Rattle and with the fork and finds byte-identical MIR (6.5 MB). The back ends are byte-identical to upstream by rule ([rattle-fork.md](rattle-fork.md)). |
-| No guarantee lost | Yes | Danger inherits Rattle's front end, borrow checker, proofs and back-end theorem unchanged. |
-| Strictly more | Yes | See "The separation" below. Rattle has no processes, mailboxes, temporal properties, fairness or refinement, and runs `relaxed` as acquire/release. |
-| No speed lost | Yes | The Rattle back ends are Rattle's own. The LLVM back end adds a second route, not a replacement. |
+| Conservative | Yes for the library crates tested, in the default build mode | The fork adds only contextual words, each behind a parser test, and Rattle's parser theorem (parser equals grammar) is rechecked with every addition. That theorem does not say the new grammar accepts old programs unchanged, so `scripts/conservative.sh` checks it on a corpus: `core`, `os`, `access`, `heap`, `global`, `alloc` and `std`, compiled by upstream Rattle and by the fork, give byte-identical MIR after the compiler-version line. It does not yet cover `arena`, `bump`, the compiler's own crates, or `--no-debug-assertions`, where the fork deliberately differs: Rust-dialect `+ - *` wrap there, as `rustc -O`'s do, where upstream aborts. |
+| No guarantee lost | Yes, for what is shared | The back ends are byte-identical to upstream (the diff of `compiler/backend` is empty). The fork changes the front end (syntax, resolve, typeck, elaborate, MIR) only to add Danger's items, which resolve refuses until they are lowered, and for the release-wrap setting above, whose contracts are not yet rechecked ([llvm-backend.md](llvm-backend.md)). |
+| Strictly more | Yes | See "The separation". Rattle has threads, atomics and `#[total]`, which assumes fairness to prove termination, but no processes, mailboxes, temporal properties, refinement or model checking, and it runs `Relaxed` as acquire/release. |
+| No speed lost | Yes | The Rattle back ends are Rattle's own. The LLVM back end is a second route, faster than Rattle O3 on every benchmark in [llvm-backend.md](llvm-backend.md). |
 
 ## Against Rust
 
 | Part | Holds? | Evidence |
 |---|---|---|
-| Conservative | **No.** Only for the Rust dialect Rattle reads | A `.rs` file that avoids unwinding, `union`, `repr(packed)`, procedural macros, build scripts and `asm!` compiles unchanged. Programs that need those do not compile. Each gap is a row in the ledger in [syntax-v3.md](syntax-v3.md). |
-| No guarantee lost | Yes, with one soft spot Rattle names itself | Ownership, borrowing, lifetimes, `Send` and `Sync` are checked. Rattle's borrow checker follows each loan path by path, so it also accepts the conditional-return borrows rustc's NLL refuses (Rattle's GUIDE, "Borrow checking"). Rattle's threat model (`docs/THREAT_MODEL_DETAILS.md`) says some `Send`/`Sync` bounds are refused by a trusted test that reviews have broken before; a program's verdict link catches the rest. Overflow and bounds checks stay in every build, where Rust's release builds drop overflow checks. |
-| Strictly more | Yes | See "The separation". Rust can state none of the properties Danger checks, and offers no way to check `Relaxed` code. |
-| No speed lost | Yes where contention dominates; **not yet** for CPU-bound code | The MPMC queue built from `examples/mpmc_queue.dg` runs within 10% of `rustc -O` on all three native back ends (numbers in [README.md](../README.md)). On CPU-bound integer code, Danger's always-on overflow checks cost what `rustc -O` with overflow checks costs. Closing that gap without changing the meaning needs proofs that remove the checks ([llvm-backend.md](llvm-backend.md)). |
+| Conservative | **No.** Only for the Rust dialect Rattle reads | Programs that need unwinding, `union`, `repr(packed)`, `repr(C)` on enums, `static mut`, `asm!`, `core::arch`, `include_bytes!`, procedural macros or build scripts do not compile. Each is a row in the ledger in [syntax-v3.md](syntax-v3.md); unwinding is designed in [unwinding.md](unwinding.md). |
+| No guarantee lost | **Not in today's builds.** Yes once builds carry a verdict | Ownership, borrowing, lifetimes, `Send` and `Sync` are checked, and Rattle's borrow checker accepts conditional-return borrows rustc's NLL refuses (Rattle's GUIDE, "Borrow checking"). But Danger builds are unproved Rattle builds today, and Rattle's threat model (`docs/THREAT_MODEL_DETAILS.md`, "Safe code can corrupt memory in an unproved build") lists known type-checker holes through which safe code can make a borrow `'static`, pass any type as `Copy` or `Send`, or index without a bounds check. A verdict rules those out. rustc has open soundness holes of its own and no verdict to close them. Until Danger's builds carry verdicts, this row is a no. |
+| Strictly more | Yes | See "The separation". Rust can state none of these properties in the language. Its ecosystem has loom and Miri, which explore or check executions of test harnesses. Danger checks the program's own stated invariants, temporal properties and refinements over sequentially consistent executions, and refuses a program whose weak orderings could make that unsound. |
+| No speed lost | Mostly, through the LLVM release build | Release builds wrap on overflow as `rustc -O`'s do, and the LLVM path emits Rust's `noalias` (the price: `unsafe` code must obey Tree Borrows). The pinned numbers, and every benchmark still behind with its cause, are in [llvm-backend.md](llvm-backend.md). On AArch64, Rust's `Relaxed` costs an acquire load (`ldar` or `ldapr`) where rustc emits a plain `ldr`, because MIR does not carry `Relaxed` yet. That cost has not been measured on hardware. |
 
 ## The separation
 
 Every program below is compiled without complaint by `rustc -O`, by Rattle's compiler (as an
 unproved build, since none of them carries Rattle contracts) and by the LLVM back end, and every
-one breaks the property its file states. `danger check` finds each break and prints a replayable
-counterexample. `scripts/separation.sh` reruns the whole table.
+one breaks the property its file states. `danger check` finds each break and prints the trace
+that reaches it. `scripts/separation.sh` reruns the whole table.
 
 | Program | Bug variant | `danger check` finds |
 |---|---|---|
@@ -50,19 +50,22 @@ counterexample. `scripts/separation.sh` reruns the whole table.
 | peterson | `bug` | two processes in the critical section |
 | termination | `no_blacken`, `no_counters` | termination announced while work remains |
 | termination | `never_whiten` | a fair run that never detects termination |
+| termination | `unsigned_counter` | an overflow that a release build would wrap silently |
 
 ## The proofs behind the checker
 
-A "pass" from `danger check` is only as good as its checker. The facts it rests on, checked by
-AnTT in CI ([proofs/README.md](../proofs/README.md)):
+A "pass" from `danger check` is only as good as its checker. These are the facts it rests on,
+checked by AnTT in CI. [proofs/README.md](../proofs/README.md) states each one precisely.
 
-- **Reduction** (`Reduction.antt`): exploring whole `(R|N) L*` steps reaches every state that
-  fine interleavings reach.
-- **Commutation** (`Mailboxes.antt`, `Locks.antt`): sends and unlocks are left movers, which is
-  why they may join the step before them.
-- **Memory orderings** (`AcquireOrder.antt`, `LoadBuffering.antt`): on ARMv8, acquire loads rule
-  out every load-buffering cycle, so the AArch64 lowering of `relaxed` gives only executions the
-  checker explores. A stronger ordering only removes executions.
+- **Reduction** (`Reduction.antt`, `Finishing.antt`): every fine run that reaches a state is
+  matched by an interleaving of whole `(R|N) L*` steps that reaches the same state, once a coarse
+  trace that stops partway through a step is finished.
+- **Commutation** (`Mailboxes.antt`, `Locks.antt`, `World.antt`): sends and unlocks are left
+  movers over the product of channels and locks.
+- **Memory orderings** (`AcquireOrder.antt`, `LoadBuffering.antt`): from the ARMv8 model's
+  stated facts, acquire loads make program order plus reads-from acyclic, so there is no load
+  buffering. Store buffering is not ruled out by this; the checker refuses programs whose weak
+  orderings race. A stronger ordering only removes executions.
 - **Races** (`Races.antt`): the prototype's partial happens-before tracking reports every race
   the full relation has.
 
@@ -70,11 +73,14 @@ AnTT in CI ([proofs/README.md](../proofs/README.md)):
 
 These are trusted, and each is named here so nobody mistakes it for proved:
 
-- Coarse steps and states partway through a step, and the tie from the proved abstract events to
-  Danger's whole state (listed in [proofs/README.md](../proofs/README.md)). `danger test` runs
-  every expectation in both atomicity modes as a cross-check.
+- Liveness, refinement and `model` constraints over coarse steps. The reduction proofs cover
+  reachable states only. `danger test` runs every expectation in both atomicity modes as a
+  cross-check.
+- That sends always complete. The prototype's native network panics past 32 queued messages,
+  where the proofs assume a send never blocks.
 - That the prototype's step semantics is an instance of RC11, which its DRF-SC refusal relies
-  on.
-- The LLVM lowering (about 4,900 lines of Rust), LLVM, lld and the C runtime. They are tested
-  against Rattle's back ends and its MIR interpreter by `differential.sh`, not proved.
-- The explorer itself.
+  on, and that its happens-before clocks add no edge RC11 lacks.
+- The LLVM lowering (about 5,450 lines of Rust), LLVM, lld and the C runtime. `differential.sh`
+  tests them against Rattle's back ends and its MIR interpreter; they are not proved.
+- Both explorers: the prototype's, and the one being built from Rattle's interpreter
+  ([rattle-fork.md](rattle-fork.md), F3).
