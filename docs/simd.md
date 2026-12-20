@@ -275,3 +275,21 @@ against `rustc -O`, and a release build that got slower is a failure.
 `bench/simd_crc32.rs` is a slicing-by-16 table CRC-32, crc32fast's portable path, over 1 MiB 400
 times. `bench/simd_memchr.rs` is `iter().position` over 1 MiB, 1,000 times. Run them with
 `scripts/bench-quiet.sh bench/simd_*.rs`; a `core::arch` CRC-32 joins them with M1b.
+
+Medians of 11 quiet rounds on the performance cores, `x86-64-v3`, release builds, before any of
+this plan (the host's `~/dg` compiler and mir-llvm, 2026-12-20):
+
+| Kernel | Rattle O3 | LLVM | LLVM, no `noalias` | `rustc -O` |
+|---|---|---|---|---|
+| `simd_rebase` | **178.8 ms** | 2,996.3 ms | 2,980.6 ms | 179.9 ms |
+| `simd_crc32` (table) | **69.2 ms** | 84.5 ms | 84.3 ms | 142.0 ms |
+| `simd_memchr` (`position`) | 129.7 ms | 220.3 ms | 221.0 ms | **117.1 ms** |
+
+- **Rattle O3's loop vectorizer already takes `matchfinder_rebase`**, and matches `rustc -O`.
+  Nothing in this plan is needed for it on Rattle's back end.
+- **LLVM runs the rebase 17 times slower** than either. The loop stays scalar there; the slice
+  iterator's missing `nonnull` ([gzippy-port.md](gzippy-port.md)) is the known suspect. This is
+  the LLVM back end's largest gap measured on gzippy's kernels.
+- The table CRC-32 is where gzippy's decode spends without `pclmulqdq`; Rattle O3 leads both.
+- `position` is a loop with an early exit, which no compiler here vectorizes; `memchr` needs
+  explicit lanes, M1b's `memchr_sse2.rs`.
