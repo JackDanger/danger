@@ -183,26 +183,60 @@ mir-llvm lowers `relaxed_*` this way only once both theorems hold:
      execution with such an order and such views replays as a run of `Weak`. The fork's machine
      fence is the global `after_fence`, not C11's acquire and release fences, so the relaxed mode
      needs C11's fences beside it.
-   - **Without `Weak`.** Lower loads to `ldapr` or `ldar`, stores to `stlr`, and read-modify-writes
-     to `acq_rel` (`swpal`, `ldaddal`, `casal`), so that the machine's `acquire_release` step is
-     what runs. For loads and stores this is proved: every `aarch64.cat`-consistent execution, with
-     decidable `po` and `rf`, has an execution order in which each step is legal on the machine
-     ([`proofs/src/Replay.antt`](../proofs/src/Replay.antt),
-     `every_ra_execution_replays_on_the_machine`). The machine's views (`learn`, `record_access`)
-     only hold accesses that happen before the thread's next step. So a read passes only unseen
-     messages (`message_at_age`) and a write goes after every write its thread has seen
-     (`insert_message`), from irreflexive `hb ; fr` and `hb ; co` with `hb = (po ∪ rf)+`. That needs
-     coherence per location, `rfe`, `coe` and `fre` in an acyclic `ob`, `[A|Q]; po` and `po; [L]`,
-     each with a herd7 test. `MP2W+stlr+ldaprs` is the positive control: the machine forbids exactly
-     the outcomes herd7 forbids (`the_machine_forbids_exactly_what_herd_forbids_after_stlr`).
-     A read-modify-write's write must release: after a plain `str`, herd7 shows stale data behind
-     a flag set by `swpa` or `ldadda` (`MP+str-swpa+ldaprs`, `MP+str-ldadda+ldaprs`), and never
-     behind `swpal` or `ldaddal`. Open: the replay with read-modify-writes, fences and plain
-     accesses. An `acq_rel` read-modify-write is two `aarch64.cat` events but one machine step, and
-     `ob` over the merged event can have a cycle that the two events do not have. So the lemma needs
-     the read and write split, with the machine's `is_update` rule. `dmb ish` gives the machine's
-     global fence (`after_fence`) its orderings in `SB+dmb.ishs` and `IRIW+dmb.ishs`, but no
-     replay covers fences yet. This form costs `stlr` wherever `str` would do.
+   - **Without `Weak`.** Lower `Relaxed` as acquire/release, so that the machine's
+     `acquire_release` step and its global fence are what run:
+
+     | Relaxed | LLVM | AArch64 |
+     |---|---|---|
+     | load | `acquire` | `ldapr` with RCpc, else `ldar` |
+     | store | `release` | `stlr` |
+     | `swap`, `fetch_add` | `acq_rel` | LSE `swpal`, `ldaddal` |
+     | `compare_exchange` | `acq_rel` | LSE `casal` |
+     | fence | `seq_cst` | `dmb ish` |
+
+     [`proofs/src/Replay.antt`](../proofs/src/Replay.antt) proves this refines today's machine.
+     It covers loads, stores, read-modify-writes, fences and plain `ldr`/`str`.
+     `every_ra_execution_replays_on_the_machine` takes an execution that keeps the `RaExecution`
+     facts, with the order relation decidable and acyclic. That relation is `po`, `rf` and `ob`
+     between fences. The execution then has an order in which every step is legal on the machine:
+     - a read's message was written earlier;
+     - a read passes only messages its thread hasn't seen (`message_at_age`);
+     - a write goes after every write its thread has seen (`insert_message`);
+     - no write lands between an update and the message it read (`is_update`).
+
+     A plain access that would pass a seen write instead fails `record_access`'s race check. That
+     is the machine's fault, not a stuck step. Seen writes are never passed for two reasons. The
+     machine's view (`learn`, `record_access`, `after_fence`) holds only accesses that happen
+     before the step through `po` and reads-from between atomics. Or it holds accesses that reach
+     a fence that some later fence follows in the order. In the second case passing one would give
+     `ob` from the later fence back to the earlier.
+
+     Each access has a read port and a write port in `ob`, so a read-modify-write is one machine
+     access but two `aarch64.cat` events. The facts are each tested by herd7 in
+     `proofs/litmus/check.sh`:
+     - coherence per location;
+     - `rfe`, `coe` and `fre` in an acyclic `ob`;
+     - `[A|Q]; po` from atomic reads, and `po; [L]` into atomic writes;
+     - the read-to-write order inside an `acq_rel` update;
+     - atomicity (`2RMW+ldaddals`);
+     - `dmb ish` on both sides (`SB+dmb.ishs`, `LB+dmb.ishs`, `MP+dmb.ishs`, `2+2W+dmb.ishs`).
+
+     The order relation is acyclic whenever reads-from joins atomic accesses only
+     (`the_execution_order_has_no_cycle_when_reads_from_is_atomic`). The machine replays in
+     `proofs/src/Views.antt` check the shapes against herd7:
+     - `MP2W+stlr+ldaprs`: the machine allows exactly herd7's four states;
+     - store buffering across `dmb ish` is forbidden, and allowed without it;
+     - `W+dmb.ish+dmb.ish-ldapr` (Sometimes): a fence that runs later may still miss a write.
+
+     An update's write must release: after a plain `str`, a flag set by `swpa` or `ldadda` shows
+     stale data (`MP+str-swpa+ldaprs`, `MP+str-ldadda+ldaprs`), and `swpal` and `ldaddal` never do.
+
+     Open: an execution where a plain `ldr` reads from another thread. There `po ∪ rf` can have a
+     cycle, as in plain load buffering (`LB`, Sometimes), and no machine run takes that execution.
+     The remaining lemma is program-level: if `po ∪ rf ∪ ob`-between-fences has a cycle, some
+     machine run of the same program reaches a race first. With that lemma, a program whose
+     machine runs never race has only acyclic executions on AArch64. This form costs `stlr`
+     wherever `str` would do.
 
 Core's `relaxed_load`, `relaxed_store` and `relaxed_fetch_*` come with that change: each calls its
 method with `Ordering::Relaxed` and promises only `relaxed_row`.
