@@ -108,10 +108,12 @@ work on unsigned lanes, since MIR's `Shr` on a signed lane is arithmetic.
 | `_mm_slli_epi16/32/64`, `_mm_srli_epi16/32/64` | With `n = imm & 0xff`: zero when `n` is at least the lane width, else `simd_shl` or `simd_shr` of `uK` lanes by `n`, since MIR's wrapping shift reduces the count where x86 clears |
 | `_mm_extract_epi32` | `GetLane` of `u32x4` at `imm & 3` |
 | `_mm_clmulepi64_si128` | `carryless_mul` at `u128` of lane `imm & 1` of `a` and lane `(imm >> 4) & 1` of `b`, zero-extended, as a `u64x2` of the low and high halves. `#[inline]`, not `always`, until M2 |
-| `_mm256_shuffle_epi8`, `_mm256_slli_si256`, `_mm256_srli_si256` | The same per 16-byte half, which needs a swizzle in blocks of 16: `compiler/lower` emits only `Swizzle(None, …)` today, so M1b adds `simd_swizzle_blocks`, a `Lang.antt` row giving `Swizzle(Some(16), …)`. Its indices are `(lane_indices & 15) ∓ n`, since a blocked swizzle indexes within its block |
-| `_mm256_permute4x64_epi64`, `_mm256_extracti128_si256`, `_mm256_castsi256_si128`, `_mm_packus_epi16` | `Shuffle` with the indices the immediate gives; `Shuffle` of the low or high half; `transmute` of the low half; a `simd_select` clamp to 0..255 then `simd_truncating_cast` |
+| `_mm256_shuffle_epi8`, `_mm256_madd_epi16`, `_mm256_maddubs_epi16`, `_mm256_sad_epu8`, `_mm256_packus_epi16` | The 128-bit body on each 16-byte half. A `simd_swizzle_blocks` intrinsic giving `Swizzle(Some(16), …)` would let O3 select one `vpshufb`; add it when `--notes` shows the halves cost time |
+| `_mm256_permute4x64_epi64`, `_mm256_permutevar8x32_epi32`, `_mm256_extracti128_si256`, `_mm256_castsi256_si128` | `simd_swizzle` by the indices the immediate gives, or by `b & 7`; the half at `imm & 1`; the low half |
+| `_mm_unpacklo_epi8`, `_mm_unpackhi_epi8`, `_mm_alignr_epi8`, the byte shifts | One `simd_swizzle` of the 32 bytes of both operands, whose indices past the table give 0 |
+| `_mm_sad_epu8`, `_mm_madd_epi16`, `_mm_maddubs_epi16`, `_mm256_mulhi_epu16`, packing, `_pdep_u64`, `_pext_u64` | A loop over the lanes' array: no single vector operation says it |
 | `_mm256_i32gather_epi32` | `Gather`. O3 declines it, so a caller that inlines it runs on the baseline generator |
-| `_mm_prefetch` | MIR's `Prefetch` |
+| `_mm_prefetch` | Nothing: it changes no value, and MIR has no prefetch. Only the LLVM back end can keep the hint |
 | `_mm256_zeroupper` | Nothing: O3 already places `vzeroupper` itself |
 | `_mm256_clmulepi64_epi128` (`vpclmulqdq`) | Two `_mm_clmulepi64_si128` bodies, one per half |
 
@@ -119,6 +121,11 @@ The safe intrinsics need no contract: a body is total lane arithmetic. The loads
 the contracts in the table. Each body is also proved equal to the x86 model's semantics of its
 instruction (`x86-model/x86/antt/X86/Insn/Simd/`): that is M1c, and it is what makes mir-llvm's
 rows below rest on a proof instead of a test.
+
+The bodies are written: `core/src/arch/x86_64.rt` on the fork's `wip/simd`. Rust passes an
+immediate as a constant generic (`_mm_clmulepi64_si128::<0x00>(a, b)`), and the declarations take a
+trailing `i32`, so a Rust caller's source does not compile against them yet; the signatures need
+`const IMM8: i32` parameters, which the Rust-reach agent owns.
 
 ### Detection and `cfg(target_feature)`
 
