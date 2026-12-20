@@ -198,12 +198,23 @@ build. The programs are in the fork's `compiler/interpreter/explore/`. Every run
 Every counterexample's replay is checked: none printed `REPLAY NOT FAITHFUL`. `--replay` with
 buggy Peterson's vector reports its invariant, and an out-of-range vector `REPLAY DIVERGED`.
 
-**Emitted Danger examples.** Of the bugs native code can show (see Gaps), `termination
-unsigned_counter` fails in 464 states and 11 s with two preemptions: a debug-build overflow, after
-about 83,000 statements a state, most of them the runtime's. `epoch_reclamation`'s variants
-expand about 340 states a second at 3,300 statements a state, but each waiting snapshot holds
+**Emitted Danger examples.** Of the bugs native code can show (see Gaps), with two preemptions,
+`--opaque heap,global,alloc,std::sync::arc` and `--waiting 1024`, on the bootstrapped compiler:
+
+| Example | Verdict | States | Time |
+|---|---|---|---|
+| `termination unsigned_counter` | FAIL (debug-build overflow) | 464 | 11 s |
+| `epoch_reclamation load_before_pin` | FAIL (`assert!(value != POISON)`) | 71,196 | 499 s |
+| `epoch_reclamation skip_stale` | FAIL (the same) | 70,868 | 501 s |
+| `epoch_reclamation lag_one` | not found in 600 s | 77,124+ | |
+
+Both epoch counterexamples are 45 picks and replay faithfully. An emitted epoch state runs about
+4,700 statements, most of them the runtime's mailboxes, gates and allocator, so these go at about
+140 states a second against Peterson's 5,000. Memory peaks at 4.5 GB: each waiting snapshot holds
 about 700 KB, since every step writes dozens of 512-byte chunks and a byte is 16 bytes with its
-provenance: with the default `--waiting` they reach the 6 GB limit in about 8,000 states.
+provenance, and beyond the snapshots each state costs about 125 KB that is not yet explained; the
+hash caches are capped and hold no bytes. With the default `--waiting` these runs reach the 6 GB
+limit in about 8,000 states.
 Paxos was not tried: the prototype needs 4.7 million model states, and each native state costs
 the runtime's states too.
 
@@ -252,6 +263,8 @@ threads, `Mutex` and `Condvar` futexes) and the prototype the model's. `peterson
   native to fail.
 - The interpreter's `theorem_test` does not cover the explorer.
 - A snapshot's bytes cost 16 bytes each with their provenance, so a program whose steps write
-  much memory, such as emitted `epoch_reclamation`, needs a smaller `--waiting`.
+  much memory, such as emitted `epoch_reclamation`, needs a smaller `--waiting`, and about 125 KB
+  a state there is unaccounted for.
+- `epoch_reclamation lag_one` was not found within 600 s.
 - Spurious futex wakes and weak compare-exchange failures are not explored, and a use of a freed
   heap object is not a fault; every verdict says so.
