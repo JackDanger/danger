@@ -20,6 +20,14 @@ earlier run.
 | `src/Relations.antt` | Finite relations and a cycle search. A cycle among n events has at most n edges, so n steps of search decide it. `search_finds_a_triangle` and `search_passes_a_chain` check that the search answers both ways. |
 | `src/LoadBuffering.antt` | The load-buffering test under the ARMv8 axiomatic model (Pulte et al., POPL 2018). The model keeps only the parts of observed-before that these executions exercise: external reads-from, coherence and from-reads, dependencies to writes, and barrier order after acquire loads and before release stores. |
 
+| `src/Mailboxes.antt` | A send by one process commutes with a receive by another from a non-empty channel, and sends by two different senders commute (`a_send_commutes_with_a_receive`, `sends_from_two_senders_commute`). With one inbox per receiver instead of one channel per sender and receiver pair, two senders' order is observable (`with_one_queue_…`), so per-pair FIFO is what makes sends left movers. |
+| `src/Locks.antt` | A held lock cannot be acquired or released by another process, and steps on two different locks commute. |
+| `src/Reduction.antt` | Lipton reduction for the checker's coarse steps. `reduction`: if every event marked as a left mover commutes back over any other process's event, then every run of a grounded trace (each left mover comes after some earlier event of its process) is also a run of `coarsen t`, which ends in the same state, and `coarsen t` is coarse (each left mover directly follows an event of its own process). So every state a fine interleaving reaches is reached by an interleaving of whole `(R\|N) L*` steps. |
+
+**What `Reduction.antt` does not yet cover:**
+- A coarse trace may stop partway through a step, after some of its left movers. The checker only visits states at step boundaries. Closing this needs the fact that a step's remaining left movers are always enabled (sends and unlocks never block), so the step can be finished. Until then, invariants are checked on step-boundary states, and `danger test` runs `--fine` as the cross-check.
+- The tie from these abstract events to Danger's step semantics. That events Danger marks as left movers (sends, unlocks) satisfy `LeftMover` is shown for the channel and lock state components separately, by `Mailboxes.antt` and `Locks.antt`, not for the product state.
+
 **Why one candidate execution settles each verdict:** in the load-buffering test each read
 returns 1, and exactly one write of 1 exists to each location. That fixes reads-from, and each
 location's coherence order is its initial write followed by the one store. So the outcome is
