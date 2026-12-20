@@ -569,6 +569,19 @@ lets LLVM drop a null test and vectorize. Here that step is a `WithAddr` in `spl
 emitting `inbounds` there waits on its lemma ("Next"). Rattle O3 also beats LLVM on it and on
 `word_frequency.rs`; why is not yet examined.
 
+Two whole-program choices, measured the same quiet way against the LLVM release build (medians
+of 11):
+
+- **Full LTO stays off.** `opt -passes='lto-pre-link<O3>,lto<O3>'` and `llc -O3`, in place of
+  `clang -O3`, ran `alias_kernel.rs` in 294 against 308 ms and `word_frequency.rs` in 128 against
+  131, but `generic_dispatch.rs` in 416 against 405, and the rest level. Release speed is never
+  traded between programs, so `compile.sh` keeps `clang -O3`. `mir-llvm` already emits one module
+  with internal linkage, so the O3 pipeline sees the whole program either way.
+- **`runtime.c` moves memory a word at a time.** `memcpy`, `memmove`, `memset`, `memcmp` and
+  `bcmp` take eight bytes per step through unaligned `may_alias` loads, and `memcmp` orders the
+  first differing word by byte-swapping it. `word_frequency.rs` ran in 124 against 131 ms, and no
+  other benchmark changed beyond noise.
+
 Compile times for collatz, measured once: `mir-llvm emit` 84 ms, `clang -O3` 1,071 ms, Rattle O3
 127 ms, Rattle dev 22 ms, `rustc -O` 183 ms for collatz. Binary sizes: LLVM 76 KB, Rattle O3
 185 KB, rustc 4.5 MB (std linked statically, unstripped).
