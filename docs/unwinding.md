@@ -997,6 +997,58 @@ and the `sort_by` and `retain` programs of U6 now print what `rustc` prints.
 [rattle-fork.md](rattle-fork.md) and "Against Rust" in [power.md](power.md) state the new
 standing.
 
+## Where U4 to U10 stand
+
+U4 to U10 are written on the fork's branch `wip/unwind`, off `fork/danger`. Nothing on it
+has been built, run or proved: per [AGENTS.md](../AGENTS.md), "Write first, build later", the
+integration build reports its errors, and none of the *Done when* tests below has run yet.
+`proofs/src/Unwind.antt` and `proofs/src/Poison.antt` are on this repo's `main`, and
+`proofs/check.sh` has not checked them yet.
+
+**Where the code departs from the plan above:**
+
+- **The check is written in the elaborator's draft** (`compiler/elaborate/src/drops/unwind.rt`),
+  not in `compiler/lower`, so the typed body has the check and lowering is unchanged. When the
+  result needs a drop, the call writes into a temporary that is moved into the destination after
+  the `Cond`. The tail ends `Call(_, resume, []); Unreachable`.
+- **Some calls have no check yet:** calls under an opening, calls inside a scope with a `finally`,
+  calls in coroutines, calls in derived bodies, and the elaborator's own drop calls. Each passes
+  the panic on and leaks what its frame holds. That is safe, because a linear value is still a
+  barrier. The `Replace` tail is not written yet, so an assignment whose old value's drop panics
+  is wrong until it is.
+- **The per-call linear sets come from the driver,** in `compiler/driver/src/unwind_facts/sites.rt`,
+  which runs its own may-be-full pass over the typed body, after `Barriers.antt`. `borrowck`'s
+  `moves.rt` is unchanged. If it cannot key a body's MIR calls to the statements that wrote them,
+  the whole function stays a barrier.
+- **Facts gained four line kinds** in `OUTPUT.unwind`:
+  - `calls ID N`: the function has N MIR calls, in the walk order of "Where barriers come from".
+  - `site ID K`: call K is a barrier.
+  - `site ID K params I,J`: call K is a barrier where type parameter I or J is linear.
+  - `drop TYPEID always|never|params I,J`: whether a type's values can be dropped.
+
+  `mir-llvm` and the interpreter treat a function as a barrier when their own call count differs
+  from N, or when a type has no `drop` line. So the facts still fail closed.
+- **`mir-llvm erase UNWIND_MIR ABORT_MIR`** compares the two files (`tests/unwind/erase.sh`). It
+  takes any unread variable that is only ever set to a constant as a flag. The library's
+  whole-function panic twins are expected to differ.
+- **`#[unwinds]` is checked in the driver** (`compiler/driver/src/unwinds_goal.rt`), not by a
+  goal in `compiler/proving`. A mark is accepted only when no call that may unwind follows a
+  possible break of a guarded value, on any path. That covers `Helpers.antt`'s case and refuses
+  every repair guard. A mark clears a function's `unsafe` reasons. It never clears a linear site,
+  a coroutine or `extern "C"`.
+- **`danger test` defers an unwind file's expectations,** and `scripts/fork-model.sh` judges
+  them, because the prototype cannot explore a caught panic.
+
+**Not written yet:**
+
+| Milestone | Missing |
+|---|---|
+| U4 | The `Replace` tail and checks after the elaborator's own drops |
+| U6 | Running `main` under `attempt`, so an uncaught panic exits 132 where `rustc` exits 101. Rattle's own `join` re-raising. The dialect `Condvar`'s poisoning. `LazyLock` and `OnceLock` stay barriers. `Mutex<dyn Trait>` has no unwind form. |
+| U8 | `tests/ll_identity.sh` is not wired into CI, and no bench run has measured the gate |
+| U9 | `panicked(..)` in the fork's explorer and Danger's lowering. The explorer matches a tail's left movers by name. |
+| U10 | The hidden `Drop` witness, `#[unwinds]` on `retain` and `sort_by`, the full footprint goal in `compiler/proving`, and the helper-return goal (the `guarded-pointer` rule stands in for it) |
+
 ## Open questions, by risk
 
 1. **How much of the library a proof can clear.** Every proof of the library took a panic as the
