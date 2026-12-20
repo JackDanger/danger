@@ -7,3 +7,7 @@
     the outside fact checked by running the tool, and the consequence proved.
 - **Every example states its expected verdicts in `expect` lines.** `scripts/verify.sh` checks
   them in both atomicity modes.
+- **A release binary's run-time speed is never traded away** (per Jack, 2026-12-20). Compromise a
+  little on anything else, including compile-time and proof guarantees, before a release build
+  runs slower than `rustc -O` on the same program. Keep every guarantee that costs the release
+  binary nothing.
