@@ -8,6 +8,7 @@ use std::time::Instant;
 pub const DEFAULT_BUILD_HOST: &str = r#"ssh -o BatchMode=yes diligence "pct exec 222 -- su - builder -c 'bash -s'""#;
 
 const BUILD_SCRIPT: &str = include_str!("../../../scripts/rattle-build.sh");
+const VERDICT_SCRIPT: &str = include_str!("../../../scripts/rattle-verdict.sh");
 const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,13 +74,27 @@ pub struct Build<'a> {
     pub release: bool,
     /// The processor the code may assume, or the back end's default.
     pub target_cpu: Option<&'a str>,
+    /// Rattle proves the program safe before the build, and a failed proof fails it.
+    pub verdict: bool,
     pub output: &'a Path,
+}
+
+/// A release build with Rattle's own back end, whose executable is the one the verdict compiles,
+/// carries a verdict unless `--unproved` says otherwise.
+pub fn verdict_by_default(backend: Backend, release: bool) -> bool {
+    release && matches!(backend, Backend::Rattle | Backend::RattleO3)
 }
 
 impl Build<'_> {
     pub fn run(&self) -> Result<(), String> {
         if self.target == Target::Aarch64 && self.backend != Backend::Llvm {
             return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", self.backend.name()));
+        }
+        if self.verdict && !matches!(self.backend, Backend::Rattle | Backend::RattleO3) {
+            return Err(format!(
+                "the {} back end gives no verdict: a verdict compiles the MIR it proved with Rattle's own back end, so --verdict needs rattle or rattle-o3",
+                self.backend.name()
+            ));
         }
         if let Some(dir) = self.output.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -94,10 +109,12 @@ impl Build<'_> {
     }
 
     fn describe(&self) -> String {
-        match self.target {
-            Target::X86_64 => self.backend.name().to_string(),
-            Target::Aarch64 => format!("{} aarch64", self.backend.name()),
-        }
+        let target = match self.target {
+            Target::X86_64 => "",
+            Target::Aarch64 => " aarch64",
+        };
+        let proof = if self.verdict { " with a verdict" } else { "" };
+        format!("{}{target}{proof}", self.backend.name())
     }
 
     fn rustc(&self) -> Result<(), String> {
@@ -134,16 +151,27 @@ impl Build<'_> {
             Some(cpu) => return Err(format!("no target CPU {cpu}")),
             None => String::new(),
         };
-        let dir = format!("\"$HOME/dg/build/{}-{}-{}{}\"", self.crate_name, self.backend.name(), self.target.name(), release.replace(" --", "-"));
-        let script = format!(
-            "set -euo pipefail\nmkdir -p {dir}\ncat > {dir}/rattle-build.sh <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
-             cat > {dir}/{name}.rs <<'{END_OF_TEXT}'\n{program}{END_OF_TEXT}\n\
-             bash {dir}/rattle-build.sh --backend {backend} --target {target}{release}{cpu}{features} {dir}/{name}.rs {dir}/{name} >&2\n\
-             cat {dir}/{name}\n",
-            name = self.crate_name,
-            backend = self.backend.name(),
-            target = self.target.name(),
+        let proof = if self.verdict { "-verdict" } else { "" };
+        let name = self.crate_name;
+        let build_dir = format!("$HOME/dg/build/{name}-{}-{}{}{proof}.XXXXXX", self.backend.name(), self.target.name(), release.replace(" --", "-"));
+        let mut script = format!(
+            "set -euo pipefail\nmkdir -p \"$HOME/dg/build\"\ndir=$(mktemp -d \"{build_dir}\")\n\
+             trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
+             cat > \"$dir/rattle-build.sh\" <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
+             cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n\
+             cat > \"$dir/{name}.rs\" <<'{END_OF_TEXT}'\n{program}{END_OF_TEXT}\n"
         );
+        let level = if self.backend == Backend::RattleO3 { " -O3" } else { "" };
+        script += &if self.verdict {
+            format!("bash \"$dir/rattle-verdict.sh\"{level}{release}{features} \"$dir/{name}.rs\" \"$dir/{name}\" >&2\n")
+        } else {
+            format!(
+                "bash \"$dir/rattle-build.sh\" --backend {backend} --target {target}{release}{cpu}{features} \"$dir/{name}.rs\" \"$dir/{name}\" >&2\n",
+                backend = self.backend.name(),
+                target = self.target.name(),
+            )
+        };
+        script += &format!("cat \"$dir/{name}\"\n");
         let host = std::env::var("DANGER_BUILD_HOST").unwrap_or_else(|_| DEFAULT_BUILD_HOST.to_string());
         let mut shell = Command::new("sh")
             .arg("-c")

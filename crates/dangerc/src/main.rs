@@ -30,10 +30,11 @@ const USAGE: &str = "usage:
       Check every `expect` in the file in both atomicity modes, and each spec that states
       properties of its own. --quick skips expectations marked #[slow].
   danger run <file.dg> [--variant NAME]... [--backend NAME] [--target NAME] [--release]
+             [--verdict | --unproved]
       Build the native program (real threads, real atomics, aux code erased) and run it. An
       AArch64 build runs under qemu-aarch64.
   danger build <file.dg> [--variant NAME]... [--backend NAME] [--target NAME] [--release]
-               [--target-cpu NAME] [--output PATH]
+               [--verdict | --unproved] [--target-cpu NAME] [--output PATH]
       Build the native program and print the executable's path. An integer overflow panics, unless
       --release makes it wrap, as Rust's release builds do. `danger check` reports an overflow
       either way. --target-cpu picks the instructions rustc and llvm may use, such as x86-64-v3 or
@@ -47,6 +48,12 @@ const USAGE: &str = "usage:
       the bash script on its standard input there, default:
         {build_host}
       scripts/rattle-build.sh --help lists the paths it uses on that host.
+      --verdict has Rattle prove the program safe on the build host, against the proved standard
+      library that scripts/rattle-proof-kit.sh pins there, and fails the build if the proof fails;
+      the executable is the one the verdict compiles, so it needs rattle or rattle-o3. A --release
+      build on either has a verdict unless --unproved is given. A verdict build links the library
+      proved with debug assertions, so the program's own + - * wrap in release but the library's
+      arithmetic, such as an integer sum, still panics on overflow, which Rust's rule also allows.
   danger emit <file.dg> [--variant NAME]... [--model NAME]
       Write the generated Rust for both builds and print where it went.";
 
@@ -66,6 +73,7 @@ struct Invocation {
     target: Target,
     release: bool,
     target_cpu: Option<String>,
+    verdict: Option<bool>,
     output: Option<PathBuf>,
     passthrough: Vec<String>,
 }
@@ -89,6 +97,7 @@ fn parse_args() -> Result<Invocation, String> {
         target: Target::X86_64,
         release: false,
         target_cpu: None,
+        verdict: None,
         output: None,
         passthrough: Vec::new(),
     };
@@ -102,6 +111,8 @@ fn parse_args() -> Result<Invocation, String> {
             "--backend" => invocation.backend = Backend::parse(&args.next().ok_or("--backend takes a name")?)?,
             "--target" => invocation.target = Target::parse(&args.next().ok_or("--target takes a name")?)?,
             "--release" => invocation.release = true,
+            "--verdict" => invocation.verdict = Some(true),
+            "--unproved" => invocation.verdict = Some(false),
             "--target-cpu" => invocation.target_cpu = Some(args.next().ok_or("--target-cpu takes a name")?),
             "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
             "--" => invocation.passthrough.extend(args.by_ref()),
@@ -207,6 +218,7 @@ impl Source {
             target: invocation.target,
             release: invocation.release,
             target_cpu: invocation.target_cpu.as_deref(),
+            verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(invocation.backend, invocation.release)),
             output: &output,
         }
         .run()?;

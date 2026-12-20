@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage="usage: rattle-proof-kit.sh [--program BAZEL_TARGET]
+
+Runs on the build host, as \`DANGER_BUILD_HOST\`'s shell reads it:
+  ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\" < scripts/rattle-proof-kit.sh
+
+Copies what proving a single-file Danger program needs out of the fork checkout, once Bazel has
+proved its standard library there with the checkout's compiler: that compiler, each library
+crate's interfaces, bodies, contracts and theorem, the two checked logics with their hashes, and
+the logic's sources. The kit goes to ~/dg/proofs/<hash of every file in it>, read-only, and
+\`current\` there links to it. \`rattle-verdict.sh\` reads the kit, so later edits and rebuilds in
+the shared checkout can't mix two builds into one verdict.
+
+The logic's libraries, in the order every step gives them, are read from Bazel's own command lines
+for a proved program, --program (default //tests/first_programs/word_frequency), which must name
+the libraries of the hash lists, in their order, and use no option that rattle-verdict.sh doesn't.
+Before it links \`current\`, the kit has to prove a trivial program safe and refuse a read out of
+bounds, so a compiler that Bazel's library proofs don't match, or proving that silently stopped,
+leaves \`current\` as it was.
+  RATTLE_SOURCES      the fork's rattle/ directory (default ~/rattle/rattle)
+  RATTLE_PROOFS_ROOT  where kits are kept (default ~/dg/proofs)"
+
+program=//tests/first_programs/word_frequency:word_frequency
+while [ $# -gt 0 ]; do
+  case $1 in
+    --program) program=$2; shift 2 ;;
+    -h|--help) echo "$usage"; exit 0 ;;
+    *) echo "$usage" >&2; exit 2 ;;
+  esac
+done
+
+sources=${RATTLE_SOURCES:-$HOME/rattle/rattle}
+root=${RATTLE_PROOFS_ROOT:-$HOME/dg/proofs}
+bin=$(readlink -f "$sources/bazel-bin")
+execroot=$(readlink -f "$sources/bazel-$(basename "$sources")")
+crates=(core os access global alloc heap std)
+crate_files=(rti rtc rtb contracts contracts.below contracts.records contracts.layouts theorem)
+
+mkdir -p "$root"
+staging=$(mktemp -d "$root/.staging.XXXXXX")
+trap 'chmod -R u+w "$staging" 2> /dev/null; find "$staging" -type f -delete 2> /dev/null; find "$staging" -depth -type d -empty -delete 2> /dev/null' EXIT
+mkdir -p "$staging/library" "$staging/bazel" "$staging/src"
+
+timeout 600 env -C "$sources" "$HOME/bin/bazel" aquery --curses=no --noshow_progress --output=text \
+  "mnemonic(\"RattleTheorem|RattleVerdict\", $program)" 2> /dev/null > "$staging/aquery.txt"
+python3 -I - "$staging" "$bin/bazel" "$staging/aquery.txt" <<'EOF'
+import re, shlex, sys
+staging, hashes, query = sys.argv[1:]
+known = {
+    "Theorem": {"--crate-name", "--output", "--threads", "--logic-hashes", "--logic", "--checked-logic",
+                "--interface", "--codegen-interface", "--contracts", "--untracked"},
+    "Verdict": {"--crate-name", "--output", "--threads", "--logic-hashes", "--logic", "--checked-logic",
+                "--no-fallback", "--bodies"},
+}
+lists = {"Theorem": ("logic.list", "logic.hashes"), "Verdict": ("linux_logic.list", "linux_logic.hashes")}
+seen = set()
+for m in re.finditer(r"Mnemonic: Rattle(\w+).*?Command Line: \(exec (.*?)\)\n", open(query).read(), re.S):
+    step, words = m.group(1), shlex.split(m.group(2).replace("\\\n", " "))
+    unknown = {w for w in words if w.startswith("--")} - known[step]
+    if unknown:
+        sys.exit(f"Bazel's {step.lower()} step now passes {sorted(unknown)}, which rattle-verdict.sh doesn't")
+    roots = [words[i + 1] for i, w in enumerate(words) if w == "--logic"]
+    listed, hashed = lists[step]
+    names = [line.split()[0] for line in open(f"{hashes}/{hashed}") if line.strip()]
+    if [root.split("=")[0] for root in roots] != names:
+        sys.exit(f"the {step.lower()} step's --logic libraries differ from {hashed}")
+    open(f"{staging}/{listed}", "w").writelines(root + "\n" for root in roots)
+    seen.add(step)
+if seen != set(known):
+    sys.exit("no theorem and verdict command lines for the program")
+EOF
+
+cp "$bin/rattle" "$staging/rattle"
+for crate in "${crates[@]}"; do
+  mkdir -p "$staging/library/$crate"
+  for kind in "${crate_files[@]}"; do cp -L "$bin/library/$crate/$crate.$kind" "$staging/library/$crate/"; done
+done
+cp -RL "$bin/bazel/checked_logic" "$bin/bazel/checked_linux_logic" "$bin/bazel/logic.hashes" "$bin/bazel/linux_logic.hashes" "$staging/bazel/"
+while IFS='=' read -r _ path; do
+  mkdir -p "$staging/src/$(dirname "$path")"
+  [ -e "$staging/src/$path" ] || cp -RL "$execroot/$path" "$staging/src/$path"
+  [ -d "$staging/src/$path" ] || { echo "the logic's $path is missing from $execroot" >&2; exit 1; }
+done < "$staging/linux_logic.list"
+rm -f -- "$staging/aquery.txt"
+
+smoke() {
+  local name=$1 body=$2 cache
+  cache=$(mktemp -d "$root/.smoke.XXXXXX")
+  printf '%s\n' "$body" > "$cache/$name.rs"
+  local logic=() interfaces=() contracts=()
+  while read -r line; do logic+=(--logic "$line"); done < "$staging/logic.list"
+  for crate in core std; do interfaces+=(--interface "$staging/library/$crate/$crate.rti" --codegen-interface "$staging/library/$crate/$crate.rtc"); done
+  for crate in "${crates[@]}"; do contracts+=(--contracts "$staging/library/$crate/$crate.contracts"); done
+  "$HOME/bin/lane" 20m env -C "$staging/src" "$staging/rattle" theorem --crate-name "$name" --edition "$name/2021" \
+    --output "$cache/theorem" --threads 4 --logic-hashes "$staging/bazel/logic.hashes" "${logic[@]}" \
+    --checked-logic "$staging/bazel/checked_logic" "${interfaces[@]}" "${contracts[@]}" --untracked "$cache/$name.rs" \
+    > "$cache/log" 2>&1
+  local status=$?
+  find "$cache" -type f -delete
+  find "$cache" -depth -type d -empty -delete
+  return $status
+}
+smoke trivial 'fn main() { println!("{}", std::env::args().count()); }' \
+  || { echo "the kit can't prove a trivial program; has Bazel proved //library/... with this compiler?" >&2; exit 1; }
+if smoke out_of_bounds 'fn main() { let v = vec![1u64]; let n = std::env::args().count(); println!("{}", unsafe { *v.as_ptr().add(n + 10) }); }'; then
+  echo "the kit proved a read out of bounds, so its proofs can't be trusted" >&2
+  exit 1
+fi
+
+kit_hash=$(env -C "$staging" find . -type f -print0 | sort -z | env -C "$staging" xargs -0 sha256sum | sha256sum | cut -c1-16)
+kit=$root/$kit_hash
+if [ ! -d "$kit" ]; then
+  chmod -R a-w "$staging"
+  chmod u+w "$staging"
+  mv -T -- "$staging" "$kit"
+  chmod u-w "$kit"
+fi
+ln -sfn "$kit_hash" "$root/current"
+echo "$kit"

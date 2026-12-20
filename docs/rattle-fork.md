@@ -22,6 +22,13 @@ Paths below are relative to `rattle/` in the fork.
 - **Rebuilds:** once a `build/rattle` exists, `./bootstrap.sh build/rattle` rebuilds in about 45
   minutes. A host that keeps `build/rattle` is the whole development loop.
 - **No shortcut:** the repo publishes no prebuilt compiler and no proof cache.
+- **Proofs:** a verdict needs the standard library proved by Bazel (`bazel build //library/...`)
+  with the same compiler. `scripts/rattle-proof-kit.sh`, run on the host, copies that compiler,
+  the library's contracts and theorems and the checked logic into `~/dg/proofs/<hash>`, and
+  `scripts/rattle-verdict.sh` proves programs against `~/dg/proofs/current`, so a rebuild in the
+  shared checkout can't mix two compilers into one verdict. A kit must prove a trivial program and
+  refuse a read out of bounds before it becomes `current`, so a bootstrap that Bazel hasn't
+  followed leaves the last good kit in place.
 
 The fork's CI must run on that host, since nothing smaller can run the gate.
 
@@ -166,7 +173,10 @@ runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each 
 - **The prototype's route to the same back ends:** `danger build --backend rattle|rattle-o3|llvm`
   compiles the prototype's emitted native Rust with the fork, and `scripts/backends.sh` compares
   every example with the rustc build. That measures the gate's back ends before the desugaring
-  exists, but Rattle then checks the emitted Rust, not Danger's syntax.
+  exists, but Rattle then checks the emitted Rust, not Danger's syntax. A release build with
+  Rattle's own back end also carries a verdict: Rattle proves the emitted file safe against the
+  proved standard library, and the executable is the one the verdict compiles
+  ([README](../README.md#verdicts)).
 
 #### Design
 

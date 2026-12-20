@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-usage="usage: scripts/backends.sh [--rounds N] [--variant NAME]... [EXAMPLE.dg]...
+usage="usage: scripts/backends.sh [--rounds N] [--release [--unproved]] [--variant NAME]... [EXAMPLE.dg]...
 
 Builds each example's native program with every back end (rustc, Rattle dev, Rattle O3, LLVM on
 x86-64 and LLVM on AArch64), runs every build on the build host (AArch64 under qemu-aarch64), and
 compares each build's observable output, with the variants given, and exit status with the rustc build's. The examples
 default to examples/*.dg. With --rounds N, every build runs N times, interleaved, under
 ~/heavy.lock on the host, and the table gives the median, minimum and maximum of the time each
-run reports. DANGER_BUILD_HOST is the build host's shell, as in \`danger build\`."
+run reports. --release builds every back end as a release build, whose overflow wraps; the Rattle
+builds then carry verdicts, unless --unproved is also given. DANGER_BUILD_HOST is the build host's shell, as in \`danger build\`."
 
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-rounds=1 examples=() variants=()
+rounds=1 examples=() variants=() modes=()
 while [ $# -gt 0 ]; do
   case $1 in
     --rounds) rounds=$2; shift 2 ;;
     --variant) variants+=(--variant "$2"); shift 2 ;;
+    --release|--unproved) modes+=("$1"); shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) examples+=("$1"); shift ;;
   esac
@@ -36,7 +38,12 @@ for example in "${examples[@]}"; do
   names+=("$name")
   for backend in "${backends[@]}"; do
     options=(--backend "${backend%-aarch64}" "${variants[@]}")
-    [ "$backend" = llvm-aarch64 ] && options+=(--target aarch64)
+    if [ "$backend" = llvm-aarch64 ]; then
+      options+=(--target aarch64)
+      [[ " ${modes[*]} " == *" --release "* ]] && options+=(--release)
+    else
+      options+=("${modes[@]}")
+    fi
     if ! "$danger" build "$example" "${options[@]}" --output "$work/bin/$name.$backend" > /dev/null 2> "$work/out/$name.$backend.build"; then
       echo "$name: the $backend build failed:" >&2
       cat "$work/out/$name.$backend.build" >&2
