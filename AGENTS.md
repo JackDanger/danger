@@ -22,7 +22,9 @@
     running script as it goes.
   - Every job on the build host runs under `~/bin/lane` (`lane --help`). `lane --both` is only for
     bootstraps and runs over 10 GB; it leaves lane 3 free for 10 GB jobs. `lane --all` takes every
-    lane, and only `scripts/bench-quiet.sh` uses it.
+    lane, and only `scripts/bench-quiet.sh` uses it. Lanes serve waiters in arrival order
+    (`lane queue`), so a lane job ends within an hour: a longer run that fits in memory, such as
+    model checking, Miri or a sweep, takes `MEMORY_MAX=6G light` instead.
   - A push to `fork danger` holds `~/push.lock` on the build host from the rebase onto
     `fork/danger` through the bootstrap to the push (`flock ~/push.lock lane --both ...`), so no
     other push lands between them and forces another bootstrap. Do everything else first.
