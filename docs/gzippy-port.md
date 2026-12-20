@@ -345,6 +345,30 @@ on the release path. There are two ways to keep it:
   - the parallel scheduler as Danger processes, with its properties checked and
     `crc32_combine` proved.
 - **Needs:** #11, and C2 or a rewrite of the scheduler's `thread::scope` as processes.
+- **Gate** (per Jack, 2026-12-20). Byte identity with the Cargo build is not required.
+  - **Correct:** at levels 0 to 12 and at `-p1`, `-p4` and `-p16`, every output passes `gzip -t`
+    and decodes back to the exact input through libdeflate and through gzippy.
+  - **Ratio:** each file is at most 0.1% larger than the Cargo build's output. Report the size
+    at every level.
+  - **Speed:** throughput at least the Cargo build's, at every level and thread count, measured
+    on quiet cores.
+  - The branch's `danger/scripts/m3-gate.sh` checks correctness and ratio.
+- **Where Danger can do better, take it.** Use proved bounds, aliasing and verdicts to drop
+  checks the Rust build pays for. Restructure hot loops where the borrow and model guarantees
+  allow it. Record each such win here, with its measured effect.
+- **What the LLVM build must fix first.** Profile both builds with callgrind, because the build
+  host allows no `perf`. The arch-less rustc build compresses as fast as the Cargo build, so the
+  whole compression gap is in `mir-llvm`'s output.
+  - **`#[inline]` and `#[inline(always)]` are dropped.** `mir-llvm` gives every function the same
+    attributes, `nounwind` and `probe-stack` (`src/emit.rs`). `hc_matchfinder_longest_match`,
+    `emit_backref_ring` and `HuffmanCodingShortBitsCached::decode` stay out of line, and pay
+    their prologues and spills on every call.
+  - **References carry no `nonnull`, `dereferenceable` or `noalias`.** Slice loops test the
+    pointer for null on every pass. That second exit stops `matchfinder_rebase`'s branchless
+    `iter_mut()` loop from vectorizing, and leaves two bounds checks on one 8-byte read in
+    `memmem::find`.
+  - **No runtime CPU dispatch.** crc32fast's `pclmulqdq` path compiles out, and its table path
+    costs about as much as the whole `-p1` decode gap.
 
 **M4, the rest of the CLI.**
 - **Scope:** gzip-compatible flags, file metadata and ownership, signals, `-r`, multi-member,
