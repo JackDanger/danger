@@ -11,6 +11,13 @@
   little on anything else, including compile-time and proof guarantees, before a release build
   runs slower than `rustc -O` on the same program. Keep every guarantee that costs the release
   binary nothing.
+- **Write first, build later** (per Jack, 2026-12-20). Danger and the fork are checked at compile
+  time, so a build reports every error at once. Implement the whole change, code and proofs, by
+  reading the code it touches, without building, proving or running anything on the build host
+  along the way. Commit it to a side branch of its repo (`wip/<topic>` on the fork, pushed to
+  `fork`), never to `fork danger`. Builds happen together, at an integration point the
+  coordinator calls; then fix what the build reports. Benchmarks and model-checking runs that
+  measure finished work are not builds and still run.
 - **Keep the work fast** (per Jack, 2026-12-20). Time lost to a slow loop is a bug to fix now.
   - Iterate with `lane 40m dev/fastloop.sh ~/fastloop/trusted/rattle` from a checkout's `rattle/`
     (`~/BUILDING.md` on the build host); run the trusted bootstrap only before a push to
