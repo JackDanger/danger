@@ -718,6 +718,19 @@ names, before U1 starts.
 `a_tail_drops_each_full_part_once`, `a_linear_value_is_never_popped` and
 `safe_code_stays_typed_after_a_tail`, or the barriers that stand in for its open cases.
 *Done when:* `proofs/check.sh` passes and `proofs/README.md` has their rows.
+- Proved, `tables_agree_with_checked_returns`: only for a search that tests a frame's flavor
+  before `attempt`. As written, step 1 catches at an abort-flavor `attempt` that the tables
+  abort at (`the_written_search_catches_in_an_abort_crate`, `the_tables_abort_there`), so step 1
+  is to read "a frame of an abort-mode function, or one at a barrier site" first.
+- Proved, `runs_agree_before_the_first_raise`: the unwind run is the abort run up to the first
+  `raise`, then the tail that follows it.
+- Proved, `a_tail_drops_each_full_part_once`: given that each `Either` part's flag equals its
+  fullness at the call.
+- Proved, `a_linear_value_is_never_popped`: given the barrier rule of section 2 at every frame.
+- Proved, `safe_code_stays_typed_after_a_tail`: given that safe code moves out of no outer place
+  and writes no invariant field (a `&mut` lend of one counts as a write). The assignment's tail is
+  needed (`without_the_assignment_tail_a_place_is_left_dropped`). An emptied `Box`, pinned values
+  and `poll` stay barriers.
 
 **U2. The runtime.** `runtime/unwind.c`, the vendored libunwind, and `compile.sh --unwind`.
 Hand-written `.ll` fixtures in `tests/unwind/`: raise and catch, cleanup then resume, a barrier,
