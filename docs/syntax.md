@@ -1,3 +1,5 @@
+> **Superseded by [v3](syntax-v3.md)**, which the prototype implements; this page describes v2.
+
 # Danger's surface syntax
 
 Danger is Rattle plus a small set of items and statements for concurrency and specification.

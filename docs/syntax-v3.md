@@ -1,8 +1,9 @@
 # Danger grammar v3
 
-This is a proposal. Nothing here is implemented: the prototype implements [v2](syntax.md), and the
-Rattle fork has only the `shared` item. Where this page says a verdict "holds", it means the v2
-verdict of the same program, carried over by argument and not by a run.
+This is the grammar the prototype implements ([v2](syntax.md) is superseded); the Rattle fork has
+only the `shared` item. [The prototype](#the-prototype) lists what `dangerc` implements of this
+page, what it checks differently, and its limits. Every listing below is an example in `examples/`
+that `scripts/verify.sh` checks.
 
 The goal it is written against: a language strictly better than Rust and than Rattle, built in a
 tight edit-run loop, and compiled to the fastest code available on any architecture, with one
@@ -407,7 +408,9 @@ not exercise it.
 1. **Robustness first.** During sequentially consistent exploration the explorer decides whether
    every weak behavior of the program is also a sequentially consistent one (Lahav and Margalit,
    PLDI 2019; Margalit and Lahav, POPL 2021). If so, the program keeps Lipton reduction, the
-   stateful engine and liveness checking, and the weak orderings cost nothing to check. Most
+   stateful engine and liveness checking, and the weak orderings cost nothing to check.
+   Lipton reduction for the coarse steps is proved in `proofs/src/Reduction.antt` (`reduction`),
+   with its remaining gaps listed in `proofs/README.md`. Most
    code that publishes with `release` and reads with `acquire`, and most code that uses `relaxed`
    for data that another operation already orders, is robust.
 2. **View exploration otherwise.** For a program that is not robust, the explorer runs the view
@@ -418,7 +421,9 @@ not exercise it.
 3. **Liveness needs robustness.** A `property` on a program that is not robust is refused, with
    the access that breaks robustness named. The fix is a stronger ordering at that access, or
    `#[model(havoc)]` on a location such as a statistics counter, whose loads then return any
-   value.
+   value ever stored there, in any order. "Any value" of the type would be wrong: a counter that
+   only counts up would read as `u64::MAX`, and every check that depends on it would fail for a
+   reason the program does not have.
 
 **No load buffering, by construction.** The view semantics has no promises, so it forbids a
 thread reading a value that depends on its own later store. Danger defines `relaxed` that way, as
@@ -623,7 +628,7 @@ what closing the gap takes.
 | `cfg!(feature = "..")` | `variant NAME;` | Rattle's `.rt` files have no `cfg` but `test`, so that no condition can remove a contract. A variant is a value, so one compiled model serves every expectation. |
 | `assert e;` | `assert!(e)` | Redundant with the macro. |
 | `P ~> Q` | `P leads_to Q` | No `~` token in the proved lexer. |
-| `let x: T` required across interleaving points; no interleaving in `match`; no `break` in `lock` | Removed | Limits of lowering to Rust text. The fork explores MIR. |
+| `let x: T` required across interleaving points; no interleaving in `match`; no `break` in `lock` | Removed. The prototype allows `break` in `lock` and keeps the other two where it cannot infer a type or lower a `match`. | Limits of lowering to Rust text. The fork explores MIR. |
 | `let` mutable by default | `let mut` | Rattle's rule, and Rust's. |
 | `with { }` reserved for anchoring | Dropped | Anchoring by operation needs no syntax. |
 | No contracts on Danger constructs | Clauses on procs and handlers, machine laws, loop clauses, `#[total]`, `level`, `#[inductive]` | Rattle's benefits. |
@@ -642,6 +647,7 @@ param ACCEPTORS: usize = 3;
 param PROPOSERS: usize = 2;
 param ROUNDS_FIRST: u64 = 50;
 param ROUNDS_REST: u64 = 50;
+// The model needs three ballots for the subtle bug: proposer 0 tries twice, proposer 1 once.
 model { ROUNDS_FIRST = 2; ROUNDS_REST = 1; }
 
 variant propose_own;
@@ -717,7 +723,7 @@ proc proposer[p in 0..PROPOSERS] mailbox<Reply> {
         for k in 0..ACCEPTORS {
             send to acceptor[k]: Request::Prepare { ballot };
         }
-        let mut promises = 0;
+        let mut promises: usize = 0;
         let mut highest: Option<(u64, u64)> = None;
         let mut gave_up = false;
         while promises < majority() && !gave_up {
@@ -735,14 +741,14 @@ proc proposer[p in 0..PROPOSERS] mailbox<Reply> {
             }
         }
         if !gave_up {
-            let value = match highest {
+            let value: u64 = match highest {
                 Some((_, v)) if !propose_own => v,
                 _ => own_value(p),
             };
             for k in 0..ACCEPTORS {
                 send to acceptor[k]: Request::Accept { ballot, value };
             }
-            let mut acks = 0;
+            let mut acks: usize = 0;
             while acks < majority() && !gave_up {
                 receive {
                     Reply::Accepted { ballot: b } if b == ballot => { acks += 1; }
@@ -791,6 +797,9 @@ What changed in the program, beyond spelling:
   param.
 - Both message types are `Copy`. Neither mailbox is lossy or duplicating, so nothing required it;
   the proposer's catch-all arm does, since it discards messages.
+- `promises`, `acks` and `value` carry types only because the prototype infers the type of a
+  local that lives across an interleaving point from its initializer, and an integer literal or
+  a `match` does not say. The Rattle fork infers them.
 
 ## The MPMC queue in v3
 
@@ -856,11 +865,11 @@ proc producer[p in 0..PRODUCERS] {
 }
 
 proc consumer {
-    let mut received = 0;
+    let mut received: u64 = 0;
     let mut checksum: u64 = 0;
     while received < total() {
         aux let must_find = completed_enqueues > dequeues;
-        let mut result = None;
+        let mut result: Option<u64> = None;
         let mut pos = load dequeue_pos;
         loop {
             let seq = load sequence[slot_of(pos)];
@@ -939,8 +948,77 @@ What changed in the program, beyond spelling:
 - The failed `cas` still reloads `enqueue_pos`, as v2 did, so the steps are v2's. Using the value
   in `Err` would save a load and is the better program.
 
-The three expectations are v2's verdicts. The argument that `relaxed` slots keep them is above; no
-checker has run this text.
+The three expectations are v2's verdicts, and the prototype keeps them with the slots `relaxed`:
+the robustness test finds no race involving a slot, and `crossbeam_fix` passes with liveness over
+110,562 states. v2 explored 34,810; the difference is the happens-before clocks the test keeps in
+each state. `received` and `result` carry types for the prototype's inference, as in Paxos.
+
+## The prototype
+
+`dangerc` compiles a `.dg` file into two Rust crates, as v2 did: a native build on OS threads and
+`std` atomics, and a model that `danger-rt` explores. [PROTOTYPE.md](../PROTOTYPE.md) gives the
+lowering. This section says how the prototype differs from the rest of this page.
+
+**Implemented as specified:** every item and statement in [the grammar](#the-grammar) except
+those listed below; operations as expressions; the five orderings, emitted exactly as Rust's
+`Ordering` in the native build; `param`, `variant` (`danger --variant NAME`) and
+`model { constraint .. }`; `aux` and `announce(e)`; typed mailboxes with `reply`, `Pid<M>` and
+`Sender`, sends type-checked by `rustc`; the `leak` verdict; `level` with S6's nesting and
+blocking rules; `dormant` and `start`; `fair weak` and `fair strong` on a proc set or member;
+`eventually always`; `#[align(N)]`.
+
+**The checker's steps** are v2's: a step runs from an interleaving point through the local code,
+`aux` code, sends and unlocks that follow it, and `--fine` gives every send and unlock its own
+transition. Lipton reduction for the coarse steps is proved in `proofs/src/Reduction.antt`
+(`reduction`), with its remaining gaps listed in `proofs/README.md`.
+
+**Checked differently:**
+- **Weak orderings.** The checker does not decide robustness in the sense of Lahav and Margalit,
+  and has no view exploration. It applies RC11's DRF-SC theorem (Lahav et al., PLDI 2017): if
+  every race in every sequentially consistent execution is between two `seqcst` accesses, the
+  program has only sequentially consistent behaviors. During exploration it keeps vector clocks
+  in the state, canonicalized by rank, with happens-before from program order, `release` writes
+  read by `acquire` reads, and unlock-to-lock. Release sequences and fences add nothing, which can
+  only report more races. The first failed load of a `load .. until` is a step of its own, since
+  on hardware the wait spins and that load can race with the store that ends it. A safety
+  violation is reported first. Otherwise a race involving a weaker access is `NOT ROBUST`, the run
+  is refused, and both accesses and the trace are printed. Liveness on a passing program prints
+  its added assumption: every write eventually becomes visible to every thread.
+  - DRF-SC is sufficient for robustness, not necessary. Message passing by a `release` store and
+    an `acquire` wait is robust, and the prototype refuses it: the wait's failed loads race with
+    the store. `relaxed` data ordered by `seqcst` accesses, as in the MPMC queue, passes.
+  - That the prototype's step semantics is an instance of RC11's, which the theorem needs, is
+    argued and not proved.
+- **`#[model(havoc)]`** takes a location out of the test; its loads return any value ever stored
+  there.
+- **Linearity.** A message type is linear unless it derives `Copy` or has an `impl Drop` in the
+  file. A linear type's arms may not use `_` or `..`, whatever the skipped fields' types. A `leak`
+  is reported at a state where no process can move, that is not a deadlock, with a linear message
+  queued. A message deferred forever in a cycle is not reported. Every message type must be
+  `Clone`, because the model's states are cloned.
+- **Contracts** become model-only assertions: `requires` at a handler's entry, `ensures` at its
+  exit with `.old` snapshots, a machine law at the start and after every handler, and a loop's
+  `invariant` and `measure` on every iteration. `total_if` is parsed and ignored. `#[inductive]` is
+  accepted and checked as an ordinary invariant; there is no `--inductive`.
+- **`#[total]`** checks that every lock has a level and every `receive` is exhaustive. It does not
+  check panics or termination, and neither does S6's ban on non-total calls under a leveled lock.
+  A nested acquisition under leveled locks is still its own step.
+- **`race`** is rejected as a verdict: it needs `unsafe` cells, which the prototype lacks.
+- **Params and variants are constants per build.** The model is rebuilt for each `model` block
+  and each list of variants, where the fork would compile one model for every expectation.
+
+**Limits:**
+- An operation's place is a `shared` item or one element of a `shared` array, not a field behind
+  `&self`, and a function containing an operation is not supported.
+- An operation may not follow `&&`, `||`, `|`, `?` or a closure in its expression, or appear in
+  braces inside one, because it might not run.
+- `match` and `if let` may not contain an interleaving point, and pattern bindings are immutable.
+- A local that lives across an interleaving point needs a type when its initializer does not
+  show one: an integer literal, `None`, a `match`, or a method call.
+- A `for` loop containing an interleaving point ranges over `lo..hi` and binds one name.
+- `fair` names proc sets and members; labels, `choose` branches and mailbox actions are not
+  actions yet.
+- A native panic unwinds the thread, so guards are dropped, where S8 says it aborts.
 
 ## Risks and open questions
 
@@ -950,8 +1028,7 @@ Ranked by what they would cost in three years.
    AArch64 the proof in `proofs/src/LoadBuffering.antt` shows that LLVM's own `monotonic` allows
    load buffering, so relaxed loads become acquire loads there. Every new weakly ordered target
    needs the same proof, and its litmus test on hardware, before it is supported.
-   - **What the proof covers:** one litmus test, not the general claim that acquire loads forbid
-     every load-buffering cycle. The general claim is the next proof to write.
+   - **What the proofs cover:** `proofs/src/AcquireOrder.antt` (`acquire_loads_forbid_every_reads_from_cycle`) proves the general claim: in any ARMv8-consistent execution where every load is an acquire, program order plus reads-from is acyclic. `LoadBuffering.antt` is the concrete litmus test.
 2. **Proving a model-checked invariant for all sizes is research, not engineering.**
    `#[inductive]` needs a verification-condition generator for steps over Rattle's thread machine,
    a translation of executable predicates into AnTT, and proofs that hold under the memory model.

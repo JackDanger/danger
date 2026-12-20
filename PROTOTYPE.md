@@ -1,15 +1,16 @@
 # The Danger prototype
 
 `dangerc` (the `danger` command) implements the modeling half of [DESIGN.md](DESIGN.md). The
-language it accepts is described in [docs/syntax.md](docs/syntax.md). This page covers what is
-particular to the prototype: the commands, how each construct is lowered, the limits, and what the
-checker reports.
+language it accepts is grammar v3, described in [docs/syntax-v3.md](docs/syntax-v3.md), whose
+section [The prototype](docs/syntax-v3.md#the-prototype) lists what is implemented, what is
+checked differently and the limits. This page covers the commands, how each construct is lowered,
+and what the checker reports.
 
 ```
 ./danger test  examples/paxos.dg [--quick] [-- CHECKER OPTIONS]    # every `expect` in the file
-./danger check examples/paxos.dg [--feature NAME]... [--model NAME] [--spec NAME] [--fine]
+./danger check examples/paxos.dg [--variant NAME]... [--model NAME] [--spec NAME] [--fine]
                [-- --max-states N --no-liveness]
-./danger run   examples/paxos.dg [--feature NAME]...
+./danger run   examples/paxos.dg [--variant NAME]...
 ./danger emit  examples/paxos.dg            # writes the generated Rust and prints the directory
 scripts/verify.sh [--quick]                 # `danger test` on every example
 ```
@@ -17,79 +18,79 @@ scripts/verify.sh [--quick]                 # `danger test` on every example
 A `.dg` file is Rust plus Danger's items and statements. `rustc` type-checks and borrow-checks the
 two Rust programs it becomes:
 
-* **native:** each process is a function on an OS thread, and ghost code is erased.
+* **native:** each process is a function on an OS thread, and `aux` code is erased.
 * **model:** each process is a resumable state machine that the explorer in `danger-rt` steps.
 
-Any Rust item passes through to both builds. A `struct` or `enum` without a `derive` gets `Clone,
-Debug, PartialEq, Eq, Hash, PartialOrd, Ord`, plus `Default`, because model state must be
-hashable. The type of `ghost` state must be `Clone + Eq + Hash + Debug + Default`. An enum named
-`Msg` is the message type.
+Any Rust item passes through to both builds. A `struct` or `enum` gets `Clone, Debug, PartialEq,
+Eq, Hash, PartialOrd, Ord` added to the derives it lists, plus `Default` unless it has one,
+because model state must be hashable. `aux` state must be `Clone + Eq + Hash + Debug + Default`.
+A `param` is a `const` in each build, with the model's value from the `model` block; a `variant`
+is a `const bool` read from a cargo feature, so each list of variants is its own build.
 
 ## Lowering
 
 | Construct | Native | Model |
 |---|---|---|
-| `load`, `store`, `cas`, `fetch_*`, `swap` | `std` atomics, SeqCst | one step each (N) |
-| `load S until C` | spin, then `yield_now` | disabled until `C` holds, then one step |
-| `lock M [until C] { .. }` | `Mutex` plus a `Condvar` per lock, which every unlock notifies | acquire is a step (R), disabled while held or while `C` is false; the unlock joins the step that holds it (L) |
+| `load`, `store`, `swap`, `fetch`, `cas`, `cas_weak` | `std` atomics with the written ordering; `fetch +=` and `-=` check for overflow | one step each (N). An operation inside an expression is hoisted into a temporary that the step computes first. `cas_weak` may also fail spuriously, on an edge that owes no fairness. |
+| `fence` | a `seqcst` fence | a step that does nothing else |
+| `load S until \|v\| C` | spin, then `yield_now` | disabled until `C` holds of the value, then one step |
+| `lock g = M [until C] { .. }` | a guard that unlocks and notifies a `Condvar` when dropped, on every exit | acquire is a step (R), disabled while held or while `C` is false; the unlock joins the step that holds it (L), including on `break`, `continue` and `return` |
 | `receive { .. }` | a mutex-guarded queue per process, scanned for the oldest wanted message; the timeout is 20 ms by default | disabled until a message is eligible; one step per (sender, message) choice, plus the `else` arm. A receive whose arm bodies interleave is lowered arm by arm. |
-| `send` | push, and notify | appended to the step (L); `lossy` and `duplicating` receivers branch over 0, 1 or 2 copies |
-| `machine` | the same as the `proc` it desugars to | the same |
-| `choose` | a pseudo-random value | every value |
-| `announce` | erased | runs each observing monitor's handler in the step |
+| `send to T: M;` | push, and notify | appended to the step (L); `lossy` and `duplicating` receivers branch over 0, 1 or 2 copies |
+| messages | one `__Message` enum holds every mailbox's type; `__addressed(Pid<M>, M)` makes `rustc` check that a send matches the receiver | the same |
+| `machine` | the same as the `proc` it desugars to | the same; contracts and laws become assertions |
+| `choose(lo..hi)`, `choose { .. }` | a pseudo-random value or branch | every value or branch |
+| `aux { .. }`, `aux let`, `announce(e)` | erased | runs in the step; `announce` runs each observing monitor's handler |
+| `start p[k];` | opens the process's gate | sets its started flag; starting it twice is an assertion failure |
 | `spec` | absent | a separate model with one process per action, explored by `--spec NAME` |
 
-A step starts at an interleaving point and runs local code, ghost code, sends and unlocks until
+A step starts at an interleaving point and runs local code, `aux` code, sends and unlocks until
 the next one: `(R | N) L*`. `danger check --fine` instead gives every send and unlock its own
-transition. `danger test` requires the two modes to agree on every expectation, which is the
-prototype's empirical check of the reduction it relies on.
+transition. `danger test` requires the two modes to agree on every expectation. That agreement is
+the prototype's empirical check of the reduction; the proof is `proofs/src/Reduction.antt`.
+
+## Weak orderings
+
+A program whose operations are all `seqcst` is explored as before. Otherwise the model also keeps
+happens-before vector clocks for every location some operation accesses with a weaker ordering,
+and the checker applies RC11's DRF-SC theorem: if no explored execution has a race involving a
+non-`seqcst` access, the program is robust and the sequentially consistent verdict stands.
+`docs/syntax-v3.md` gives the rules and what the test refuses that a full robustness check would
+not. A location marked `#[model(havoc)]` is not tracked; its loads return any value ever stored
+there.
 
 ## Rules the compiler enforces
 
-* **Shared state:**
-  * A shared atomic may be touched only by the operations above.
-  * A `Mutex` may be touched only inside `lock`.
-* **Ghost state:**
-  * Ghost state may not flow into real code.
-  * Ghost code may not assign real variables.
-  * A `transition` reads only shared and ghost state.
-* **Locals across interleaving points:**
-  * A `let` whose scope contains an interleaving point needs a type.
-  * Such a local must hold a value at every interleaving point: use `.take()` rather than moving
-    out of it. This is the rule for a variable held across an `.await`, and `rustc` enforces it
-    on the generated state machine.
-* **Control flow:**
-  * `break`, `continue` and `return` may not leave a `lock` block.
-  * `receive` may not appear inside a `lock`.
-  * `goto` must end its block.
-* **Messages:** `from` is not allowed on an `unordered` mailbox.
-* **Specs:** a `refines` block maps every spec variable, and only those.
-* **Expectations:** every feature an `expect` names must be read by some `cfg!(feature = ..)`.
-* **Names:** names beginning with `__` are reserved for the compiler.
-* **Prototype limits:**
-  * `match` and `if let` may not contain an interleaving point.
-  * At most 64 processes.
-  * SeqCst atomics only.
+The static rules are v3's: S1 for shared state, S4 for linear messages, S6 for levels, S7 for
+`aux` code, the contextual-word rules for each form, and the ordering rules (no `release` load, no
+`acquire` store, no `release` or `acqrel` cas failure). v2's forms are rejected with the v3
+spelling in the message. Each rule has a test in `crates/dangerc/src/tests.rs`, and the
+checker's verdicts have fixtures in `crates/dangerc/tests/fixtures/`.
 
 ## What the checker reports
 
 The checker runs an exhaustive BFS over the reachable states. It stores fingerprints only and
 rebuilds counterexamples by replaying from the initial state, so every counterexample is a
-shortest one. A run reports one of:
+shortest one. A `model` block's `constraint`s bound the search: a state that breaks one is
+checked but not expanded. A run reports one of:
 
 * **Safety violations:**
   * `INVARIANT VIOLATED`;
   * `TRANSITION VIOLATED`;
   * `REFINEMENT VIOLATED`;
   * `ASSERTION FAILED`. This includes any panic in the step (overflow, indexing, `unwrap`), an
-    unhandled message, and a failed monitor assertion.
+    unhandled message, a failed contract or law, and a failed monitor assertion.
 * **`DEADLOCK`:** no process can move, and either some non-daemon process is unfinished or some
   process waits on a lock.
+* **`LEAK`:** no process can move, it is not a deadlock, and a linear message is still queued.
+* **`NOT ROBUST`:** the run is refused because a race involves a non-`seqcst` access. Both
+  accesses and the trace to the second are printed.
 * **`LIVENESS VIOLATED`:** shown either as a lasso (a prefix, then a cycle that repeats forever),
-  or as a state where the system may stop because no process with fairness can move.
+  or as a state where the system may stop because no process with fairness can move. `eventually
+  always P` fails on a fair cycle that leaves `P`.
 
 The fairness assumptions are printed with every run: weak per process (unless `unfair`), strong
-for `strong` processes, strong for receiving from each sender, and per action in a spec.
+for each `fair strong` item, strong for receiving from each sender, and per action in a spec.
 
 Every trace step names the process, the source statement it moved from and to, and every
 variable that changed.
