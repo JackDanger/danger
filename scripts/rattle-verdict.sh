@@ -24,6 +24,7 @@ no swap and 10 minutes: each example's verdict takes 5 to 8 s and fits.
   RATTLE_PROOFS   the kit (default ~/dg/proofs/current, or with --release ~/dg/proofs/current-release,
                   whose standard library Bazel proved without debug assertions)
   MIR_LLVM        tools/mir-llvm, built, for --llvm (default ~/dg/mir-llvm)
+  RATTLE_KEEP_IR  when set, an --llvm build also writes mir-llvm's LLVM IR to OUTPUT.ll
   RATTLE_VERDICTS where an --llvm build keeps, by the SHA-256 of the verified MIR, that MIR, the
                   verdict's axioms and the provenance: the program, kit, and every tool's SHA-256
                   (default ~/dg/verdicts)"
@@ -113,6 +114,7 @@ mir_llvm=${MIR_LLVM:-$HOME/dg/mir-llvm}
 MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=clang-19 "$mir_llvm/compile.sh" --verified "$work/verdict" \
   --sha256 "$sha256" "${references[@]}" --target x86_64 --output "$work/$name" 2> "$work/compile.log" \
   || { cat "$work/compile.log" >&2; exit 1; }
+[ -z "${RATTLE_KEEP_IR:-}" ] || cp "$work/$name.ll" "$output.ll"
 if grep -q '^unsupported: ' "$work/compile.log"; then
   cat "$work/compile.log" >&2
   echo "rattle-verdict: mir-llvm stubbed out proved functions it can't compile, so the executable isn't the proved program" >&2

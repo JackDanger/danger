@@ -40,31 +40,37 @@ Run LLVM 19 to check its rules for a zero-offset `inbounds` before stating eithe
 `WithAddr` that keeps `generic_dispatch` from vectorizing ([llvm-backend.md](llvm-backend.md),
 lemma 5). `split_last_mut` and the two `front * size_of::<T>()` steps in the same file have the
 same shape. `with_addr` may move a pointer anywhere (`Intrinsics.antt`, "Only an access has to be
-inside its block"), so marking these steps by function path would need a meta-theorem over every
-run of a proved program, and would break silently when a function is renamed or inlined. The
-statement to prove is a new intrinsic instead:
+inside its block"), and nothing in the semantics faults when a step leaves its block, so a verdict
+says nothing about it yet. Walking by index instead doesn't help: with `generic_dispatch`'s two
+`iter_mut` loops written as `values[i]` loops, LLVM's `-O3` IR has the same 9 `<4 x i64>`
+operations, against 154 with `inbounds` on the step.
 
-- **`with_addr_inbounds(p, a)`** gives `p` moved to `a` when `p` is `to_block b`, `b` is live, and
-  `a` lies in `b` or one past its end, or when `a` is `p`'s own address. Otherwise it is undefined,
-  like `distance`. It performs on memory, since it reads `b`'s range.
-- **Its rule** asks for ownership of the place stepped over. `find_bytes`
-  (`logic/sep/src/State/Accessing.antt`) bounds a block by the first and last owned byte, and an
-  owned place owns every byte of its size, padding included (`remainder` in
-  `logic/ownership/src/Place.antt`). So owning element 0 of a slice puts `start + size_of T` in
-  the block or one past it, and owning element `len - 1` puts its own start in the block.
-- **The interpreter checks it, and mir-llvm emits `getelementptr inbounds nuw`** for the
-  intrinsic wherever it appears, with no path matching. The four steps in `patterns.rt` switch to
-  it.
-- **The trust it adds is one fact about mir-llvm's lowering:** each LLVM allocated object
-  contains a whole Rattle block. `map_pages` is the only allocation, so a block is a whole mapped
-  region, and each stack local is its own `alloca`. Marking an allocator's chunks `noalias` or
-  `allockind` would make each chunk its own LLVM object and break this, so that lowering must
-  keep chunks out of it.
-- **LLVM 19 makes a zero-offset `inbounds` defined for any pointer,** which is what the
-  `a = p.address` case and zero-sized `T` rely on. Check it with `opt-19` before relying on it.
+A new MIR intrinsic, faulting or only flagged, would need every verified back end's lowering
+proofs to change, and the back ends would no longer match upstream's byte for byte. The statement
+instead goes through a contract and one theorem:
 
-The intrinsic is a change to `compiler/syntax`, the interpreter and mir-llvm, so their owners
-make those parts. The library's lemma and the four call sites are the proof track's.
+- **`core::ptr::with_addr_inbounds(p, a)`** is `#[inline]`, and its body is `with_addr(p, a)`.
+  Its contract borrows, and gives back, a share of the bytes from `p` up to `a` (or of the places
+  there; an owned place owns its padding, `remainder` in `logic/ownership/src/Place.antt`). The
+  four steps in `patterns.rt` call it, and their proofs already hold those elements.
+- **The claim lists the functions.** `Claim` gains `steps : List FunctionId`, which the compiler
+  fills with `with_addr_inbounds`'s instances, as it fills `limit`. Listing a function whose
+  contract doesn't give the fact only makes the proof fail.
+- **`IsCorrect` gains `keeps_steps`:** at every reachable state, a thread about to call a listed
+  function with `[ptr p, usize a]` has `p` and `a` in one live block `b`, with `p`'s provenance
+  `to_block b`: `start ≤ min(p, a) ≤ max(p, a) ≤ start + size`, every byte from `min(p, a)` up
+  to `max(p, a)` mapped, since a heap block may have unmapped pages (`memory/tests/src/Blocks.antt`),
+  and `size ≤ isize::MAX`, so the offset doesn't wrap as an `i64`. Or `a` is `p`'s address.
+- **Core's lemma states only that the precondition owns those bytes.** Adequacy applies
+  `find_bytes` (`logic/sep/src/State/Accessing.antt`) once, so core's proofs don't depend on how
+  memory is represented. The hard part is in adequacy: `seat_fact` (`Adequate/Books.antt`) drops
+  the memory state, so a variant must keep it and show that a call node's rule holds the callee's
+  precondition, read through the thread's view.
+- **mir-llvm marks `inbounds` by id, never by path:** only in a function whose id is in the
+  verdict's `steps` and whose MIR body is exactly `WithAddr` of its two parameters. Its lowering
+  must keep each Rattle block one LLVM object: each stack local its own `alloca`, and an
+  allocator's chunks never marked `noalias` or `allockind`. Check LLVM 19's rule for a zero-offset
+  `inbounds` with `opt-19`.
 
 ## Every `SeqCst` operation as `volatile`
 
