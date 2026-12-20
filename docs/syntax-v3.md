@@ -1057,9 +1057,13 @@ fork's parser takes these items (each refused by `resolve` until it is lowered):
 - `fair weak` and `fair strong` on an action path;
 - `refines`, `model` and `expect`.
 
-It also takes the atomics `load`, `store`, `swap`, `fetch`, `cas`, `cas_weak` and `fence` with
-their orderings, as expressions. `typeck` refuses them, because `resolve` does not read
-expressions.
+It also takes these statements, which `typeck` refuses, because `resolve` does not read
+expressions:
+- the atomics `load`, `store`, `swap`, `fetch`, `cas`, `cas_weak` and `fence`, with their
+  orderings, as expressions;
+- `send to`, `goto`, `label`, `start` and `aux let`, as expressions;
+- `lock .. until`, `choose`, `aux { }` and `receive` (arms with `from` and `if`, `defer` and
+  `else after`), as blocks that need no `;`.
 
 The changes, and why:
 - **`proc` and `machine` modifiers come in a fixed order:** the words `daemon`, `unfair` and
@@ -1096,6 +1100,17 @@ The changes, and why:
   `fence` changes meaning, and does nothing either way.
 - **A machine's `entry`, handler and timeout bodies are kept as text,** as a function's body is,
   and read with the block grammar when a pass asks for them. `goto` is a statement of that grammar.
+- **`send` is recognized by `send` then any identifier,** where the table above asks for the word
+  `to`. The statement then requires `to`. `send x` is not valid Rattle.
+- **`receive`, `choose` and `aux {` are recognized in every file,** where the table above says
+  `.dg` only, for the reason `fence` is. A struct literal of a type with one of those names must
+  be written with a path, as in `self::choose { .. }`.
+- **A `lock`'s place is any operand without binary operators,** as an atomic's is.
+- **`choose`'s branches are read as a `match`'s arms,** so the parser also takes a guard, a
+  pattern that is not a name, a body that is not a block, and commas. Lowering must refuse
+  them. The arm grammar exists and is proved; a second list of `NAME => BLOCK` would need its own.
+- **A `receive` takes its `else` among its arms, not only last,** and an arm that starts with the
+  word `defer` is a `defer`. Lowering must refuse an `else` that is not last, or a second one.
 
 ## Risks and open questions
 
