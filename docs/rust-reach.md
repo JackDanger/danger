@@ -46,7 +46,8 @@ include each one:
 
 ## The small tier
 
-The Rust dialect now accepts these four. A `.rt` file still refuses each.
+The Rust dialect now accepts these four, and `std` gains one call. A `.rt` file still refuses each
+of the four.
 
 | Feature | Semantics in the dialect | Back ends | Proofs |
 |---|---|---|---|
@@ -54,6 +55,7 @@ The Rust dialect now accepts these four. A `.rt` file still refuses each.
 | `include_bytes!` | A `&'static [u8; N]` of the file's bytes, read with the source, from a literal path | Both: it is a byte string | Unchanged |
 | `#![crate_name]`, `#![crate_type]` | Erased: the build names the crate and its kind | Both | Unchanged |
 | `extern "C" { .. }` before edition 2024 | `unsafe extern "C"`, as Rust had it | Both | Its declarations are assumed, as with `unsafe extern` |
+| `os::linux::sched_setaffinity` | A generated system call whose test allows only the calling thread and a mask that is not null | Both | Its contract is generated with the rest of the table |
 
 **None of them moved the headline.** The crates that use them stop first at a larger cause:
 - `libc` stops at C variadics.
@@ -81,18 +83,20 @@ Columns:
 | Step | What | gzippy | Corpus (blocks / alone) | Days | Cumulative | Corpus, upper bound | Corpus, expected |
 |---|---|---|---|---|---|---|---|
 | 0 | Measurement: a run fails when a crate that compiled regresses. Dev-dependencies go into the lock. A second metric builds each crate's tests that compile and runs them on both back ends against rustc. | | | 5 | 5 | 16.0% | 16% |
-| 1 | `std` system calls and allocation: `mmap`, `madvise`, `writev`, `vmsplice`, `sigaction`, `sched_setaffinity`, `fcntl`, `lseek`, `sysconf`, `process::Command`, `env::set_var`, `read_volatile`, and `GlobalAlloc` with a thin-pointer allocator API. Also the rest of the corpus's std gap. Each is a library addition in `os::linux` and `std`, proved safe like the rest of `std`. | Replaces libc's wrappers and rpmalloc | 27 / 14 | 12 | 17 | 23.0% | 20% |
-| 2 | `core::arch`, `#[target_feature]` and `is_x86_feature_detected!`. The intrinsics gzippy and the corpus name are calls that only LLVM lowers, to `llvm.x86.*`. On Rattle's back ends, detection answers false, so code that checks at run time takes its portable path there. Only code that skips the check is refused. | Its 6 `#[target_feature]` functions and 10 checks | 8 / 3 and 7 / 4 | 6 | 23 | 26.5% | 21% |
-| 3 | `asm!` as LLVM inline assembly. On Rattle's back ends it is refused, unless detection already keeps it from running. | The BMI2 Huffman loop | 7 / 1 | 3 | 26 | 27.0% | 22% |
-| 4 | Unsized types. Rattle has none: `&str`, `&[T]` and `Box<dyn A>` are two-word structs. Gzippy's subset (`NonNull<[u8]>`, `slice_from_raw_parts`, `*const dyn Any`) comes first, as a two-word raw pointer. Then come the corpus's cases: impls for `str`, `[T]` or `dyn A` of another crate's trait or with an associated type, and `type Target = [T]`. Each such impl is accepted only where it maps one to one onto an impl for the reference. Where it would change which impl runs (`Index::Output = str`, `ToOwned`), it is refused. | Its allocator and vectored writes | 48 / 18 | 20 | 46 | 36.0% | 26% |
-| 5 | `Simd<T, N>` lowered to LLVM vectors, not lane by lane, on the LLVM back end. Its MIR is unchanged, so Rattle's back ends keep their lowering. | Its SIMD speed | none | 5 | 51 | 36.0% | 26% |
-| 6 | `union`. A new definition kind with every field at offset 0, which the layout code already does for enum payloads. Reading a field is `unsafe`, as in Rust, and a field with a destructor must be `ManuallyDrop`. A read is a reinterpretation of bytes, so it is proved by hand. Unblocks `memchr`, and through it the regex stack. | `memchr` | 26 / 10 | 4 | 55 | 42.0% | 29% |
-| 7 | C variadic declarations. `fn open(path: *const c_char, flags: c_int, ...)` lowers to a `varargs` call on LLVM. On Rattle's back ends, a call passes integer and pointer arguments by the System V convention, with `%al` set to 0, the count of vector registers it uses. A float argument is refused there. | `libc` | 18 / 6 | 3 | 58 | 45.5% | 31% |
-| 8 | The cheap corpus causes: `serde_core`'s modules inside a macro, `Drop` bounds, `include!`, `log`'s `Location`, the syntax gaps (bare 2015 trait objects, an impl for a `dyn`), `u128` const generics, `repr(C)` and `repr(u8)` on enums, and `repr(packed)`. Also a `final` std method that a crate overrides, which is refused with a message naming the method, never silently rerouted. | `same-file` | 54 / 21 together | 22 | 80 | 60.0% | 38% |
-| 9 | Procedural macros and `danger vendor`. Each macro runs in a sandbox with rustc's toolchain, on every build that changes its input, cached by an input hash. `danger vendor` resolves a `Cargo.toml` as `scripts/corpus/lock.py` does, and pins sources by sha256. | `thiserror` | 49 / 19 | 20 | 100 | 73.5% | 45% |
-| 10 | Trait resolution gaps, fixed one typeck message at a time | | 38 / 10 | 10 | 110 | 91.5% | 54% |
-| 11 | Constants that depend on generic parameters, as functions of the parameter at monomorphization, as `constants_as_methods` already does | | 16 / 8 | 5 | 115 | 97.5% | 57% |
-| 12 | Build scripts, run in step 9's sandbox. `RUSTC` points at a probe shim that answers as Danger, so a build script's version and feature probes describe Danger, not rustc. Its `OUT_DIR` files and `cargo:rustc-cfg` lines are kept. One that links native code is refused. | | 5 / 1 | 5 | 120 | 100.0% | 58% |
+| 1 | `std` system calls and allocation: `writev`, `vmsplice`, `fcntl`, `lseek`, `sysconf`, `process::Command`, `env::set_var`, `read_volatile`, and `GlobalAlloc` with a thin-pointer allocator API. Also the rest of the corpus's std gap. Each is a library addition in `os::linux` and `std`, proved safe like the rest of `std`. | Replaces libc's wrappers and rpmalloc | 27 / 14 | 12 | 17 | 23.0% | 20% |
+| 1a | A file mapping: a MIR operation `map_file` beside `map_pages`, whose pages read as the file's bytes, with refinement proofs on both back ends. Then `mmap`, `munmap` and `madvise` as `unsafe` calls, and a read-only private mapping type. MIR knows only anonymous pages today, so a read through a mapped file has no meaning a proof could use. | Maps its input, which it copies today | none | 8 | 25 | 23.0% | 20% |
+| 1b | Dying by a received signal: a MIR ending "killed by signal N", beside `exit_group`, with refinement proofs in the back end's `Signals` proofs. Then `Signals` can end the process by the signal it received, after cleanup. The back end's theorem doesn't count an executable that signals itself as killed, so a system call alone would make that theorem false. No `sigaction` handler is added: a handler runs at any point and can't be verified. | Removes its partial output on SIGINT and dies by the signal; today it exits with 128 plus the number | none | 4 | 29 | 23.0% | 20% |
+| 2 | `core::arch`, `#[target_feature]` and `is_x86_feature_detected!`. The intrinsics gzippy and the corpus name are calls that only LLVM lowers, to `llvm.x86.*`. On Rattle's back ends, detection answers false, so code that checks at run time takes its portable path there. Only code that skips the check is refused. | Its 6 `#[target_feature]` functions and 10 checks | 8 / 3 and 7 / 4 | 6 | 35 | 26.5% | 21% |
+| 3 | `asm!` as LLVM inline assembly. On Rattle's back ends it is refused, unless detection already keeps it from running. | The BMI2 Huffman loop | 7 / 1 | 3 | 38 | 27.0% | 22% |
+| 4 | Unsized types. Rattle has none: `&str`, `&[T]` and `Box<dyn A>` are two-word structs. Gzippy's subset (`NonNull<[u8]>`, `slice_from_raw_parts`, `*const dyn Any`) comes first, as a two-word raw pointer. Then come the corpus's cases: impls for `str`, `[T]` or `dyn A` of another crate's trait or with an associated type, and `type Target = [T]`. Each such impl is accepted only where it maps one to one onto an impl for the reference. Where it would change which impl runs (`Index::Output = str`, `ToOwned`), it is refused. | Its allocator and vectored writes | 48 / 18 | 20 | 58 | 36.0% | 26% |
+| 5 | `Simd<T, N>` lowered to LLVM vectors, not lane by lane, on the LLVM back end. Its MIR is unchanged, so Rattle's back ends keep their lowering. | Its SIMD speed | none | 5 | 63 | 36.0% | 26% |
+| 6 | `union`. A new definition kind with every field at offset 0, which the layout code already does for enum payloads. Reading a field is `unsafe`, as in Rust, and a field with a destructor must be `ManuallyDrop`. A read is a reinterpretation of bytes, so it is proved by hand. Unblocks `memchr`, and through it the regex stack. | `memchr` | 26 / 10 | 4 | 67 | 42.0% | 29% |
+| 7 | C variadic declarations. `fn open(path: *const c_char, flags: c_int, ...)` lowers to a `varargs` call on LLVM. On Rattle's back ends, a call passes integer and pointer arguments by the System V convention, with `%al` set to 0, the count of vector registers it uses. A float argument is refused there. | `libc` | 18 / 6 | 3 | 70 | 45.5% | 31% |
+| 8 | The cheap corpus causes: `serde_core`'s modules inside a macro, `Drop` bounds, `include!`, `log`'s `Location`, the syntax gaps (bare 2015 trait objects, an impl for a `dyn`), `u128` const generics, `repr(C)` and `repr(u8)` on enums, and `repr(packed)`. Also a `final` std method that a crate overrides, which is refused with a message naming the method, never silently rerouted. | `same-file` | 54 / 21 together | 22 | 92 | 60.0% | 38% |
+| 9 | Procedural macros and `danger vendor`. Each macro runs in a sandbox with rustc's toolchain, on every build that changes its input, cached by an input hash. `danger vendor` resolves a `Cargo.toml` as `scripts/corpus/lock.py` does, and pins sources by sha256. | `thiserror` | 49 / 19 | 20 | 112 | 73.5% | 45% |
+| 10 | Trait resolution gaps, fixed one typeck message at a time | | 38 / 10 | 10 | 122 | 91.5% | 54% |
+| 11 | Constants that depend on generic parameters, as functions of the parameter at monomorphization, as `constants_as_methods` already does | | 16 / 8 | 5 | 127 | 97.5% | 57% |
+| 12 | Build scripts, run in step 9's sandbox. `RUSTC` points at a probe shim that answers as Danger, so a build script's version and feature probes describe Danger, not rustc. Its `OUT_DIR` files and `cargo:rustc-cfg` lines are kept. One that links native code is refused. | | 5 / 1 | 5 | 132 | 100.0% | 58% |
 
 ## What each step must keep
 
@@ -117,9 +121,9 @@ Columns:
 How long until an existing Rust program runs with Danger depends on the program:
 - **A single-file program with no dependencies:** today, if it is in the dialect's reach. 79% of
   the programs measured run identically on rustc and both back ends.
-- **gzippy:** after steps 1 to 5, about 10 agent-weeks. Its port tree already builds and runs with
+- **gzippy:** after steps 1 to 5, about 13 agent-weeks. Its port tree already builds and runs with
   stubs ([gzippy-port.md](gzippy-port.md)); these steps replace the stubs.
-- **A typical crate from crates.io:** about 24 agent-weeks of serial work for 58–100% of the top 200
+- **A typical crate from crates.io:** about 26 agent-weeks of serial work for 58–100% of the top 200
   to compile. Steps that touch different passes can run in parallel.
 
 Every estimate is a judgment, not a measurement. The corpus delta after each step is the

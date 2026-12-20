@@ -112,7 +112,7 @@ lists what it lacks. Each gap that matters to Danger, and what the fork does abo
 | Run-time overflow and bounds checks | Proof obligations in plain Rattle; run-time checks in the Rust dialect | Process bodies are written in the Rust dialect until Danger's steps carry contracts. |
 | Compile-time errors for types that are too large or recursive | Some abort at run time in generic code | Inherited. The checker reports such an abort as an assertion failure, but only within the model's bounds. |
 | crates.io, Cargo, build scripts, procedural macros | None | Inherited. A Danger program can use only Rattle's standard library and what is vendored as source. |
-| `static mut`, `union`, `repr(packed)`, `asm!`, `include_bytes!` | Missing | Inherited. Danger's `shared` state never needed `static mut`. |
+| `union`, `repr(packed)`, `asm!` | Missing | Inherited. `static mut` and `include_bytes!` are in the Rust dialect only; Danger's `shared` state never needed `static mut`. |
 | Line tables and unwind tables for debuggers and profilers | Function names only | Inherited, so a native-side failure has no source line. The model side is unaffected: its traces name source lines. |
 | Maintenance, tooling, community | A research preview, unmaintained | The fork carries Rattle alone. Keeping the back ends byte-identical keeps upstream fixes mergeable if any arrive. |
 
