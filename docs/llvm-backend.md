@@ -281,12 +281,13 @@ as the wrapping intrinsics. It takes `<<` and `>>` amounts modulo the width, and
 on `/`, `%` and indices, as rustc does. A 128-bit shift amount keeps its low 64 bits before the
 width's mask, so `1u32 << ((1u128 << 64) + 5)` is 32, as under rustc; a checked shift still
 saturates it, so it stays out of range and panics. The standard library is built in the same mode
-as the program (`tools/mir-llvm/library.sh`, cached per mode). That changes nothing yet: the mode
-reaches only Rust-dialect code, and the library is Rattle-dialect throughout. So integer `sum` and
-`product`, which combine through the checked `Add::add` and `Mul::mul`, still panic on overflow in
-release, where rustc's wrap (`#[rustc_inherit_overflow_checks]`). Moving them to Rust-dialect
-helpers was tried, and core's theorem check refused the helpers' contracts: a checked operator in
-Rust dialect reaches an abort the prover cannot bound (see the open lemmas). The LLVM path and Rattle O3 compile that same MIR. Before
+as the program (`tools/mir-llvm/library.sh`, cached per mode). The mode reaches only Rust-dialect
+code, so integer `sum` and `product` step through Rust-dialect helpers in
+`library/core/src/iter/accumulate.rt`, whose `+` and `*` wrap in release as rustc's do
+(`#[rustc_inherit_overflow_checks]`). Their contract is the total wrapped to the type's width,
+which holds in both modes. A 128-bit `*` wraps in place as the low half of `overflowing_mul`, as
+the narrower ones do, so 128-bit `+`, `-` and `*` all wrap; `scripts/release-wrap.sh` checks that Rattle
+O3 and LLVM print what `rustc -O` prints. The LLVM path and Rattle O3 compile that same MIR. Before
 this, every build kept the checks. In `bench/collatz.rs` LLVM's optimizer removed none of the
 four checks in the hot loop, and checked collatz ran 1.52 times as long as under `rustc -O`.
 
@@ -727,6 +728,3 @@ its own test, comparing `size_of` and tag placement for every type in std agains
 7. **Real AArch64 hardware** for timing. qemu gives correctness, not speed.
 8. **PGO is not cheap.** compiler-rt's profile runtime needs libc, and the runtime is
    freestanding. It needs a freestanding profile writer first.
-9. **128-bit `*` still panics on overflow in release.** `+` and `-` wrap, as the wrapping
-   intrinsics take 128 bits, but MIR has no wrapping multiply lang item for the library's checked
-   `mul` to give way to. Adding one touches the lang-item tables in the logic and their proofs.
