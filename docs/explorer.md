@@ -90,7 +90,7 @@ replays every state from the start on a fresh machine, which checks the cache.
 | `--fine` | sends and unlocks get their own transitions | plain accesses get their own transitions |
 | Weak memory | release/acquire views per location | the interpreter's: message ages chosen per atomic read, `SeqCst` through a fenced view |
 | Races | a robustness check (`Races.antt`) | the interpreter's happens-before race detector, a fault |
-| Fairness, liveness | weak per process, strong per mailbox sender; `~>` and `eventually always` | weak per thread, `--fair` naming the fair procs; `--leads-to` and `--eventually-always`; no strong fairness yet |
+| Fairness, liveness | weak per process, strong per mailbox sender; `~>` and `eventually always` | weak per thread, `--fair` naming the fair procs; strong per mailbox sender, and per thread for procs `--strong` names; `--leads-to` and `--eventually-always` |
 | Refinement | `map`, `init`, `next` on every edge | the same, on every explored step, with images compared by their bytes |
 | Process names | `NAME[k]` | a thread whose outermost function is `proc_NAME` is `NAME[k]`, `k` counting that proc's threads in spawn order |
 
@@ -102,7 +102,8 @@ visible operations.
 
 ## Proof obligations
 
-None of these is proved yet. Each is stated so that a proof in `proofs/` can discharge it.
+Except where a proof is named, none of these is proved yet. Each is stated so that a proof in
+`proofs/` can discharge it.
 
 - **The step reduction.** For a program without data races, every state that an interleaving of
   single statements reaches agrees, on everything an invariant or a later visible operation can
@@ -316,6 +317,44 @@ does the same; `explore/refines.rs` is one.
 **Danger programs.** A program lowered from Danger, marked by the `__dg_total` its lowering
 defines, gets `--model-heap` unless `--no-model-heap` says otherwise.
 
+**Reduced steps.** In a lowered Danger program a step takes the shape `(R|N) L*` of
+`Reduction.antt`, unless `--no-reduction` says otherwise: one operation, then left movers up to
+the start of the next operation. A `std::danger` call is sorted by its name
+(`Reduction::kind` in `machine.rt`):
+
+- an operation: the model build's `operation`, `send`, `receive`, `lock`, a gate's `wait`, `open`
+  and `is_open`, `spin_wait`, `finish`, and the model reads `is_at`, `is_done` and `variable`;
+- `leave`, which the lowering calls just before a mailbox, lock or gate operation, opens that
+  operation's step without being one;
+- an unlock, `Locked`'s `drop`, is a left mover, and the step takes no operation after it;
+  under a liveness property it is an operation, as `check.rs` splits it (`Lassos.antt`);
+- anything else, such as `Pid::new`, `choose` or a held lock's `deref`, is the process's own
+  work and joins the step.
+
+Outside `std::danger`, an operation starts where a thread enters `core::sync::atomic`, `std` or
+`os` code outside the `--opaque` paths. A second visible operation in one step with no such entry
+before it is counted, and the bounds name it as `UNSOUND`. None of this has been built yet: it
+is on the fork's `wip/explorer`, for the integration build to compile and measure.
+
+A send stays an operation: `Mailboxes` keeps one FIFO queue per receiver, and sends from two
+senders to one queue do not commute (design review §1.1). `World.antt` proves sends left movers
+for per-sender channels, which the fork's runtime does not have.
+
+`Merging.antt` discharges the obligation. Its state is `World.antt`'s channels and locks, a
+memory, and each process's own locals; a step is a World operation with a change to its process's
+locals, an operation on memory and locals, or local work. `local_work_moves_left` and
+`an_unlock_with_local_work_moves_left` give the left movers, and
+`merged_steps_reach_every_state` instantiates `Reduction.antt`'s `reduction`: every run of single
+steps reaches its final state by a run of merged steps. Plain accesses inside a step stay under
+the step reduction's obligation above.
+
+**Daemons.** `--daemon PROC,..` names procs that run forever by design, as a Danger `daemon`
+does. A model build's `main` joins them, so a state where no thread can move and every live
+thread but `main` runs a daemon proc is the run's end, judged like a run that returned: final
+invariants, refinement and liveness, as `check.rs` leaves daemons out of its deadlock check. A
+native build leaves them unjoined, and a run that ends while a daemon waits is not `BLOCKED
+FOREVER`.
+
 ## Gaps
 
 - Two endless threads cost tens of thousands of states, and two endless writers to one atomic
@@ -325,7 +364,9 @@ defines, gets `--model-heap` unless `--no-model-heap` says otherwise.
   on one lock, past 1,000,000. A likely cause is that each atomic keeps its 16 newest writes, each
   with its own view, even those no thread can read any more: a `SeqCst` access never reads below
   the global view. Dropping a write older than every thread's oldest readable one would merge
-  them; its obligation is that such a write is never read nor placed after again. Under
+  them; its obligation is that such a write is never read nor placed after again. The explorer
+  now drops them after every step (`History::prune`, fork `wip/explorer`, not yet built or
+  measured), on the argument that views only grow. Under
   `--preemptions 2` or `3` the search ends, but the starving cycle costs a preemption each round,
   so it is not in the bounded graph. Until then, `lock_lasso.rs` cannot show its `FAIL`.
 - Refinement, strong fairness and the `--spec` explorer are not ported. Strong fairness is per
