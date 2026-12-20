@@ -1,0 +1,153 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+/// The build host's shell when `DANGER_BUILD_HOST` is unset: it reads a bash script on standard
+/// input, as the user that owns the Rattle fork's build.
+pub const DEFAULT_BUILD_HOST: &str = r#"ssh -o BatchMode=yes diligence "pct exec 222 -- su - builder -c 'bash -s'""#;
+
+const BUILD_SCRIPT: &str = include_str!("../../../scripts/rattle-build.sh");
+const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backend {
+    Rustc,
+    Rattle,
+    RattleO3,
+    Llvm,
+}
+
+impl Backend {
+    pub fn parse(name: &str) -> Result<Backend, String> {
+        match name {
+            "rustc" => Ok(Backend::Rustc),
+            "rattle" => Ok(Backend::Rattle),
+            "rattle-o3" => Ok(Backend::RattleO3),
+            "llvm" => Ok(Backend::Llvm),
+            other => Err(format!("no back end {other}: use rustc, rattle, rattle-o3 or llvm")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Rustc => "rustc",
+            Backend::Rattle => "rattle",
+            Backend::RattleO3 => "rattle-o3",
+            Backend::Llvm => "llvm",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    X86_64,
+    Aarch64,
+}
+
+impl Target {
+    pub fn parse(name: &str) -> Result<Target, String> {
+        match name {
+            "x86_64" | "x86-64" => Ok(Target::X86_64),
+            "aarch64" | "arm64" => Ok(Target::Aarch64),
+            other => Err(format!("no target {other}: use x86_64 or aarch64")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::X86_64 => "x86_64",
+            Target::Aarch64 => "aarch64",
+        }
+    }
+}
+
+/// One native build of a single-file program.
+pub struct Build<'a> {
+    pub source: &'a Path,
+    pub crate_name: &'a str,
+    pub variants: &'a [String],
+    pub backend: Backend,
+    pub target: Target,
+    pub output: &'a Path,
+}
+
+impl Build<'_> {
+    pub fn run(&self) -> Result<(), String> {
+        if self.target == Target::Aarch64 && self.backend != Backend::Llvm {
+            return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", self.backend.name()));
+        }
+        if let Some(dir) = self.output.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let started = Instant::now();
+        match self.backend {
+            Backend::Rustc => self.rustc()?,
+            _ => self.on_build_host()?,
+        }
+        eprintln!("danger: {} back end {:.2} s", self.describe(), started.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        match self.target {
+            Target::X86_64 => self.backend.name().to_string(),
+            Target::Aarch64 => format!("{} aarch64", self.backend.name()),
+        }
+    }
+
+    fn rustc(&self) -> Result<(), String> {
+        let mut rustc = Command::new("rustc");
+        rustc.args(["--edition", "2021", "-O", "-C", "strip=debuginfo", "--crate-name", self.crate_name, "-o"]).arg(self.output).arg(self.source);
+        for v in self.variants {
+            rustc.arg("--cfg").arg(format!("feature=\"{v}\""));
+        }
+        let status = rustc.status().map_err(|e| format!("cannot run rustc: {e}"))?;
+        if !status.success() {
+            return Err(format!("rustc rejected the generated program {}", self.source.display()));
+        }
+        Ok(())
+    }
+
+    /// Sends the program and `scripts/rattle-build.sh` to the build host's shell, which builds it
+    /// there and writes the executable to standard output.
+    fn on_build_host(&self) -> Result<(), String> {
+        let program = std::fs::read_to_string(self.source).map_err(|e| format!("cannot read {}: {e}", self.source.display()))?;
+        if program.contains(END_OF_TEXT) {
+            return Err(format!("{} contains {END_OF_TEXT}, which ends the text sent to the build host", self.source.display()));
+        }
+        let features: String = self.variants.iter().map(|v| format!(" --feature {v}")).collect();
+        let dir = format!("\"$HOME/dg/build/{}-{}-{}\"", self.crate_name, self.backend.name(), self.target.name());
+        let script = format!(
+            "set -euo pipefail\nmkdir -p {dir}\ncat > {dir}/rattle-build.sh <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
+             cat > {dir}/{name}.rs <<'{END_OF_TEXT}'\n{program}{END_OF_TEXT}\n\
+             bash {dir}/rattle-build.sh --backend {backend} --target {target}{features} {dir}/{name}.rs {dir}/{name} >&2\n\
+             cat {dir}/{name}\n",
+            name = self.crate_name,
+            backend = self.backend.name(),
+            target = self.target.name(),
+        );
+        let host = std::env::var("DANGER_BUILD_HOST").unwrap_or_else(|_| DEFAULT_BUILD_HOST.to_string());
+        let mut shell = Command::new("sh")
+            .arg("-c")
+            .arg(&host)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start the build host's shell `{host}`: {e}"))?;
+        shell.stdin.take().expect("stdin is piped").write_all(script.as_bytes()).map_err(|e| format!("cannot send the build to `{host}`: {e}"))?;
+        let output = shell.wait_with_output().map_err(|e| format!("the build host's shell failed: {e}"))?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err(format!("the {} build of {} failed on the build host (`{host}`)", self.describe(), self.source.display()));
+        }
+        write_executable(self.output, &output.stdout)
+    }
+}
+
+fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let partial = PathBuf::from(format!("{}.partial", path.display()));
+    std::fs::write(&partial, bytes).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
+    std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    std::fs::rename(&partial, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}

@@ -1,4 +1,5 @@
 mod ast;
+mod backend;
 mod diag;
 mod gen;
 mod lexer;
@@ -16,6 +17,7 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use ast::{Program, Verdict};
+use backend::{Backend, Target};
 
 const USAGE: &str = "usage:
   danger check <file.dg> [--variant NAME]... [--model NAME] [--spec NAME] [--fine] [-- checker options]
@@ -27,10 +29,26 @@ const USAGE: &str = "usage:
   danger test <file.dg> [--quick] [-- checker options]
       Check every `expect` in the file in both atomicity modes, and each spec that states
       properties of its own. --quick skips expectations marked #[slow].
-  danger run <file.dg> [--variant NAME]...
-      Build the native program (real threads, real atomics, aux code erased) and run it.
+  danger run <file.dg> [--variant NAME]... [--backend NAME] [--target NAME]
+      Build the native program (real threads, real atomics, aux code erased) and run it. An
+      AArch64 build runs under qemu-aarch64.
+  danger build <file.dg> [--variant NAME]... [--backend NAME] [--target NAME] [--output PATH]
+      Build the native program and print the executable's path. The program is one Rust file,
+      which every back end compiles unchanged:
+        rustc      rustc -O, here (the default)
+        rattle     the Rattle fork's own back end, unoptimized
+        rattle-o3  the Rattle fork's own back end at -O3
+        llvm       the fork's MIR, through tools/mir-llvm and clang-19; --target aarch64 too
+      The Rattle back ends build on the build host: DANGER_BUILD_HOST is a shell command that runs
+      the bash script on its standard input there, default:
+        {build_host}
+      scripts/rattle-build.sh --help lists the paths it uses on that host.
   danger emit <file.dg> [--variant NAME]... [--model NAME]
       Write the generated Rust for both builds and print where it went.";
+
+fn usage() -> String {
+    USAGE.replace("{build_host}", backend::DEFAULT_BUILD_HOST)
+}
 
 struct Invocation {
     command: String,
@@ -40,16 +58,19 @@ struct Invocation {
     spec: Option<String>,
     fine: bool,
     quick: bool,
+    backend: Backend,
+    target: Target,
+    output: Option<PathBuf>,
     passthrough: Vec<String>,
 }
 
 fn parse_args() -> Result<Invocation, String> {
     let mut args = std::env::args().skip(1);
-    let command = args.next().ok_or(USAGE)?;
-    if !matches!(command.as_str(), "check" | "test" | "run" | "emit") {
-        return Err(USAGE.into());
+    let command = args.next().ok_or_else(usage)?;
+    if !matches!(command.as_str(), "check" | "test" | "run" | "build" | "emit") {
+        return Err(usage());
     }
-    let file = PathBuf::from(args.next().ok_or(USAGE)?);
+    let file = PathBuf::from(args.next().ok_or_else(usage)?);
     let mut invocation = Invocation {
         command,
         file,
@@ -58,6 +79,9 @@ fn parse_args() -> Result<Invocation, String> {
         spec: None,
         fine: false,
         quick: false,
+        backend: Backend::Rustc,
+        target: Target::X86_64,
+        output: None,
         passthrough: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -67,8 +91,11 @@ fn parse_args() -> Result<Invocation, String> {
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
             "--fine" => invocation.fine = true,
             "--quick" => invocation.quick = true,
+            "--backend" => invocation.backend = Backend::parse(&args.next().ok_or("--backend takes a name")?)?,
+            "--target" => invocation.target = Target::parse(&args.next().ok_or("--target takes a name")?)?,
+            "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
             "--" => invocation.passthrough.extend(args.by_ref()),
-            other => return Err(format!("unknown option {other}\n{USAGE}")),
+            other => return Err(format!("unknown option {other}\n{}", usage())),
         }
     }
     Ok(invocation)
@@ -118,7 +145,7 @@ impl Source {
         let started = Instant::now();
         let native_program = self.program.for_build(ast::Only::Native);
         let (native_symbols, _) = sema::analyze(&native_program).map_err(located)?;
-        let native_rs = native::generate(&native_program, &native_symbols, &self.stem);
+        let native_rs = native::standalone(&native_program, &native_symbols, &self.stem);
         let mut model_program = self.program.for_build(ast::Only::Model);
         let constraints = model_program.apply_model(model).map_err(located)?;
         let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
@@ -129,26 +156,53 @@ impl Source {
         let feature_table: String = self.variants.iter().map(|f| format!("{f} = []\n")).collect();
         let manifest = format!(
             "[package]\nname = \"dg_{}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n\n\
-             [[bin]]\nname = \"{0}-native\"\npath = \"src/native.rs\"\n\n[[bin]]\nname = \"{0}-check\"\npath = \"src/check.rs\"\n\n\
+             [[bin]]\nname = \"{0}-check\"\npath = \"src/check.rs\"\n\n\
              [features]\n{feature_table}\n[dependencies]\ndanger-rt = {{ path = \"{}\" }}\n\n\
              [profile.release]\ndebug = 1\npanic = \"unwind\"\n",
             self.stem,
             repo_root().join("crates").join("danger-rt").display()
         );
         write_if_changed(&self.crate_dir.join("Cargo.toml"), &manifest)?;
-        write_if_changed(&self.crate_dir.join("src").join("native.rs"), &native_rs)?;
+        write_if_changed(&self.native_source(), &native_rs)?;
         write_if_changed(&self.crate_dir.join("src").join("check.rs"), &model_rs)?;
         Ok(symbols.weak_orderings())
     }
 
-    fn build(&self, bin: &str, variants: &[String]) -> Result<PathBuf, String> {
-        for v in variants {
-            if !self.variants.contains(v) {
-                return Err(format!("{} declares no `variant {v};`", self.display));
-            }
+    /// The native program, one file that every back end compiles.
+    fn native_source(&self) -> PathBuf {
+        self.crate_dir.join(format!("{}.rs", self.stem))
+    }
+
+    fn known_variants(&self, variants: &[String]) -> Result<(), String> {
+        match variants.iter().find(|v| !self.variants.contains(v)) {
+            Some(v) => Err(format!("{} declares no `variant {v};`", self.display)),
+            None => Ok(()),
         }
+    }
+
+    fn build_native(&self, invocation: &Invocation) -> Result<PathBuf, String> {
+        self.known_variants(&invocation.variants)?;
+        let output = invocation.output.clone().unwrap_or_else(|| {
+            let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
+            let target = if invocation.target == Target::Aarch64 { "-aarch64" } else { "" };
+            repo_root().join("target").join("danger-build").join(format!("{}{variants}-{}{target}", self.stem, invocation.backend.name()))
+        });
+        backend::Build {
+            source: &self.native_source(),
+            crate_name: &self.stem,
+            variants: &invocation.variants,
+            backend: invocation.backend,
+            target: invocation.target,
+            output: &output,
+        }
+        .run()?;
+        Ok(output)
+    }
+
+    fn build_checker(&self, variants: &[String]) -> Result<PathBuf, String> {
+        self.known_variants(variants)?;
         let target_dir = repo_root().join("target").join("danger-build");
-        let bin = format!("{}-{bin}", self.stem);
+        let bin = format!("{}-check", self.stem);
         let started = Instant::now();
         let mut cargo = Command::new("cargo");
         cargo
@@ -166,7 +220,7 @@ impl Source {
                 self.crate_dir.display()
             ));
         }
-        eprintln!("danger: rustc back end {:.2} s", started.elapsed().as_secs_f64());
+        eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
         Ok(target_dir.join("release").join(bin))
     }
 }
@@ -182,9 +236,22 @@ fn drive() -> Result<ExitCode, String> {
         println!("{}", source.crate_dir.display());
         return Ok(ExitCode::SUCCESS);
     }
-    let bin = if invocation.command == "check" { "check" } else { "native" };
-    let binary = source.build(bin, &invocation.variants)?;
-    let mut run = Command::new(binary);
+    if invocation.command == "build" {
+        println!("{}", source.build_native(&invocation)?.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut run = if invocation.command == "check" {
+        Command::new(source.build_checker(&invocation.variants)?)
+    } else {
+        let binary = source.build_native(&invocation)?;
+        if invocation.target == Target::Aarch64 && std::env::consts::ARCH != "aarch64" {
+            let mut qemu = Command::new("qemu-aarch64");
+            qemu.arg(binary);
+            qemu
+        } else {
+            Command::new(binary)
+        }
+    };
     run.args(&invocation.passthrough);
     if invocation.fine {
         run.arg("--fine");
@@ -192,7 +259,7 @@ fn drive() -> Result<ExitCode, String> {
     if let Some(spec) = &invocation.spec {
         run.env("DANGER_SPEC", spec);
     }
-    let status = run.status().map_err(|e| format!("cannot run {bin}: {e}"))?;
+    let status = run.status().map_err(|e| format!("cannot run {}: {e}", source.display))?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
@@ -250,7 +317,7 @@ fn test(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
             weak |= source.generate(run.model.as_deref())?;
             generated_for = Some(run.model.clone());
         }
-        let binary = source.build("check", &run.variants)?;
+        let binary = source.build_checker(&run.variants)?;
         let started = Instant::now();
         let mut command = Command::new(binary);
         command.args(&invocation.passthrough);

@@ -11,6 +11,21 @@ fn atomic_type(prim: &str) -> String {
     format!("std::sync::atomic::Atomic{first}{}", chars.as_str())
 }
 
+const RUNTIME_NATIVE: &str = include_str!("../../danger-rt/src/native.rs");
+const RUNTIME_PID: &str = include_str!("../../danger-rt/src/pid.rs");
+
+/// The native program as one file that needs no crate but `std`: `danger-rt`'s native runtime is
+/// spliced in as the module `danger_rt`, so rustc and the Rattle fork compile the same text.
+pub fn standalone(program: &Program, symbols: &Symbols, name: &str) -> String {
+    let mut out = generate(program, symbols, name);
+    write!(
+        out,
+        "\npub mod danger_rt {{\npub mod native {{\n{RUNTIME_NATIVE}}}\n\npub mod pid {{\n{RUNTIME_PID}}}\n\npub use pid::{{NoMailbox, Pid, Sender}};\n}}\n"
+    )
+    .unwrap();
+    out
+}
+
 pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
     let mut out = String::from(gen::LINT_ALLOWS);
     out.push_str("use danger_rt::{Pid, Sender};\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n");

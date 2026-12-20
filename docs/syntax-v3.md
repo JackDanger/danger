@@ -955,8 +955,9 @@ each state. `received` and `result` carry types for the prototype's inference, a
 
 ## The prototype
 
-`dangerc` compiles a `.dg` file into two Rust crates, as v2 did: a native build on OS threads and
-`std` atomics, and a model that `danger-rt` explores. [PROTOTYPE.md](../PROTOTYPE.md) gives the
+`dangerc` compiles a `.dg` file into two Rust programs, as v2 did: a native build on OS threads
+and `std` atomics, and a model that `danger-rt` explores. The native build is one file that
+rustc, the Rattle fork's own back end and its LLVM back end all compile. [PROTOTYPE.md](../PROTOTYPE.md) gives the
 lowering. This section says how the prototype differs from the rest of this page.
 
 **Implemented as specified:** every item and statement in [the grammar](#the-grammar) except

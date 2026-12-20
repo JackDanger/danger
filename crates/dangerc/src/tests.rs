@@ -1,4 +1,5 @@
 use crate::ast::Only;
+use crate::backend::{Backend, Build, Target};
 use crate::{lexer, model, native, parser, sema};
 
 fn compile(source: &str) -> Result<(String, String), String> {
@@ -10,7 +11,7 @@ fn compile(source: &str) -> Result<(String, String), String> {
     let constraints = model_program.apply_model(None).map_err(|e| e.to_string())?;
     let (symbols, infos) = sema::analyze(&model_program).map_err(|e| e.to_string())?;
     let model_rs = model::generate(&model_program, &symbols, &infos, &constraints, "test").map_err(|e| e.to_string())?;
-    Ok((native::generate(&native_program, &native_symbols, "test"), model_rs))
+    Ok((native::standalone(&native_program, &native_symbols, "test"), model_rs))
 }
 
 fn compiles(source: &str) -> (String, String) {
@@ -24,6 +25,38 @@ fn rejected(source: &str) -> String {
 fn rejected_with(source: &str, message: &str) {
     let error = rejected(source);
     assert!(error.contains(message), "expected `{message}` in: {error}");
+}
+
+#[test]
+fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_variants_as_features() {
+    let (native_rs, _) = compiles(
+        "variant loud;\nshared n: u64 = 0;\nproc p[i in 0..2] { let r: u64 = choose(0..u128::MAX) as u64; fetch n += 1 + r - r; }\n\
+         proc q { let v = load n until |v| v == 2; if loud { log!(\"loud {v}\"); } else { log!(\"quiet {v}\"); } }",
+    );
+    let dir = std::env::temp_dir().join(format!("dangerc-standalone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("test.rs");
+    std::fs::write(&source, &native_rs).unwrap();
+    for (variants, expected) in [(vec![], "quiet 2\n"), (vec!["loud".to_string()], "loud 2\n")] {
+        let output = dir.join(format!("test{}", variants.len()));
+        Build { source: &source, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::X86_64, output: &output }
+            .run()
+            .unwrap();
+        let run = std::process::Command::new(&output).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected);
+    }
+}
+
+#[test]
+fn only_the_llvm_back_end_targets_aarch64() {
+    let source = std::path::Path::new("unused.rs");
+    for backend in [Backend::Rustc, Backend::Rattle, Backend::RattleO3] {
+        let build = Build { source, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, output: source };
+        assert!(build.run().unwrap_err().contains("x86-64 only"));
+    }
+    assert_eq!(Backend::parse("rattle-o3"), Ok(Backend::RattleO3));
+    assert!(Backend::parse("gcc").is_err());
 }
 
 const MESSAGES: &str = "#[derive(Clone, Copy)]\nenum Msg { Ping, Pong }\n";
