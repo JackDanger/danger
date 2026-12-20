@@ -22,7 +22,7 @@ Each claim below is marked by how it is known:
 | 1 | Where cleanup paths come from | The front end writes them as ordinary MIR: a check after each call that may unwind, guarding a tail of drops. No new statement. A few library functions with known ids give the checks their meaning. `mir-llvm` turns each check into an `invoke` and a landing pad. |
 | 2 | Linear values | A call site with a live linear value is a barrier. A panic whose search reaches a barrier aborts at the panic point, before any destructor runs. |
 | 3 | Runtime | LLVM's libunwind, linked statically, with Danger's own personality function in C. Two-phase. Exception objects come from a per-thread pool. |
-| 4 | Library | The Rust dialect's `Mutex` poisons as Rust's does. `join` returns `Err`. `UnwindSafe` stays implemented for every type. Library code is a barrier until marked `#[unwinds]`. |
+| 4 | Library | Safe library code, with no `unsafe` and no write to an invariant-carrying field, may be unwound through, decided by the compiler. Library code with `unsafe` is a barrier until a proof goal for it checks. No function is ever cleared by audit. The Rust dialect's `Mutex` poisons as Rust's does, and `join` returns `Err`. |
 | 5 | Mixing | An abort crate's frames are barriers. Library functions are compiled once per caller mode, so an abort crate's code does not change. `extern "C"` is a barrier both ways. `"C-unwind"` is refused until the C ABI path exists. |
 | 6 | Model | A panic is local control flow, not a transition. A caught panic is ordinary behavior. A panic that reaches a barrier or a thread's root is a violation, as now. |
 | 7 | Speed | A program with no unwind crate gets byte-identical LLVM IR. An unwind crate pays what `rustc -O` pays: tables, cold code, and the poison check. |
@@ -420,27 +420,43 @@ refused (`Error::MoveOutOfBorrowed`, **read**: `compiler/elaborate/src/error.rt`
 `walk/places/uses.rt`). A type with a `ghost` invariant can: code in its crate may break the
 invariant between two calls and restore it before the borrow ends.
 
-**The rule:** in an inherit crate, every checked call site is a barrier unless its function is
-marked `#[unwinds]`. In an unwind crate, a function with an `unsafe` block, or one that writes a
-field of a type with a `ghost` invariant, is a barrier at every site unless marked `#[unwinds]`.
+**The rule,** decided by the compiler and never by a reader:
 
-`#[unwinds]` claims: at each call that may unwind, every value a tail will drop and every value
-behind a `&mut` the function holds satisfies its type's invariant. Until `compiler/proving`
-generates that as a goal (U10), the mark is an audit and verdicts list it as assumed.
+- **Safe functions unwind.** A function with no `unsafe` block and no write to a field of a type
+  with a `ghost` invariant may be unwound through, in the library and in user crates alike. The
+  compiler checks both conditions. This rests on `safe_code_stays_typed_after_a_tail`, below,
+  which is proved before any code relies on it (U1).
+- **Functions with `unsafe` are barriers.** So is any function that writes an invariant-carrying
+  field. A panic whose search reaches one aborts at the panic point, before any destructor runs,
+  exactly as every panic does today.
+- **A barrier is lifted only by proof.** `#[unwinds]` on a function states: at each call that
+  may unwind, every value a tail will drop and every value behind a `&mut` the function holds
+  satisfies its type's invariant. The mark is accepted only when `compiler/proving` generates
+  that goal and the goal checks (U10). Until that goal exists, the mark is refused. There is no
+  audited list, and a verdict never assumes one.
 
-**Marked first,** because a `catch_unwind` around ordinary Rust code is useless without them:
-`Option` and `Result` combinators, the iterator adapters and `fold`, `Vec` (`push`, `extend`,
-`from_iter`, `retain`, `drain`, `sort_by`), `String`, `Box`, `Rc`, `Arc`, `HashMap`, `VecDeque`,
-`fmt`, `thread`, and `sync`. Rust's library guards these with drop guards (`SetLenOnDrop` and its
-kin), and each marked function needs the same care or a proof.
+The default is therefore the abort meaning Danger has today, so the worst case of a missing proof
+is an abort Rust would not have had, never a double free.
+
+**What this leaves aborting until its proofs exist:** a panic that unwinds through `Vec`'s
+`push`, `extend`, `retain`, `drain` or `sort_by`, through `HashMap`, `VecDeque`, `Rc`, `Arc`, or
+any other function whose body has `unsafe`. That covers a panic in a `sort_by` comparator, a
+`retain` closure or a `HashMap` key's `hash`. A panic raised in user code and caught by user code
+with only safe frames between, including `Option` and `Result` combinators, iterator adapters
+over safe sources, `fmt` and `String` formatting, is caught as in Rust. U10 lifts barriers one
+proved function at a time, in the order the crate corpus says they are reached.
+
+**Recovery is a restart first.** Danger's recommended way to survive a panic is a supervised
+restart of the `proc` that panicked, which the checker explores as a crash transition and which
+needs no unwinding at all. `catch_unwind` exists so that Rust code which relies on it compiles
+and behaves as in Rust wherever its frames are safe.
 
 **To prove,** `safe_code_stays_typed_after_a_tail` in `Landing.antt`: for a function with no
 `unsafe` and no write to an invariant-carrying field, after any tail runs, every place still
-reachable holds a value of its type. This is the claim that lets unmarked safe code in an unwind
-crate run its cleanup. I am not sure it holds for every construct. The cases I have not ruled
-out are an emptied `Box` (`Use::Emptied` in `drops.rt`), a pinned value, and a coroutine frame
-that unwinds in `poll`. Until it is proved for each, a site inside a coroutine's `poll` and a
-site with an emptied box in scope are barriers.
+reachable holds a value of its type. The cases not yet ruled out are an emptied `Box`
+(`Use::Emptied` in `drops.rt`), a pinned value, and a coroutine frame that unwinds in `poll`.
+Until the proof covers each, a site inside a coroutine's `poll` and a site with an emptied box
+in scope are barriers.
 
 ### `Mutex` poisoning
 
@@ -463,10 +479,13 @@ today. What changes is that the result can be `Err`.
   only if that is not zero, a read of the thread's count. In the abort flavor it is `false`, and
   the guard's code is today's.
 
-**Layout is shared by both flavors,** since an abort crate and an unwind crate may share a
-`Mutex`. So the flag exists in every program. It fits in the padding after the futex word when
-`T` is aligned to 8 bytes, and otherwise the dialect's `Mutex<T>` grows by up to 4 bytes. No
-instruction is added in a program with no unwind crate.
+**The flag exists only in a program that has an unwind crate.** Within one program the layout
+is shared by both flavors, since an abort crate and an unwind crate may share a `Mutex`. Unwind
+programs are built only by the LLVM back end, which compiles the whole program, so the layout is
+chosen per program. A program with no unwind crate keeps today's `Mutex<T>`, byte for byte and
+instruction for instruction. In an unwind program the flag fits in the padding after the futex
+word when `T` is aligned to 8 bytes, and otherwise `Mutex<T>` grows by up to 4 bytes there,
+which `rustc`'s `Mutex<T>` pays too.
 
 ### `UnwindSafe` and `RefUnwindSafe`
 
@@ -654,7 +673,6 @@ mutual_exclusion: holds                         checked, workers = 3
               so this run set equals the abort meaning's (Landing.antt,
               runs_agree_before_the_first_raise)
   back end:   LLVM. Trusted: mir-llvm, LLVM 19, lld, runtime.c, unwind.c, libunwind
-  assumed:    #[unwinds] on 41 library functions (audited, not proved)
 ```
 
 When a panic is reachable, the `panics` line changes:
@@ -676,7 +694,7 @@ The rules:
   - Any other proved fact holds on every run up to the first caught panic. After one, an
     `ensures` of a function that returned still holds, but a type invariant of a value that an
     unwound function was changing may not. The verdict prints "proved for runs without a caught
-    panic" for these, unless every function that writes the type is `#[unwinds]` by proof.
+    panic" for these, unless every function that writes the type is `#[unwinds]`.
 - **A barrier abort is a violation,** listed with its site and cause.
 - **"Proved, LLVM"** keeps its meaning from syntax-v3: the theorem reaches MIR, and the
   translation is trusted. For an unwind crate the trusted list also names `unwind.c`, libunwind,
@@ -697,7 +715,8 @@ names, before U1 starts.
 
 **U1. The proofs the form rests on.** `proofs/src/Landing.antt` with
 `tables_agree_with_checked_returns`, `runs_agree_before_the_first_raise`,
-`a_tail_drops_each_full_part_once` and `a_linear_value_is_never_popped`.
+`a_tail_drops_each_full_part_once`, `a_linear_value_is_never_popped` and
+`safe_code_stays_typed_after_a_tail`, or the barriers that stand in for its open cases.
 *Done when:* `proofs/check.sh` passes and `proofs/README.md` has their rows.
 
 **U2. The runtime.** `runtime/unwind.c`, the vendored libunwind, and `compile.sh --unwind`.
@@ -738,14 +757,16 @@ drop facts in the `.rtu` file. `owed` in tails.
 - `unwind_generic.rs` shows a caught panic under `HashMap::insert` with a `String` key going on,
   and the same with a linear key type exiting 132.
 
-**U6. The library.** `#[unwinds]` and its audit for the modules listed in section 4. Poisoning
-for the dialect's `Mutex`, `RwLock`, `Once` and `LazyLock`. Thread roots, `join`, `scope`,
-`thread::panicking`. `safe_code_stays_typed_after_a_tail` in `Landing.antt`, or the barriers that
-stand in for its open cases.
-*Done when:* `tests/programs/unwind_std/` (a poisoned `Mutex` and `into_inner` on the error, a
-guard taken in a destructor during cleanup, `join` returning `Err` with a downcast payload, a
-panic in a `collect`, in a `sort_by` comparator and in a `retain` closure, `panic_any` with a
-custom type, a custom hook that survives two panics) prints what `rustc` prints for each file.
+**U6. The library.** The compiler's test for safe functions and the barrier at every function
+with `unsafe` or an invariant-carrying write. Poisoning for the dialect's `Mutex`, `RwLock`,
+`Once` and `LazyLock`, present only in unwind programs. Thread roots, `join`, `scope`,
+`thread::panicking`.
+*Done when:* `tests/programs/unwind_std/` prints what `rustc` prints for a poisoned `Mutex` and
+`into_inner` on the error, a guard taken in a destructor during cleanup, `join` returning `Err`
+with a downcast payload, `panic_any` with a custom type, a custom hook that survives two panics,
+and a panic caught through `Option::map` and an iterator adapter over a range. A panic in a
+`sort_by` comparator and in a `retain` closure exits 132 with the barrier named. A no-unwind
+program's `Mutex<T>` has the same size and code as before.
 
 **U7. Mixing.** Fixtures with one abort crate and one unwind crate, calling each way, through a
 closure and through a `Box<dyn Fn>`.
@@ -769,10 +790,12 @@ and `panicked(..)`. The verdict lines of section 8. The prototype's notice.
 - `scripts/verify.sh` passes.
 
 **U10. Closing the gaps.** A hidden `Drop` witness for each type parameter in unwind builds, so
-generic code drops and does not leak. A proof goal in `compiler/proving` for `#[unwinds]`.
-`extern "C-unwind"`, after the C ABI path.
-*Done when:* `unwind_generic.rs` shows the `String` key's destructor running, `rustc` agrees, and
-the verdict's `assumed` line no longer lists `#[unwinds]` for the proved functions.
+generic code drops and does not leak. A proof goal in `compiler/proving` for `#[unwinds]`, and
+the marks it admits on the library, starting with `Vec`'s `push`, `extend` and `retain` and
+`sort_by`. `extern "C-unwind"`, after the C ABI path.
+*Done when:* `unwind_generic.rs` shows the `String` key's destructor running and `rustc` agrees,
+the goal refuses a deliberately broken `#[unwinds]` (a `set_len` before a call that may panic),
+and the `sort_by` and `retain` programs of U6 now print what `rustc` prints.
 
 **When U9 is done,** S8 and the unwinding row of the ledger in [syntax-v3.md](syntax-v3.md),
 "Panics and aborts" in [llvm-backend.md](llvm-backend.md), the unwinding row in
@@ -781,11 +804,11 @@ standing.
 
 ## Open questions, by risk
 
-1. **Whether the library is safe to unwind through.** Every proof of the library took a panic as
-   the end. `#[unwinds]` is an audit until the proving goal exists, and one wrong mark on a
-   function with unsafe code is a double free after a caught panic. The default is the safe side
-   (a barrier), so the risk is confined to the marked list. That list is exactly the code that
-   makes `catch_unwind` useful, so it cannot stay short.
+1. **How much of the library a proof can clear.** Every proof of the library took a panic as the
+   end, so each function with `unsafe` stays a barrier until its `#[unwinds]` goal checks. That
+   is safe by construction, and its cost is usefulness: until U10 clears `Vec`, `HashMap` and
+   sort, a panic through them aborts where Rust would let `catch_unwind` take it. If the goal
+   proves hard for some function, that function stays a barrier.
 2. **`safe_code_stays_typed_after_a_tail`.** If it fails for a construct, safe code in an unwind
    crate needs a barrier there, and the three known suspects already have one.
 3. **Barriers through inlining.** The design rests on LLVM keeping a filter clause first after
