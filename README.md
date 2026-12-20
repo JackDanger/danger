@@ -224,9 +224,11 @@ out. It says only that the program is safe, not that it is right: it may still p
   `alias_kernel` 308.8 ms with a verdict, 309.6 ms without, 689.9 ms under `rustc -O`;
   `mpmc_handwritten` 536.0, 533.6 and 572.1 ms. What it trusts beyond a Rattle verdict is in
   [docs/power.md](docs/power.md), "No guarantee lost".
-- **Not covered:** `rustc` and AArch64 builds, which get no verdict; `--unproved` builds. The library is Rattle-dialect code, which a release build doesn't make
-  wrap: its arithmetic, such as an integer `sum`, still panics on overflow, which Rust's rule
-  allows, while the program's own `+ - *` wrap.
+- **Overflow:** a release build wraps as `rustc -O`'s does, in the library too: integer `sum`
+  and `product` step through Rust-dialect `+` and `*`, and 128-bit `*` wraps in place.
+  `scripts/release-wrap.sh` overflows each at every width under Rattle O3 and LLVM verdict builds
+  and checks that the output equals `rustc -O`'s.
+- **Not covered:** `rustc` and AArch64 builds, which get no verdict; `--unproved` builds.
 
 ## How the design changed under review
 
