@@ -209,17 +209,18 @@ runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each 
 **Where the lowering runs.**
 - A `.dg` file is its own extension in the driver. `expansion::lower_danger` reads the proved
   parser's tree of the file and of each body, and writes the same file as plain Rattle in the Rust
-  dialect; the driver then erases its `cfg`s and parses that text afresh, as for any file. It runs
-  before erasure so that a top-level `invariant`, `property` or `expect` the parser cannot read
-  yet, such as one with `forall` or the verdict `overflow`, is erased like the others, since the
-  native program never evaluates it; the model build still has to read it. Any other unreadable
-  text is left for the parser to report. The file's stem names the program in the line `main`
-  prints at the end, as the prototype's does.
+  dialect; the driver then erases its `cfg`s and parses that text afresh, as for any file. A file
+  the parser cannot read is not lowered, and the parser's errors are the build's: nothing is
+  dropped to make a file compile, so predicates reach the model build as written. The file's stem
+  names the program in the line `main` prints at the end, as the prototype's does.
   - No pass from `resolve` on knows Danger, the parser's theorem covers the tree they read, and
     the MIR is ordinary MIR that calls `std::danger`.
   - Each item and statement is rewritten in place. Its own text and its children's keep their
     lines, the glue has no line breaks, and what is generated for the whole file goes after its
     last line, so every error names the `.dg` line.
+  - The lowering returns a source map with its text: each piece copied from the file keeps its
+    place, and each rewritten form stands for its whole span. An error is shown in the file as
+    read, at the copied text it names, or else at the innermost rewritten form around it.
 - This is the erasure's route, not `elaborate`'s. A typed lowering would add Danger's nodes to
   `typeck`, `elaborate` and their proofs and give the same MIR. `resolve` and `typeck` keep their
   refusals, so Danger syntax in a `.rt` or `.rs` file is still refused there.
@@ -238,15 +239,14 @@ runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each 
   unlocks and wakes every waiter.
 - `spin_wait`, for `load .. until`, and `choose(lo..hi)`, a thread-local xorshift.
 
-The file's generated part is `__Globals`, one field per `shared` item (an atomic, an array of
+The file's generated part is `__DgGlobals`, one field per `shared` item (an atomic, an array of
 atomics, or a `Mutex` with its `Condvar`), leaked once by `main` and passed to every process as
-`&'static`; `__Message`, one variant per mailbox type, with `__Envelope` and `__addressed` so a
-send is type-checked against its receiver; `pid` functions; one function per `proc` or `machine`,
+`&'static`; `__DgMessage`, one variant per mailbox type, with `__DgEnvelope` and `__dg_addressed` so
+a send is type-checked against its receiver; `pid` functions; one function per `proc` or `machine`,
 named `proc_NAME`, taking the globals, the mailboxes, the gates, its own index and its set index;
 and a `main` that spawns each member as a thread named `NAME[k]`, joins the non-daemon ones, then
-the `dormant` ones that were started, and exits 0. These are the prototype's names, so the
-explorer finds a process by its function and a mailbox operation by its call into
-`std::danger::Mailboxes`.
+the `dormant` ones that were started, and exits 0. These are the prototype's names, so the explorer
+finds a process by its function and a mailbox operation by its call into `std::danger::Mailboxes`.
 
 **Statements.** Each is the prototype's native text:
 - `load`, `store`, `swap`, `fetch`, `cas`, `cas_weak` and `fence` call the place's atomic with
@@ -272,35 +272,71 @@ point a property names. A `param` is a `const` and a `variant` a `const` that `c
 written `::std::danger::..`, and each spliced expression is parenthesized. A `.dg` item whose name
 starts with `__dg_` or `proc_` is refused.
 
-**The model build will not reuse this erasure.** The fork's ghost decision puts model-only code in
-MIR, in a region `compiler/lower` leaves out natively; until the explorer needs it, `aux` code is
-erased here. `choose` and the clock that `else after` reads are each one entry point of
-`std::danger`, so the explorer can enumerate them instead of running them.
+**The model build.** `rattle mir --danger-model` gives the crate it lowers the feature
+`danger_model` (`expansion::DANGER_MODEL`), and a `.dg` file lowered with it keeps what a native
+build erases; `rattle interpret --explore` runs that MIR. No other step takes the flag, so a
+release binary carries none of this.
+- No `invariant`, `property` or `refines` mapping may read a mailbox or a lock: both builds refuse
+  it, because coarse and fine checking agree on liveness and refinement only if none observes one
+  (`proofs/src/Stuttering.antt`).
+- The values of the unnamed `model { P = v; }` replace those of its `param`s, lock levels
+  included; a named `model` and the `expect` lines that name one are not lowered yet.
+- `aux` items are the fields of `__DgAux`, kept in `__DgGlobals.__dg_aux`, a `std::danger::Aux`.
+  An `aux { .. }` block runs as one call of `Aux::with`, an `aux let` binds what one such call
+  returns, and an `aux` name anywhere else is refused.
+- `label NAME;` stores `model::label_id("NAME")` in its process's atomic slot of
+  `std::danger::model::Model`, in the program's own code, so the explorer stops after it; a
+  process with labels calls `model::leave` just before each operation, which `--opaque
+  std::danger` makes part of that operation's step. `p[i].at(NAME)` therefore holds from the
+  label until the process takes its next operation, at every step boundary in between.
+- Each `invariant` is lowered as a predicate: a `shared` atomic or array element is read with
+  `model::peek`, an `aux` name reads `__DgAux`, `p[i].at(NAME)` asks the model, and
+  `forall`/`exists n in SET { .. }` runs over the set's process indices or any iterable. The
+  invariants together become `__dg_violated`, which names the first false one; `main` publishes
+  it with `std::danger::model::publish` before it starts a process.
+- **The explorer's hook** is `std::danger::model::violated() -> Option<&'static str>`, judged in
+  the first state and after every step, as `--invariant` functions are; `--invariant
+  std::danger::model::holds` judges the same through the existing option. The check never waits:
+  positions are atomics, and `aux` state is read with a `try_lock`, which is busy only while a
+  process is inside `aux` code; the check passes over such a state, which is not one of the
+  program's own. Explore with `--opaque std::danger`.
+- Each `expect` line whose variants are exactly the build's features prints
+  `danger: expect VERDICT [PROPERTY]` on stderr, through `std::danger::model::expect`, before any
+  process starts.
+- Not lowered yet: a predicate over a process's own variables (`n.active`) is refused with a
+  message, and `transition`, `property`, `monitor` and `announce` stay erased.
 
 **Lock levels are checked at the lowering.** `shared m: Mutex<T> level N` records `N`, which must be
 an integer literal or a `param`. A `lock` lexically inside another `lock`'s body must take a
 strictly lower level, and inside a leveled lock's body a `receive`, a `load .. until`, a
-`lock .. until` and a lock with no level are refused. Calls are not followed, as in the prototype.
+`lock .. until` and a lock with no level are refused. Calls are followed: each function of the file
+has a summary, the lowest level it locks, whether it locks without a level and whether it waits,
+through every function it calls, to a fixed point over recursion; a call under a leveled lock is
+checked against its callee's summary as a `lock` there would be. A function reaches `shared`
+state through a first parameter the lowering adds, `__dg_g`, and every call by name passes it; a
+function passed as a value keeps that parameter in its type, which the type checker holds against
+the place it is passed to.
 
 **What the lowering refuses**, each with its own message at the form's line:
 - what the parser takes more loosely than v3: a `choose` arm with a guard, a pattern that is not a
   name, a body that is not a block, or a repeated name; a `receive` whose `else` is not last, or a
   second `else`; `aux` or `param` without an initializer; `fair` with a word that is not `weak` or
   `strong`; an atomic place that is not a `shared` name or one element of a `shared` array; an
-  ordering that is not one of the five; `store` or `swap` with an operator, or `fetch` with `=`;
+  ordering that is not one of the five, or more orderings than the operation takes (each message
+  names the operation); `store` or `swap` with an operator, or `fetch` with `=`; `forall` or
+  `exists` outside a predicate;
 - a statement out of place: `send` or `receive` outside a `proc` or `machine`, `goto` outside a
-  handler or to no state, and an atomic operation in a function, which the prototype does not
-  lower either;
+  handler or to no state, and an atomic operation or `lock` in a program with no process, which
+  has no `shared` state to reach;
 - a program that has its own `main` beside a `proc`, or a `mod`: the process table, the
   mailboxes' message type and `main` are built per file, so a Danger program is one file;
 - `start` of a set that is not `dormant`, a statement after a `goto`, and `send`, `receive` or
   `goto` inside a closure.
 
-**Open:** errors in generated glue point at the file's end, and columns inside a rewritten form
-are those of the lowered text; `shared` items are fields of one leaked struct, as in the
-prototype, not statics, so functions cannot reach them and the explorer sees one block; levels are
-not followed through calls; and integer `as` keeps the Rust dialect's truncation, which the Danger
-dialect will make a checked conversion.
+**Open:** errors in the glue after the file's last line have no place in the file; `shared` items
+are fields of one leaked struct, as in the prototype, not statics, so the explorer sees one block;
+and integer `as` keeps the Rust dialect's truncation, which the Danger dialect will make a
+checked conversion.
 
 **The check:** `scripts/fork-native.sh` builds every example with the fork twice, from its `.dg`
 and from the Rust `danger emit` writes, runs both with no variant and with each variant, and
