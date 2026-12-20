@@ -638,10 +638,9 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    ordering would change `compiler/backend`, and a side file naming atomics by position could not
    be checked against the MIR, so a lowering change would silently weaken the wrong operation. The
    design: core gains `#[inline]` `relaxed_load`, `relaxed_store` and `relaxed_fetch_*`, whose
-   bodies are today's acquire/release intrinsics, so MIR, its proofs and the back end are unchanged;
-   `mir-llvm` recognizes them by path and weakens them as far as the proof below allows, except
-   under `--verified` (`is_relaxed_atomic` in `tools/mir-llvm/src/emit.rs`: any
-   `core::sync::atomic::` function whose name begins `relaxed_`). Core waits on
+   bodies are today's acquire/release intrinsics, so MIR, its proofs and the back end are unchanged,
+   and `mir-llvm` would recognize them by path and weaken them as far as the proof below allows.
+   Today no weakening refines the machine (below), so `mir-llvm` recognizes none. Core waits on
    one change and one lemma for the proof track. The change: core's spec for `Relaxed` stops
    promising acquire and release (today `atomic.rt` says every read acquires), since otherwise code
    verified under that promise would race on AArch64, and Danger's checker would inherit the gap.
@@ -699,19 +698,29 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    above gives, and that each read's message is one its thread's view allows. The views the fences
    carry must then match `ob`'s barrier edges.
 
-   So `mir-llvm` never emits a `monotonic` read. Under `relaxed_*` a load is `acquire`, a
-   read-modify-write and a compare-exchange are `acquire`, and only a plain store is `monotonic`
-   (`AtomicOrder` in `tools/mir-llvm/src/emit.rs`). The store may stay plain because the theorem's
-   premise is about loads: every atomic load is then ordered before every later write of its
-   thread by its own acquire, and a non-atomic load cannot read another thread's concurrent write
-   in a program that typechecks. A read-modify-write needs the acquire for its read half. `llc-19
-   -O3` on AArch64 gives, for a relaxed load, store and `fetch_add`:
+   So `mir-llvm` emits no `monotonic` atomic. Until the machine gains a relaxed mode, a Rust
+   `Relaxed` atomic is lowered as acquire/release: a load `acquire`, a store `release`, a
+   read-modify-write `acq_rel` and a compare-exchange `acq_rel` and `acquire` (`AtomicOrder` in
+   `tools/mir-llvm/src/emit.rs`). The store must release: with a plain `str` flag, AArch64 shows
+   `y = 1, x = 1` after `x = 1; x = 2; y = 1`, which the machine forbids (`MP2W+po+ldaprs`), and
+   `stlr` forbids it (`MP2W+stlr+ldaprs`). A read-modify-write's write must release for the same
+   reason: `aarch64.cat` orders earlier writes before a write only through a release, and the
+   write of an `acquire`-only `ldadda` or `stxr` is not one. That case, the flag set by `ldadda`, is
+   reasoned from the model, not yet run through herd7. The `relaxed_*` path that weakened core's
+   relaxed functions by name is gone. Core never defined one, so no build emitted a `monotonic`
+   store. `tools/mir-llvm/tests/release_stores.sh` builds the MP2W test with Rust `Relaxed`
+   atomics for AArch64, fails on any atomic store weaker than `release` or any `monotonic` atomic,
+   requires `stlr`, and runs it under `qemu-aarch64`, which shows only that it runs, since qemu
+   keeps the host's stronger order. `llc-19 -O3` gives, for a relaxed load, store and `fetch_add`:
 
-   | Target | Before | Now |
+   | Target | `rustc -O` | `mir-llvm` |
    |---|---|---|
-   | `armv8-a` with outline atomics, the default | `ldr`, `str`, `ldadd` | `ldar`, `str`, `bl __aarch64_ldadd4_acq` |
-   | `+rcpc` or `neoverse-n1` | `ldr`, `str`, `ldadd` | `ldapr`, `str`, `ldadda` |
+   | `armv8-a` with outline atomics, the default | `ldr`, `str`, `bl __aarch64_ldadd4_relax` | `ldar`, `stlr`, `bl __aarch64_ldadd4_acq_rel` |
+   | `+rcpc` or `neoverse-n1` | `ldr`, `str`, `ldadd` | `ldapr`, `stlr`, `ldaddal` |
    | x86-64 | `movl`, `movl`, `lock xaddl` | the same |
+
+   That is the cost on AArch64: `ldar` or `ldapr` and `stlr` where rustc emits `ldr` and `str`, and
+   the helpers' or LSE's acquire-release forms. x86-64 pays nothing.
 
    The default target stays the baseline, which is what rustc's `aarch64-unknown-linux-gnu`
    assumes, because `ldapr` faults on a core without RCpc such as Cortex-A72 (Raspberry Pi 4) or
@@ -741,7 +750,7 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    | `compare_exchange` | `bl __aarch64_cas8_acq_rel` | `bl __aarch64_cas8_acq_rel` |
 
    The one difference is the relaxed row above: rustc's `Relaxed` is `ldr`, `str` and the `_relax`
-   helpers, and Rattle's relaxed read stays `ldar` and its helpers `_acq`, which is what the proof
+   helpers, and Rattle's is `ldar`, `stlr` and the `_acq_rel` helpers, which is what the machine
    allows. `--target-cpu` or `--target-feature +lse` gives inline LSE, as in rustc. Under
    `qemu-aarch64 -cpu cortex-a72`, which has no LSE and would fault on one, and under `-cpu max`,
    `store_buffering`, `mpmc`, `threads` and `many_threads` exit 0 and print the same, and their
