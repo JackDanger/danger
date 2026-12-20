@@ -19,8 +19,9 @@ Paths below are relative to `rattle/` in the fork.
   must match byte for byte.
 - **Memory:** resolving `std`'s names in stage 1 takes 17 GB whatever `JOB_MEMORY` says
   (`reference/stage0/README.md`), and the test suite needs 32 GiB.
-- **Rebuilds:** once a `build/rattle` exists, `./bootstrap.sh build/rattle` rebuilds in about 45
-  minutes. A host that keeps `build/rattle` is the whole development loop.
+- **Rebuilds:** once a trusted `build/rattle` exists, `./bootstrap.sh build/rattle` rebuilds in
+  about 19 minutes on CT 222, and `dev/fastloop.sh` builds a dev compiler from it in seconds
+  (below).
 - **No shortcut:** the repo publishes no prebuilt compiler and no proof cache.
 - **Proofs:** a verdict needs the standard library proved by Bazel (`bazel build //library/...`)
   with the same compiler. `scripts/rattle-proof-kit.sh`, run on the host, copies that compiler,
@@ -33,14 +34,35 @@ Paths below are relative to `rattle/` in the fork.
 The fork's CI must run on that host, since nothing smaller can run the gate.
 
 **The build host is CT 222, `danger-lang`, on diligence.**
-- **Resources:** 16 cores, 36 GiB of memory, 100 GB of disk, Debian 13.
+- **Resources:** 24 cores (cpuset `0-15,17-18,22-23,26-28,30`: 16 performance threads and 8
+  efficiency cores), 36 GiB of memory, 100 GB of disk, Debian 13.
 - **The checkout:** user `builder` owns it at `~/rattle`. The `fork` remote is the private repo,
   and rustup supplies the toolchain that `antt/rust-toolchain.toml` pins.
-- **The bootstrap runs as a transient unit:**
-  - `systemd-run --unit=rattle-bootstrap --uid=builder`, with `JOBS=5`, `MemoryHigh=30G` and
-    `RuntimeMaxSec=14h`, logging to `~/bootstrap.log`.
-  - The memory cap is below diligence's free memory, so the build slows under pressure instead of
-    squeezing the node's other guests.
+- **Every job takes a lane:** `~/bin/lane DURATION CMD` runs it under one of three lane locks
+  (`~/lane1.lock` to `~/lane3.lock`), in a 10G scope with no swap, under `timeout`.
+  - `lane --both` takes `~/heavy.lock` and every lane, at 24G. It is only for `./bootstrap.sh`
+    and Bazel runs over 10G.
+  - Proof checks and runs under 2G use `~/bin/light` (`~/light.lock`, 2G) or no lock.
+  - A runaway job is then killed inside the container instead of swapping diligence.
+    `~/BUILDING.md` on the host has the details.
+- **Iterate with the fast loop; prove with the bootstrap:**
+  - `dev/fastloop.sh ~/fastloop/trusted/rattle` is stage 3 of the bootstrap alone, run by a
+    trusted compiler: no prover, no O3 and no stage comparison. Each step reruns only when its
+    inputs change. A one-line edit in `compiler/syntax` or `compiler/interpreter` gives a usable
+    compiler in 14.4 s, against about 19 minutes for the bootstrap (measured 2026-12-20 on 24
+    cores). The first build in a checkout takes 13.7 minutes, nine of them Cargo's image.
+  - The dev compiler runs `rattle mir`, `rattle interpret --explore` and `rattle build
+    --unproved` (`dev/smoke.sh`, 6 s). Bazel's rules take it with
+    `--//bazel:rattle=//build/fast:dev`, and the syntax and resolve tests pass on it in 14 s.
+  - `rattle build --incremental` can't build the compiler, since it rejects the `--image` that
+    links antt in.
+  - A dev compiler proves nothing. The trusted bootstrap has to pass on the exact commit before
+    any push to `fork danger`.
+- **Bazel shares one disk cache and one repository cache** across checkouts (`~/.bazelrc`).
+  - It is safe because every Rattle action has the compiler binary as an input, so its digest
+    is in every key.
+  - Tests run with a trusted compiler on a cache that a dev compiler had filled re-ran every
+    compile step.
 - **The network workaround:**
   - `lab-advmss.service` advertises an MSS of 1340 on the default route. Without it, TLS
     handshakes with GitHub stall after the client hello on the lab's egress path through neurotic.
