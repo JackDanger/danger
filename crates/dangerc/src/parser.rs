@@ -664,6 +664,7 @@ impl Parser {
             if clause.word == "requires" && !olds.is_empty() {
                 return Err(Error::at(clause.line, "a `requires` cannot read `.old`"));
             }
+            let mut forget = String::new();
             for old in olds {
                 let Some((_, ty)) = vars.iter().find(|(n, _)| *n == old) else {
                     return Err(Error::at(clause.line, format!("`{old}.old`: `{old}` is not a variable this clause can see")));
@@ -674,17 +675,21 @@ impl Parser {
                     StmtKind::Let {
                         name: format!("__old_{old}"),
                         ty: Some(ty.clone()),
-                        mutable: false,
+                        mutable: true,
                         aux: true,
                         rhs: Rhs::Expr(toks(&format!("{old}.clone()"), clause.line)),
                     },
                 ));
+                forget.push_str(&format!("__old_{old} = Default::default(); "));
             }
             let check = aux_assert(&expr, &format!("{title} fails"), clause.line);
             if clause.word == "requires" {
                 before.push(check);
             } else {
                 after.push(check);
+                if !forget.is_empty() {
+                    after.push(stmt(clause.line, format!("{title} done"), StmtKind::Aux(toks(&forget, clause.line))));
+                }
             }
         }
         before.append(body);

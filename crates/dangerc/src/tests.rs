@@ -302,6 +302,7 @@ fn handler_contracts_and_machine_laws_are_checked_in_the_model() {
     );
     let (native_rs, model_rs) = compiles(&source);
     assert!(model_rs.contains("grows") && model_rs.contains("bounded") && model_rs.contains("__old_n"), "{model_rs}");
+    assert!(model_rs.contains("__old_n = Default :: default ( ) ;"), "a checked snapshot is forgotten, so it does not split states:\n{model_rs}");
     assert!(!native_rs.contains("__old_n"), "contracts are model-only:\n{native_rs}");
     rejected_with(&format!("{MESSAGES}machine m daemon mailbox<Msg> {{ var n: u64 = 0; start state A {{ on Msg::Ping requires {{ n.old < 1 }} => {{ }} }} }}"), "cannot read `.old`");
 }

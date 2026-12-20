@@ -17,27 +17,29 @@ This repository holds:
 |---|---|
 | [DESIGN.md](DESIGN.md) | The language design. Section 2 gives the step semantics, the mover table and the reduction theorem, section 3 the language layers, section 6 the compile-time architecture. |
 | [docs/design-review.md](docs/design-review.md) | A critical review of design v1 by Claude Fable 5.2. It found real soundness bugs, and the design and the prototype were both changed to fix them. |
-| [docs/syntax.md](docs/syntax.md) | The language as the prototype implements it: processes, P-style machines and selective receive, invariants, temporal properties, TLA+-style specs and refinement, monitors, and in-file expectations. Fable's review of its first draft is in [docs/syntax-review.md](docs/syntax-review.md). |
+| [docs/syntax-v3.md](docs/syntax-v3.md) | Grammar v3, the language the prototype implements: processes, P-style machines with typed mailboxes and linear messages, operations as expressions with the five memory orderings, leveled locks, contracts, invariants, temporal properties, TLA+-style specs and refinement, monitors, and in-file expectations. Its section "The prototype" says what `dangerc` implements and checks differently. |
+| [docs/syntax.md](docs/syntax.md) | Grammar v2, superseded by v3. Fable's review of its first draft is in [docs/syntax-review.md](docs/syntax-review.md). |
 | [PROTOTYPE.md](PROTOTYPE.md) | What is particular to the prototype: commands, lowering, limits and checker output. |
 | [docs/rattle-fork.md](docs/rattle-fork.md) | The plan: Danger as a fork of Rattle ([JackDanger/danger-rattle](https://github.com/JackDanger/danger-rattle)), keeping Rattle's back ends byte-identical and building the model checker from Rattle's MIR interpreter. |
 | [docs/roadmap.md](docs/roadmap.md) | The fallback: a standalone compiler on LLVM. |
 | `crates/dangerc` | The prototype compiler (the `danger` command). |
 | `crates/danger-rt` | The native runtime and the model checker. |
-| `examples/` | Five hard concurrent programs, each with bugs injected behind features and the expected verdicts stated in the file. |
+| `examples/` | Six concurrent programs, each with bugs injected behind variants and the expected verdicts stated in the file. |
 
 ## What the prototype is, honestly
 
 `dangerc` implements the modeling half of the design for real. It parses `.dg` files and enforces
 Danger's own static rules:
 
-* shared state only through atomic operations or a lock;
-* no ghost-to-real information flow;
-* typed state that lives across interleaving points.
+* shared state only through atomic operations or a named lock guard;
+* no `aux`-to-real information flow;
+* linear messages, and lock levels that rule out lock-order deadlock;
+* valid memory orderings, with programs that use weak ones checked for robustness.
 
 From each program it emits two Rust programs:
 
-* **native**: every process becomes an ordinary function on an OS thread. Atomics are `std` atomics,
-  locks are `std` mutexes, and ghost code is erased.
+* **native**: every process becomes an ordinary function on an OS thread. Atomics are `std` atomics
+  with the orderings written in the source, locks are `std` mutexes, and `aux` code is erased.
 * **model**: every process becomes a resumable state machine. Step boundaries are placed by the
   Lipton mover rule. The explorer in `danger-rt` checks the result exhaustively.
 
@@ -48,7 +50,7 @@ function-granularity incremental queries, a copy-and-patch back end, the modelin
 design, not something built here. Measured today: the Danger front end takes 0.1–0.3 ms per
 example, and rustc then takes 0.2–0.6 s.
 
-## The five programs
+## The six programs
 
 Each file ends with `expect` declarations that state the verdict for every variant, and
 `danger test` checks them. It runs each variant in the default atomicity and again with `--fine`,
@@ -57,17 +59,18 @@ That agreement is the prototype's empirical check that its reduction is sound.
 
 | Program | What is checked | Correct version | Injected bug: what the checker finds |
 |---|---|---|---|
-| [mpmc_queue.dg](examples/mpmc_queue.dg): Vyukov's bounded MPMC queue, the algorithm under crossbeam's `ArrayQueue` | Linearizability with ghost state: no item lost, duplicated or torn; per-producer FIFO; "empty" only when no completed enqueue is pending | **Original Vyukov fails.** In 12 steps: producer 0 claims slot 0, producer 1 claims and publishes slot 1, then `try_dequeue` reports empty although producer 1's enqueue has returned. Crossbeam's fix passes over 34,810 states, including the liveness property `consumer_finishes`. | `publish_first`: storing the sequence number before the item gives a torn read in 10 steps |
-| [paxos.dg](examples/paxos.dg): single-decree Paxos with 3 acceptors and 2 proposers. Proposers time out at any moment and retry at higher ballots; links interleave arbitrarily. | `agreement` invariant, plus **refinement to TLA+'s `Consensus` spec**, written in the file as a `spec` with a fair `decide` action and checked on every transition. Acceptors are P-style `machine`s; proposers use selective `receive` with guards and timeouts. | Passes over **4,725,817 states** (24 s). With `--fine`, the same pass covers 20,132,271 states (106 s). | `own_value` (ignore the promises' values): 16 steps. `first_promise` (adopt the first promised value, not the highest-ballot one): 25 steps, found in 8 s. In that trace 100 is accepted by one acceptor at ballot 1, 101 is chosen at ballot 2, and the retry at ballot 3 hears about 100 first and gets it chosen as well. |
+| [mpmc_queue.dg](examples/mpmc_queue.dg): Vyukov's bounded MPMC queue, the algorithm under crossbeam's `ArrayQueue` | Linearizability with `aux` state: no item lost, duplicated or torn; per-producer FIFO; "empty" only when no completed enqueue is pending. The payload slots are `relaxed`, and the checker shows the program robust. | **Original Vyukov fails.** In 12 steps: producer 0 claims slot 0, producer 1 claims and publishes slot 1, then `try_dequeue` reports empty although producer 1's enqueue has returned. Crossbeam's fix passes over 110,562 states, including the liveness property `consumer_finishes` and the robustness test. | `publish_first`: storing the sequence number before the item gives a torn read in 10 steps |
+| [paxos.dg](examples/paxos.dg): single-decree Paxos with 3 acceptors and 2 proposers. Proposers time out at any moment and retry at higher ballots; links interleave arbitrarily. | `agreement` invariant, plus **refinement to TLA+'s `Consensus` spec**, written in the file as a `spec` with a fair `decide` action and checked on every transition. Acceptors are P-style `machine`s; proposers use selective `receive` with guards and timeouts. | Passes over **4,725,817 states** (24 s). With `--fine`, the same pass covers 20,132,271 states (106 s). | `propose_own` (ignore the promises' values): 16 steps. `first_promise` (adopt the first promised value, not the highest-ballot one): 25 steps, found in 8 s. In that trace 100 is accepted by one acceptor at ballot 1, 101 is chosen at ballot 2, and the retry at ballot 3 hears about 100 first and gets it chosen as well. |
 | [termination.dg](examples/termination.dg): Safra's termination detection (Dijkstra, EWD998) on a 3-node ring, with work messages and a budget in shared memory | Safety (`no_false_alarm`) and **liveness** (`detected`: quiescence leads to announcement) | Both hold, over 114,707 states | `no_blacken`: false alarm in 13 steps. `no_counters`: false alarm in 9 steps. `never_whiten`: liveness fails, shown as a lasso in which the token circles forever. |
-| [epoch_reclamation.dg](examples/epoch_reclamation.dg): epoch-based memory reclamation (crossbeam-epoch's scheme), modeled at the `unsafe` level | No use after free: a ghost generation counter per slot catches any reader that touches a slot after it was freed or reused | Passes, with liveness, over 247,175 states |
-| [alternating_bit.dg](examples/alternating_bit.dg): the alternating bit protocol over links that both lose and duplicate messages | A P-style `monitor` that observes `announce`d deliveries and asserts exactly-once, in-order delivery; the sender checks, in ghost code reading the monitor, that finishing means every item arrived | Passes over 1,526 states, with every loss and duplicate explored | `ignore_bit`: a retransmission is delivered twice. `any_ack`: in 6 steps, a duplicated ack for item 1 is taken as the ack for item 2, which is lost | `lag_one`: free one epoch early, 19 steps. `load_before_pin`: read `head` before announcing the pin, 27 steps. `skip_stale`: advance past a stale pin, 27 steps. |
+| [epoch_reclamation.dg](examples/epoch_reclamation.dg): epoch-based memory reclamation (crossbeam-epoch's scheme), modeled at the `unsafe` level | No use after free: an `aux` generation counter per slot catches any reader that touches a slot after it was freed or reused | Passes, with liveness, over 194,053 states | `lag_one`: free one epoch early, 19 steps. `load_before_pin`: read `head` before announcing the pin, 27 steps. `skip_stale`: advance past a stale pin, 27 steps. |
+| [alternating_bit.dg](examples/alternating_bit.dg): the alternating bit protocol over links that both lose and duplicate messages | A P-style `monitor` that observes `announce`d deliveries and asserts exactly-once, in-order delivery; the sender checks, in `aux` code reading the monitor, that finishing means every item arrived | Passes over 1,526 states, with every loss and duplicate explored | `ignore_bit`: a retransmission is delivered twice. `any_ack`: in 6 steps, a duplicated ack for item 1 is taken as the ack for item 2, which is lost |
+| [peterson.dg](examples/peterson.dg): Peterson's two-process mutual exclusion on `seqcst` atomics | `mutual_exclusion` invariant, and **liveness**: each worker that leaves `idle` reaches the critical section | Both hold, over 74 states | `bug`: yielding the turn before raising the flag lets both workers in |
 
 Run any of them:
 
 ```
 ./danger test  examples/termination.dg          # every expectation, both atomicity modes
-./danger check examples/paxos.dg --feature first_promise
+./danger check examples/paxos.dg --variant first_promise
 ./danger check examples/paxos.dg --spec Consensus
 ./danger run   examples/epoch_reclamation.dg
 scripts/verify.sh            # every example (about 4 minutes, mostly Paxos)
@@ -97,17 +100,19 @@ scripts/verify.sh --quick    # skips the exhaustive Paxos pass; CI runs this
 ## Native performance
 
 Danger's native output is the code a person would write: straight-line Rust over `std` atomics,
-with ghost state erased. [bench/mpmc_handwritten.rs](bench/mpmc_handwritten.rs) is the same queue
-written by hand. It runs 2 producers and 1 consumer moving 4M items with SeqCst, 5 runs each on
-this machine:
+with `aux` state erased. [bench/mpmc_handwritten.rs](bench/mpmc_handwritten.rs) is the same queue
+written by hand with every access `SeqCst`. Both run 2 producers and 1 consumer moving 4M items,
+5 runs each on this machine, sorted. Danger's build is the v3 example with `crossbeam_fix`, so its
+slots are `relaxed` and its positions are on separate cache lines:
 
 | | runs (ms) |
 |---|---|
-| hand-written Rust | 527, 552, 562, 596, 614 |
-| Danger native | 555, 573, 606, 617, 618 |
+| hand-written Rust, all `SeqCst` | 505, 554, 560, 573, 591 |
+| Danger native | 480, 485, 561, 597, 622 |
 
-The two are indistinguishable within noise. The prototype is SeqCst-only. The design's position
-on weaker orderings is in DESIGN.md section 2.8.
+The two are indistinguishable within noise on x86-64, where a `relaxed` store and a `SeqCst` load
+compile to the same instructions as before; the gain from `relaxed` is on weakly ordered hardware.
+The ordering rules are in [docs/syntax-v3.md](docs/syntax-v3.md#atomics-and-memory-orderings).
 
 ## How the design changed under review
 
@@ -118,6 +123,7 @@ Claude Fable reviewed design v1 critically and found, among other things:
   models mailboxes as FIFO per sender (where a send is a left mover) and has `--fine` mode.
 * **`R* N? L*` steps can hide lock-order deadlocks.** A blocking operation must begin its step.
 * **Observers** (`try_lock` and similar) destroy mover-ness, and silently treating `Relaxed`
-  atomics as SeqCst is unsound. Neither is in v1.
+  atomics as SeqCst is unsound. Neither is in v1. v3 has `relaxed`, and the checker refuses a
+  program whose weak accesses race instead of treating them as `SeqCst`.
 
 The full ranked list, with open questions, is in [docs/design-review.md](docs/design-review.md).
