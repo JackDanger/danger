@@ -4,13 +4,15 @@ set -euo pipefail
 usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--feature NAME]... SOURCE.rs OUTPUT
 
 Builds a single-file Danger native program with the Rattle fork, on the build host. With --release,
-the program is built without debug assertions, so its integer overflow wraps as in Rust's release
-builds; otherwise it panics. --target-cpu sets the processor that LLVM builds may assume.
-  RATTLE          the compiler (default ~/rattle/rattle/build/rattle)
-  RATTLE_SOURCES  the fork's rattle/ directory (default ~/rattle/rattle)
-  RATTLE_LIBRARY  the built standard library (default \$RATTLE_SOURCES/bazel-bin/library)
+the program and its standard library are built without debug assertions, so integer overflow wraps
+as in Rust's release builds; otherwise it panics. --target-cpu sets the processor that LLVM builds
+may assume.
+  RATTLE          the compiler (default ~/dg/rattle/rattle/build/rattle)
+  RATTLE_SOURCES  the fork's rattle/ directory (default ~/dg/rattle/rattle, a worktree of the fork)
+  RATTLE_LIBRARY  the standard library that Bazel built (default \$RATTLE_SOURCES/bazel-bin/library)
   MIR_LLVM        a copy of the fork's tools/mir-llvm, built with cargo (default ~/dg/mir-llvm)
-  MIR_CACHE       where the library's MIR is kept between builds (default ~/dg/mir)"
+  MIR_CACHE       where the library is kept between builds, its MIR and, for --release, the whole
+                  library built without debug assertions (default ~/dg/mir)"
 
 backend= target=x86_64 release= target_cpu= features=() positional=()
 while [ $# -gt 0 ]; do
@@ -27,13 +29,20 @@ done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
 source_file=${positional[0]} output=${positional[1]}
 name=$(basename "$source_file" .rs)
+build_mode=debug
+[ -n "$release" ] && build_mode=release
 
-rattle=${RATTLE:-$HOME/rattle/rattle/build/rattle}
-sources=${RATTLE_SOURCES:-$HOME/rattle/rattle}
-library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
+rattle=${RATTLE:-$HOME/dg/rattle/rattle/build/rattle}
+sources=${RATTLE_SOURCES:-$HOME/dg/rattle/rattle}
+bazel_library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
 mir_llvm=${MIR_LLVM:-$HOME/dg/mir-llvm}
 crates=(core os access heap global alloc std)
 crate_list=$(IFS=,; echo "${crates[*]}")
+
+toolchain=$(cat "$rattle" "$bazel_library/std/std.rti" | sha256sum | cut -c1-16)
+library=${MIR_CACHE:-$HOME/dg/mir}/$toolchain/$build_mode
+"$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
+  --output "$library"
 
 options=(--edition "$name/2021")
 for feature in "${features[@]}"; do options+=(--feature "$name/$feature"); done
@@ -50,28 +59,13 @@ case $backend in
       --library-crates "$crate_list" "${named[@]}" "$name=$source_file,core,std" 2> >(grep -v '^note: this build checks no proof' >&2)
     ;;
   llvm)
-    declare -A below=([core]="" [os]="core" [access]="core os" [heap]="core access os" [global]="core"
-      [alloc]="core global" [std]="core access alloc global heap os")
-    interfaces() {
-      for crate in "$@"; do echo --interface "$library/$crate/$crate.rti" --codegen-interface "$library/$crate/$crate.rtc"; done
-    }
-    write_mir() {
-      local crate=$1 root=$2 out=$3
-      shift 3
-      "$rattle" mir --crate-name "$crate" --output "$out" --library-crates "$crate_list" "$@" "$root"
-    }
-    toolchain=$(cat "$rattle" "$library/std/std.rti" | sha256sum | cut -c1-16)
-    cache=${MIR_CACHE:-$HOME/dg/mir}/$toolchain
-    mkdir -p "$cache"
-    library_mir=()
+    interfaces=() library_mir=()
     for crate in "${crates[@]}"; do
-      if [ ! -s "$cache/$crate.rtm" ]; then
-        write_mir "$crate" "$sources/library/$crate/src/lib.rt" "$cache/$crate.rtm.$$" $(interfaces ${below[$crate]})
-        mv -- "$cache/$crate.rtm.$$" "$cache/$crate.rtm"
-      fi
-      library_mir+=("$cache/$crate.rtm")
+      interfaces+=(--interface "$library/$crate/$crate.rti" --codegen-interface "$library/$crate/$crate.rtc")
+      library_mir+=("$library/$crate/$crate.rtm")
     done
-    write_mir "$name" "$source_file" "$output.rtm" "${options[@]}" $(interfaces "${crates[@]}")
+    "$rattle" mir --crate-name "$name" --output "$output.rtm" --library-crates "$crate_list" "${options[@]}" \
+      "${interfaces[@]}" "$source_file"
     MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$name" --target "$target" \
       --output "$output" "${library_mir[@]}" "$output.rtm"
     ;;

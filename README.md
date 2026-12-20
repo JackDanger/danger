@@ -142,8 +142,10 @@ The Rattle back ends run on the build host, CT 222 on diligence, which keeps `bu
 input there, and reads the executable back from its standard output. The default is
 `ssh -o BatchMode=yes diligence "pct exec 222 -- su - builder -c 'bash -s'"`; on the host itself,
 set it to `bash -s`. The script runs [scripts/rattle-build.sh](scripts/rattle-build.sh), whose
-`--help` lists the host's paths: the compiler at `~/rattle/rattle/build/rattle`, its library in
-`bazel-bin/library`, and a copy of the fork's `tools/mir-llvm` at `~/dg/mir-llvm`.
+`--help` lists the host's paths: a worktree of the fork at `~/dg/rattle`, with its compiler in
+`rattle/build/rattle` and its library in `rattle/bazel-bin/library`, and a copy of the fork's
+`tools/mir-llvm` at `~/dg/mir-llvm`. The fork's `tools/mir-llvm/library.sh` keeps the library, in
+debug and release modes, under `~/dg/mir`.
 
 `scripts/backends.sh` runs every build on the build host, AArch64 under `qemu-aarch64`, and
 compares each one's exit status and sorted standard output with the rustc build's. All six
