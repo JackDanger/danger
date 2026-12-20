@@ -21,6 +21,7 @@
   - Install a script on the host by writing a new file and `mv`-ing it into place: bash reads a
     running script as it goes.
   - Every job on the build host runs under `~/bin/lane` (`lane --help`). `lane --both` is only for
-    bootstraps, runs over 10 GB and `scripts/bench-quiet.sh`; it holds every lane while it waits, so never use it otherwise.
+    bootstraps, runs over 10 GB and `scripts/bench-quiet.sh`; it holds every lane while it waits,
+    so never use it otherwise.
   - Never wait idle on a job: do the next step that doesn't need its result.
   - A step that is slow twice gets measured, and the time sink fixed, before a third run.
