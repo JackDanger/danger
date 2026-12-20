@@ -400,6 +400,57 @@ An independent review settled these points:
 A relaxed read adds the message's access to `observed`, not to `views`, so the race checks stay
 C11's.
 
+### (a) progress
+
+Theorem 4 is proved for the table above, up to a plain race. No counterexample to the design
+turned up.
+
+- **The step.** `proofs/src/Weak.antt` runs `Weak`'s step on litmus programs. It covers:
+  - the relaxed, `acquire_release` and `SeqCst` reads and writes;
+  - `fetch_add` with `found.view` and `is_update`;
+  - the four fence kinds and `fenced`;
+  - `observed`, `released` and `pending`, each with a coherence part;
+  - the race check of plain accesses.
+
+  It searches every interleaving and every age. It matches herd7 on the design's tests:
+  - `MP+dmb.ish+dmb.ishld-ldaprs`, Never; Weak reaches exactly herd7's three states;
+  - `RS+dmb.ish+ldadda+dmb.ishld`, Never, and `RS+po+ldadda+dmb.ishld`, Sometimes;
+  - `CoRR+ldaprs`, Never;
+  - `W+dmb.ish+dmb.ish-ldapr` and `W+dmb.ish+ldar-ldapr`, Sometimes;
+  - `MP+dmb.ish+ldar-ldapr`, Never;
+  - `WRC+ldapr-stlr+ldaprs` and `WRC+ldapr-dmb.ish+dmb.ishld-ldaprs`, Never;
+  - `SB+dmb.ishs`, Never, and `SB+dmb.ishld-ldaprs` and `SB+stlr+ldaprs`, Sometimes;
+  - `2RMW+ldaddas`, `LB+ldaprs`, `MP+dmb.ishs`, `R+dmb.ishs`, `2+2W+dmb.ishs` and
+    `IRIW+dmb.ishs`, Never;
+  - `MP2W+po+ldaprs`, which is now allowed.
+
+  A plain load after a relaxed flag races, and fences make it race-free.
+- **The replay.** `proofs/src/WeakReplay.antt` proves
+  `every_aarch64_execution_replays_on_weak_up_to_a_plain_race`. The execution order extends
+  `po`, `rf` into atomic loads, and `ob` between `SeqCst` fences, and it is always acyclic
+  (`steps_have_no_cycle`). In that order every step is legal: no load or store passes a write
+  in its thread's `views` or `observed`. `Know` builds those views and the messages' two parts
+  as `Weak`'s step does, or as a superset. The proof follows `Replay.antt`. Each `Know` fact
+  gives an `ob` chain to the step, or a chain through two `SeqCst` fences that the order puts
+  backwards.
+- **What the proof showed.**
+  - A message carries what came before `str` only through a release fence, the store's own
+    access, or a read-modify-write's acquiring read, since `str` itself orders nothing.
+  - A thread's own store that its next `ldadda` reads reaches other threads only through
+    coherence, because `coi` is not in `ob`. So a witness may be a coherence successor of the
+    write, and `fr ; co ⊆ fr` closes the case.
+  - Wording only: `released` must hold a coherence part as well, as the design's pairs say. The
+    line "always a subset of `views`" covers its happens-before part.
+- **Still open.**
+  - The replay covers the (a) table and plain accesses. Programs that mix in `acquire_release`
+    or `SeqCst` accesses, waits or wakes are checked only on litmus tests.
+  - `Know` is matched to `Weak.antt`'s step by construction, not by a simulation proof.
+  - Theorem 1 needs the 50 files that cite `perform_atomic` or `after_fence` to gain a case for
+    each new step.
+  - Theorem 2 needs each `assume` to be anti-monotone in the views.
+  - Theorem 3 needs `frel` and `facq` over the triple and `relaxed_load`'s soundness proof redone,
+    plus the 46 `fseen`/`fat` files and the 159 files that match on `Ordering`.
+
 ## `noalias`, `readonly` and `dereferenceable`: Tree Borrows
 
 Each attribute comes from a `.references` header that the trusted compiler writes, but no proof
