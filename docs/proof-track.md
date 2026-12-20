@@ -231,11 +231,20 @@ mir-llvm lowers `relaxed_*` this way only once both theorems hold:
      An update's write must release: after a plain `str`, a flag set by `swpa` or `ldadda` shows
      stale data (`MP+str-swpa+ldaprs`, `MP+str-ldadda+ldaprs`), and `swpal` and `ldaddal` never do.
 
-     Open: an execution where a plain `ldr` reads from another thread. There `po ∪ rf` can have a
-     cycle, as in plain load buffering (`LB`, Sometimes), and no machine run takes that execution.
-     The remaining lemma is program-level: if `po ∪ rf ∪ ob`-between-fences has a cycle, some
-     machine run of the same program reaches a race first. With that lemma, a program whose
-     machine runs never race has only acyclic executions on AArch64. This form costs `stlr`
+     Plain accesses close per execution. Every `aarch64.cat`-consistent execution has an order (`po`,
+     reads-from between atomics, and `ob` between fences, acyclic with no hypothesis) in which every
+     step is legal on the machine (`every_execution_replays_up_to_a_plain_race`). The run of the steps
+     before the first read whose source comes later reproduces the execution's reads. That read and
+     its source are a race: one is plain, and neither happens before the other
+     (`a_read_from_later_is_a_race`). Every `po ∪ rf` cycle, as in plain load buffering (`LB`,
+     Sometimes), has such a read (`every_reads_from_cycle_reads_from_later`).
+
+     Open: the program-level step from that race to a machine run that faults. It needs a thread
+     semantics, which these proofs do not model. Assumed, not proved: a thread whose earlier reads
+     returned the same values performs the same next access; and an access that no read reaches
+     through `addr`, `data` or `ctrl` is performed whatever that read returned. With those, a run
+     that pauses the reading thread before the race can bring the writer to its write, and the
+     second of the two accesses fails `record_access`'s race check. This form costs `stlr`
      wherever `str` would do.
 
 Core's `relaxed_load`, `relaxed_store` and `relaxed_fetch_*` come with that change: each calls its

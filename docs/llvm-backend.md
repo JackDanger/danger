@@ -681,9 +681,11 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    (`every_ra_execution_replays_on_the_machine`). The order relation is acyclic whenever
    reads-from joins atomic accesses only. A read-modify-write must be `acq_rel`: after a plain
    `str`, herd7 shows stale data behind a flag set by `swpa` or `ldadda` (`MP+str-swpa+ldaprs`,
-   `MP+str-ldadda+ldaprs`: Sometimes), and never behind `swpal` or `ldaddal`. Open: a plain `ldr`
-   reading from another thread, where `po ∪ rf` can have a cycle (`LB`); see the second form in
-   `docs/proof-track.md`.
+   `MP+str-ldadda+ldaprs`: Sometimes), and never behind `swpal` or `ldaddal`. Any execution replays
+   on the machine up to its first read whose source comes later. That read races with its source
+   (`every_execution_replays_up_to_a_plain_race`, `a_read_from_later_is_a_race`). Open: from that
+   race, a faulting machine run of the same program. It assumes a thread semantics that respects
+   `addr`, `data` and `ctrl` dependencies; see the second form in `docs/proof-track.md`.
 
    herd7 7.56.3 checked each verdict on the tests in `proofs/litmus/`, built from source on the
    build host with `herd.exe -set-libdir herd/libdir -model aarch64.cat T.litmus`:
