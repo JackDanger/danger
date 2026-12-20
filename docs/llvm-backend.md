@@ -525,7 +525,11 @@ Setup:
 
 - The host is an i9-14900K, shared with other guests, which mixes performance and efficiency
   cores. The same binary runs about 1.5 times slower on an efficiency core. So every run is pinned
-  to the container's performance cores with `taskset`.
+  to the container's performance cores, one thread per physical core, with `taskset`.
+  `scripts/bench-quiet.sh` builds every benchmark, takes every lane of the build host so that no
+  build runs, and starts each round only when no other thread has used more than 5% of a CPU on
+  the performance cores over 5 s. Small jobs run on the efficiency cores (`light`), so the gate
+  holds.
 - 11 interleaved rounds, giving medians. Wall time is taken from the program's own `Instant`.
 - Every build targets `x86-64-v3`: LLVM with `-march`, rustc with `-C target-cpu`, so both may
   use AVX2. `danger build --target-cpu NAME` passes the same choice to every back end.
@@ -534,34 +538,36 @@ Setup:
 
 | Benchmark | Rattle O3 release | LLVM release | LLVM release, no `noalias` | LLVM, checks on | `rustc -O` | `rustc -O`, checks on |
 |---|---|---|---|---|---|---|
-| `collatz.rs` | 425 ms | **375 ms** | 375 ms | 620 ms* | 401 ms | 618 ms |
-| `collatz_wrapping.rs` | 421 ms | **374 ms** | 374 ms | 374 ms | 400 ms | 400 ms |
-| `sieve_matmul.rs` | 64.8 ms | **53.4 ms** | 53.6 ms | 53.3 ms | 54.4 ms | 57.8 ms |
-| `alias_kernel.rs` | 564 ms | **314 ms** | 311 ms | 315 ms | 420 ms | 423 ms |
-| `mpmc_handwritten.rs` | 553 ms† | 564 ms† | 550 ms† | 557 ms† | 550 ms† | 569 ms† |
-| `word_frequency.rs` | **105 ms** | 132 ms | 203 ms | 132 ms | 160 ms | 161 ms |
-| `generic_dispatch.rs` | 378 ms | 406 ms | 397 ms | 405 ms | **325 ms** | 325 ms |
+| `collatz.rs` | 418 ms | **375 ms** | 374 ms | 609 ms* | 400 ms | 776 ms* |
+| `collatz_wrapping.rs` | 420 ms | **373 ms** | 374 ms | 373 ms | 400 ms | 400 ms |
+| `sieve_matmul.rs` | 62.5 ms | **50.6 ms** | 51.6 ms | 51.0 ms | 51.8 ms | 55.0 ms |
+| `alias_kernel.rs` | 542 ms | **307 ms** | 304 ms | 306 ms | 412 ms | 412 ms |
+| `mpmc_handwritten.rs` | 535 ms† | 568 ms† | 543 ms† | 546 ms† | 569 ms† | 563 ms† |
+| `word_frequency.rs` | **106 ms** | 129 ms | 200 ms | 130 ms | 160 ms | 158 ms |
+| `generic_dispatch.rs` | 375 ms | 403 ms | 396 ms | 404 ms | **324 ms** | 324 ms |
 
 Measured at fork commit 907d34a87, the compiler that `dev/fastloop.sh` builds from it, and the
 standard library built in each mode by `tools/mir-llvm/library.sh`.
 
 \* Checked collatz is sensitive to code placement: two builds with identical instructions, 16 bytes
-apart, ran in 614 and 779 ms. Treat about ±25% on a tight loop as placement noise on this CPU.
+apart, ran in 614 and 779 ms, and checked `rustc -O` has run in both 618 and 776 ms. Treat about
+±25% on a tight loop as placement noise on this CPU.
 
-† The queue is bound by contention, with runs from 513 to 668 ms in every build. It does not
-discriminate between back ends, so the `volatile` on its `SeqCst` operations costs nothing
-measurable here.
+† The queue is bound by contention, with runs from 491 to 701 ms, a spread of about a third in
+every build. It does not discriminate between back ends, so the `volatile` on its `SeqCst`
+operations costs nothing measurable here.
 
 `alias_kernel.rs` passes `&mut [u32]` and `&[u32]` slices, and thin references, to
 `#[inline(never)]` kernels. They carry `noalias` in the IR, which is worth nothing measurable here:
-without it LLVM still leads rustc by a quarter. `word_frequency.rs` is where `noalias` pays, 132
-against 203 ms, through the hash map's `&mut self` methods.
+without it LLVM still leads rustc by a quarter. `word_frequency.rs` is where `noalias` pays, 129
+against 200 ms, through the hash map's `&mut self` methods.
 
 `generic_dispatch.rs` is the one benchmark where `rustc -O` leads. Its static phase, generic
-loops over `iter_mut()`, takes about 295 ms under LLVM and 177 under rustc. rustc's `inbounds` on
-the iterator's pointer step lets LLVM drop a null test and vectorize. Here that step is a
-`WithAddr` in `split_first_mut`, so emitting `inbounds` there waits on its lemma ("Next"). Rattle
-O3 also beats LLVM on it and on `word_frequency.rs`; why is not yet examined.
+loops over `iter_mut()`, takes 288 ms under LLVM, 203 under Rattle O3 and 177 under rustc; LLVM
+wins the dynamic phase, 114 against 147 and 171. rustc's `inbounds` on the iterator's pointer step
+lets LLVM drop a null test and vectorize. Here that step is a `WithAddr` in `split_first_mut`, so
+emitting `inbounds` there waits on its lemma ("Next"). Rattle O3 also beats LLVM on it and on
+`word_frequency.rs`; why is not yet examined.
 
 Compile times for collatz, measured once: `mir-llvm emit` 84 ms, `clang -O3` 1,071 ms, Rattle O3
 127 ms, Rattle dev 22 ms, `rustc -O` 183 ms for collatz. Binary sizes: LLVM 76 KB, Rattle O3
