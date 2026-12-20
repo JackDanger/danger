@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [BENCH.rs]...
+usage="usage: scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--report-only] [BENCH.rs]...
 
 Measures the benchmarks on a quiet build host, and only there. Each benchmark is built six ways:
 Rattle O3 release, LLVM release, LLVM release without noalias, LLVM with checks on, rustc -O and
@@ -12,16 +12,18 @@ that last ran on CPUs 0-15 used more than 5% of a CPU over 5 s. If that takes lo
 deadline (default 1800 s in all), it fails and reports nothing, since only quiet numbers are
 kept. It prints each build's median, minimum and maximum of the time the program reports, and
 the spread, (max - min) / median. Every build of a benchmark has to print the same output, apart
-from its timing lines.
+from its timing lines. --report-only prints the report of the last run again, from
+target/bench-quiet, without running anything.
 
 The benchmarks default to bench/*.rs. DANGER_BUILD_HOST is the build host's shell, as in
 \`danger build\`. On the host, the builds use scripts/rattle-build.sh and its defaults."
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-rounds=11 quiet_deadline=1800 benches=()
+rounds=11 quiet_deadline=1800 report_only=false benches=()
 while [ $# -gt 0 ]; do
   case $1 in
     --rounds) rounds=$2; shift 2 ;;
     --quiet-deadline) quiet_deadline=$2; shift 2 ;;
+    --report-only) report_only=true; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) benches+=("$1"); shift ;;
   esac
@@ -32,14 +34,16 @@ remote_dir='$HOME/dg/bench-quiet'
 
 names=()
 for bench in "${benches[@]}"; do names+=("$(basename "${bench%.rs}")"); done
-staging=$(mktemp -d)
-trap 'find "$staging" -type f -delete; find "$staging" -depth -type d -empty -delete' EXIT
-cp -- "${benches[@]}" "$root/scripts/rattle-build.sh" "$staging/"
-{ printf 'set -e; mkdir -p %s/src; find %s -type f -delete; exec tar -C %s/src -x\n' \
-    "$remote_dir" "$remote_dir" "$remote_dir"; tar -C "$staging" -c .; } \
-  | timeout 600 sh -c "$host" || { echo "cannot send the benchmarks to the build host" >&2; exit 1; }
+work="$root/target/bench-quiet"
+run_on_host() {
+  staging=$(mktemp -d)
+  trap 'find "$staging" -type f -delete; find "$staging" -depth -type d -empty -delete' EXIT
+  cp -- "${benches[@]}" "$root/scripts/rattle-build.sh" "$staging/"
+  { printf 'set -e; mkdir -p %s/src; find %s -type f -delete; exec tar -C %s/src -x\n' \
+      "$remote_dir" "$remote_dir" "$remote_dir"; tar -C "$staging" -c .; } \
+    | timeout 600 sh -c "$host" || { echo "cannot send the benchmarks to the build host" >&2; exit 1; }
 
-host_script=$(cat <<EOF
+  host_script=$(cat <<EOF
 set -uo pipefail
 export PATH=\$HOME/bin:\$HOME/.cargo/bin:\$PATH
 dir=$remote_dir
@@ -114,12 +118,15 @@ lane 60m bash -c build_all > out/build.log 2>&1 || { tail -n 30 out/build.log >&
 lane --both 2h bash -c measure_all >&2 || exit 1
 tar -c out
 EOF
-)
-work="$root/target/bench-quiet"
-mkdir -p "$work"
-find "$work" -type f -delete
-printf '%s\n' "$host_script" | timeout 5h sh -c "$host" > "$work/out.tar" && [ -s "$work/out.tar" ] \
-  && tar -C "$work" -xf "$work/out.tar" || { echo "the quiet runs failed" >&2; exit 1; }
+  )
+  mkdir -p "$work"
+  find "$work" -type f -delete
+  printf '%s\n' "$host_script" | timeout 5h sh -c "$host" > "$work/out.tar" && [ -s "$work/out.tar" ] \
+    && tar -C "$work" -xf "$work/out.tar" || { echo "the quiet runs failed" >&2; exit 1; }
+}
+
+if [ "$report_only" = false ]; then run_on_host; fi
+[ -d "$work/out" ] || { echo "no run in $work to report" >&2; exit 1; }
 
 milliseconds() {
   sed -n 's/.*finished in \([0-9.]*\)\(µs\|ms\|s\|ns\)$/\1 \2/p' "$1" | tail -n 1 \
