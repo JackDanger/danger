@@ -10,7 +10,7 @@ may assume. --no-alias-attributes leaves noalias and readonly off an LLVM build'
 measure what they are worth.
   RATTLE          the compiler (default ~/dg/rattle/rattle/build/rattle)
   RATTLE_SOURCES  the fork's rattle/ directory (default ~/dg/rattle/rattle, a worktree of the fork)
-  RATTLE_LIBRARY  the standard library that Bazel built (default \$RATTLE_SOURCES/bazel-bin/library)
+  RATTLE_LIBRARY  the standard library that Bazel built, if any (default \$RATTLE_SOURCES/bazel-bin/library)
   MIR_LLVM        a copy of the fork's tools/mir-llvm, built with cargo (default ~/dg/mir-llvm)
   MIR_CACHE       where the library is kept between builds, its MIR and, for --release, the whole
                   library built without debug assertions (default ~/dg/mir)"
@@ -41,7 +41,9 @@ mir_llvm=${MIR_LLVM:-$HOME/dg/mir-llvm}
 crates=(core os access heap global alloc std)
 crate_list=$(IFS=,; echo "${crates[*]}")
 
-toolchain=$(cat "$rattle" "$bazel_library/std/std.rti" | sha256sum | cut -c1-16)
+toolchain_inputs=("$rattle")
+[ ! -e "$bazel_library/std/std.rti" ] || toolchain_inputs+=("$bazel_library/std/std.rti")
+toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
 library=${MIR_CACHE:-$HOME/dg/mir}/$toolchain/$build_mode
 "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
   --output "$library"

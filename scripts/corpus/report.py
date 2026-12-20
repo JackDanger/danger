@@ -17,6 +17,7 @@ CAUSES = [
     ("build script output (`OUT_DIR`)", "large", r"(?s)no macro named `include`.{0,400}OUT_DIR|OUT_DIR"),
     ("`include!`", "small", r"no macro named `include` is in scope"),
     ("`include_bytes!` / `include_str!`", "small", r"no macro named `include_(bytes|str)`"),
+    ("C variadic functions (`...`)", "medium", r"`\.\.\.` isn't supported, in a variadic function"),
     ("`union`", "medium", r"unions aren't supported"),
     ("`static mut`", "small", r"`static mut`"),
     ("`repr(packed)`", "medium", r"packed"),
@@ -124,6 +125,10 @@ def main():
     out("")
     out(f"**{len(compiled)} of {len(roots)} crates compile ({100 * len(compiled) / len(roots):.1f}%).** Counting the "
         f"{len(results) - len(roots)} versions that are only dependencies: {len(everything)} of {len(results)}.")
+    macros = sum(1 for r in roots if r["stage"] == "proc-macro crate")
+    out(f"Leaving out the {macros} procedural macro crates, which run at build time and never compile with "
+        f"Danger: {len(compiled)} of {len(roots) - macros} ({100 * len(compiled) / (len(roots) - macros):.1f}%). "
+        f"A crate's build script never runs, so the `cfg`s it would print are off.")
     if arguments.baseline:
         before = [json.loads(line) for line in open(arguments.baseline)]
         before_roots = [r for r in before if r.get("rank")]

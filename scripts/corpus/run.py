@@ -279,7 +279,7 @@ def main():
             for key, entry in list(pending.items()):
                 if len(running) >= arguments.jobs:
                     break
-                if all(below in built or below not in pending and below not in running for below in entry["below"]):
+                if all(below in built for below in entry["below"]):
                     running[pool.submit(compile_crate, arguments, entry, built, library_out)] = key
                     del pending[key]
             if not running:
