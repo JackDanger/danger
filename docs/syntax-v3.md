@@ -1,8 +1,10 @@
 # Danger grammar v3
 
-This is the grammar the prototype implements ([v2](syntax.md) is superseded); the Rattle fork has
-only the `shared` item. [The prototype](#the-prototype) lists what `dangerc` implements of this
-page, what it checks differently, and its limits. Every listing below is an example in `examples/`
+This is the grammar the prototype implements ([v2](syntax.md) is superseded); the Rattle fork's
+proved parser has the items listed under
+[changes made for the proved parser](#changes-made-for-the-proved-parser).
+[The prototype](#the-prototype) lists what `dangerc` implements of this page, what it checks
+differently, and its limits. Every listing below is an example in `examples/`
 that `scripts/verify.sh` checks.
 
 The goal it is written against: a language strictly better than Rust and than Rattle, built in a
@@ -1020,6 +1022,42 @@ transition. Lipton reduction for the coarse steps is proved in `proofs/src/Reduc
 - `fair` names proc sets and members; labels, `choose` branches and mailbox actions are not
   actions yet.
 - A native panic unwinds the thread, so guards are dropped, where S8 says it aborts.
+
+## Changes made for the proved parser
+
+The fork's parser is proved against its grammar spec and reads one token ahead with no
+backtracking, so a few of the forms above change where it could not take them as written. The
+fork's parser takes these items (each refused by `resolve` until it is lowered):
+- `shared` with `level`, `aux`, `param` and `variant`;
+- `invariant` and `transition`;
+- `proc`, with its index, `daemon`, `unfair`, `dormant`, `mailbox<M, reply R>(disciplines)`,
+  clauses and body;
+- `property` in its four temporal forms, with `for i in range`;
+- `fair weak` and `fair strong` on an action path;
+- `refines`, `model` and `expect`.
+
+The changes, and why:
+- **`proc` and `machine` modifiers come in a fixed order:** the words `daemon`, `unfair` and
+  `dormant` in any order, then `mailbox`. The tree gives each part of an item one fixed slot, and
+  the words are one list, so a `mailbox` between two words would need a second list.
+- **`shared NAME: T level E = V;`** reads `E` as an expression without assignment, so the `=` ends
+  it.
+- **`aux` and `param` parse without `= INIT`,** because they share the production of `static`.
+  The pass that lowers them must refuse a missing initializer.
+- **A temporal formula that starts with `eventually` or `always` always takes it as the temporal
+  word,** so the formula cannot start with a variable of either name. `always` must be followed by
+  `eventually`, as in the grammar.
+- **`fair` is recognized by `fair` then any identifier,** where the table above asks for `weak` or
+  `strong`. The item then requires one of the two. `fair x` is not valid Rattle, so nothing else
+  changes meaning.
+- **`model` and `expect` are items only at the top level, not inside a block.** In a block,
+  `model { .. }` is a struct literal and `expect[i]` an index, both valid Rattle. The table above
+  says `model` is safe anywhere, which is wrong.
+- **`expect` is recognized by `expect [`,** as in the grammar. The table's "then an identifier"
+  does not match it.
+- **A `model` block lists its assignments before its constraints.** Each list in the tree holds one
+  kind of node, and `NAME = EXPR;` and `constraint EXPR;` differ. `constraint = 3;` is an
+  assignment to a `param` named `constraint`.
 
 ## Risks and open questions
 

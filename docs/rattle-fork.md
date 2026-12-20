@@ -132,6 +132,13 @@ runs `relaxed` as acquire/release, which only narrows behavior. LLVM emits each 
   - Views: `src/view/*.rt`, `specs/Views.antt`.
   - Resolver: `resolve/src/headers.rt` (`Written`).
   - Formatter: `tools/format`.
+- **Status:** the proved parser takes `shared` (with `level`), `aux`, `param`, `variant`,
+  `invariant`, `transition`, `proc`, `property`, `fair`, `refines`, `model` and `expect`, each
+  refused by `resolve` with its own `Unsupported` feature. Their productions live in
+  `specs/Contextual.antt` (the word tests), `src/parser/danger.rt` and the files above. Not yet in
+  it: `machine`, `spec`, `monitor` (they need member lists) and every statement. Where the
+  parser departs from v3 is in
+  [syntax-v3.md](syntax-v3.md#changes-made-for-the-proved-parser).
 - **Gate:**
   - The parser proofs check.
   - Every example in `examples/` of the prototype repo parses.
