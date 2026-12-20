@@ -518,35 +518,35 @@ Setup:
 
 | Benchmark | Rattle O3 release | LLVM release | LLVM release, no `noalias` | LLVM, checks on | `rustc -O` | `rustc -O`, checks on |
 |---|---|---|---|---|---|---|
-| `collatz.rs` | 427 ms | **376 ms** | 377 ms | 797 ms* | 402 ms | 621 ms |
-| `collatz_wrapping.rs` | 426 ms | **376 ms** | 376 ms | 376 ms | 404 ms | 402 ms |
-| `sieve_matmul.rs` | 66.6 ms | 55.3 ms | 56.0 ms | 56.1 ms | **54.7 ms** | 57.9 ms |
-| `alias_kernel.rs` | 321 ms | **191 ms** | 195 ms | 192 ms | 204 ms | 205 ms |
-| `mpmc_handwritten.rs` | 555 ms† | **536 ms**† | 566 ms† | 576 ms† | 574 ms† | 561 ms† |
+| `collatz.rs` | 425 ms | **375 ms** | 375 ms | 620 ms* | 401 ms | 618 ms |
+| `collatz_wrapping.rs` | 421 ms | **374 ms** | 374 ms | 374 ms | 400 ms | 400 ms |
+| `sieve_matmul.rs` | 64.8 ms | **53.4 ms** | 53.6 ms | 53.3 ms | 54.4 ms | 57.8 ms |
+| `alias_kernel.rs` | 564 ms | **314 ms** | 311 ms | 315 ms | 420 ms | 423 ms |
+| `mpmc_handwritten.rs` | 553 ms† | 564 ms† | 550 ms† | 557 ms† | 550 ms† | 569 ms† |
+| `word_frequency.rs` | **105 ms** | 132 ms | 203 ms | 132 ms | 160 ms | 161 ms |
+| `generic_dispatch.rs` | 378 ms | 406 ms | 397 ms | 405 ms | **325 ms** | 325 ms |
+
+Measured at fork commit 907d34a87, the compiler that `dev/fastloop.sh` builds from it, and the
+standard library built in each mode by `tools/mir-llvm/library.sh`.
 
 \* Checked collatz is sensitive to code placement: two builds with identical instructions, 16 bytes
 apart, ran in 614 and 779 ms. Treat about ±25% on a tight loop as placement noise on this CPU.
 
-† The queue is bound by contention, with runs from 467 to 662 ms. It does not discriminate between
-back ends.
+† The queue is bound by contention, with runs from 513 to 668 ms in every build. It does not
+discriminate between back ends, so the `volatile` on its `SeqCst` operations costs nothing
+measurable here.
 
-`alias_kernel.rs` passes `&mut [u32]` and `&[u32]` slices to two `#[inline(never)]` kernels.
-The parameters carry `noalias` and `noalias readonly` in the IR, and they are worth 2% here.
-Without them LLVM still leads rustc. Why it leads is not yet examined.
+`alias_kernel.rs` passes `&mut [u32]` and `&[u32]` slices, and thin references, to
+`#[inline(never)]` kernels. They carry `noalias` in the IR, which is worth nothing measurable here:
+without it LLVM still leads rustc by a quarter. `word_frequency.rs` is where `noalias` pays, 132
+against 203 ms, through the hash map's `&mut self` methods.
 
-`sieve_matmul.rs` prints its two phases (performance core, 5 runs):
-
-| | sieve to 20,000,000 | 256×256 `u32` matmul ×4 |
-|---|---|---|
-| LLVM release | 49 to 55 ms | 3.7 to 5.2 ms |
-| `rustc -O` | 48 to 51 ms | 4.0 to 5.7 ms |
-
-LLVM vectorizes the multiply (`vpmulld`) and wins it. The sieve keeps a bounds check in its inner
-loop that rustc's loop lacks. `vec![false; 20_000_001]` is 20 MB, so `std::vec::from_zero` takes
-its `heap::has_kept` branch at run time, and LLVM no longer sees the length as the constant it
-is. A higher inline threshold (500, 1000, 3000) does not remove it. Across 21 interleaved runs
-measuring CPU time, the whole benchmark takes 55.1 ms under LLVM and 54.4 ms under rustc. That
-is the one place left where `rustc -O` is ahead (see Next).
+`generic_dispatch.rs` is the one benchmark where `rustc -O` leads. Its static phase, a generic
+`fold` over a slice iterator, takes about 295 ms under LLVM and 177 under rustc: rustc's
+`inbounds` on the iterator's pointer arithmetic lets LLVM drop a null test and vectorize, and MIR's
+`Offset` wraps, so emitting `inbounds` waits on the projections lemma ("Next"). With it, an
+experiment ran the phase in 200 to 240 ms. Rattle O3 also beats LLVM on it and on
+`word_frequency.rs`; why is not yet examined.
 
 Compile times for collatz, measured once: `mir-llvm emit` 84 ms, `clang -O3` 1,071 ms, Rattle O3
 127 ms, Rattle dev 22 ms, `rustc -O` 183 ms for collatz. Binary sizes: LLVM 76 KB, Rattle O3
