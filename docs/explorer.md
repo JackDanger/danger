@@ -91,7 +91,7 @@ replays every state from the start on a fresh machine, which checks the cache.
 | Weak memory | release/acquire views per location | the interpreter's: message ages chosen per atomic read, `SeqCst` through a fenced view |
 | Races | a robustness check (`Races.antt`) | the interpreter's happens-before race detector, a fault |
 | Fairness, liveness | weak per process, strong per mailbox sender; `~>` and `eventually always` | weak per thread, `--fair` naming the fair procs; `--leads-to` and `--eventually-always`; no strong fairness yet |
-| Refinement | yes | not yet |
+| Refinement | `map`, `init`, `next` on every edge | the same, on every explored step, with images compared by their bytes |
 | Process names | `NAME[k]` | a thread whose outermost function is `proc_NAME` is `NAME[k]`, `k` counting that proc's threads in spawn order |
 
 The step forms differ because native MIR has no proven left movers. A futex wake is not one, and a
@@ -138,6 +138,14 @@ None of these is proved yet. Each is stated so that a proof in `proofs/` can dis
   and a step runs a thread until its next visible operation instead of for a random length. MIR
   has one compare-exchange, so a weak one never fails spuriously either. A program correct only
   because neither happens is outside what a `PASS` covers, and the verdict says so.
+- **Refinement over coarse steps.** `--refines` checks each explored step, and a coarse step may
+  hold several of the program's operations. If `MAP` reads only memory that visible operations
+  change, a step makes at most one abstract change, since it ends at its one visible operation.
+  `--opaque` and a `std::danger` call fold several visible operations into one step, so a step
+  there can make two abstract changes and fail `NEXT` although each is a spec step. The model
+  lowering must map a folded call to one spec step, or the check must allow `NEXT*`. Comparing
+  images by bytes is sound when `MAP` gives plain data whose equal values have equal bytes, which
+  fails for a type with padding or a float NaN.
 - **`--model-heap`.** Taking the heap's entry points over is sound for a program that uses the
   heap only through them and relies on nothing but their contracts: a fresh, aligned, uninitialized
   (or zeroed) block of the size asked, its bytes kept by `reallocate` up to the smaller size, and
@@ -163,6 +171,24 @@ None of these is proved yet. Each is stated so that a proof in `proofs/` can dis
   budget and fails, so no fair run hides inside one step; and (b) a thread is enabled in a state
   exactly when the explorer took a step of it there, so weak fairness on coarse steps is weak
   fairness on statements. Both are to be proved.
+- **A lock taken and released in one step.** Weak fairness does not carry over to a coarse step
+  that holds both: a process can take and release a lock forever in one step each time, starving
+  another that is disabled while it holds the lock, in a run that is fair on statements and unfair
+  on steps (`proofs/src/Lassos.antt`, `weak_fairness_does_not_carry_over`). Both checkers split
+  such a step when a liveness property is checked. In `check.rs` an unlock in the step that took
+  its lock becomes its own transition, as under `--fine`. The explorer already ends a step where a
+  `std::danger` call starts, so a Danger lock and its unlock never share one; under `--opaque`, once a
+  call into an opaque path has done something visible, the step ends where the next such call
+  starts, which splits a lock and its release as `check.rs` does. `heap`, `global`, `alloc` and
+  `std::sync::arc` are exempt: their calls never return holding what another thread waits for,
+  so folding two of them hides no state where a thread is disabled, which is the obligation for
+  that list. Splitting them too cost `leads_to` 16 times its states. `Completion.antt` proves
+  the split at the acquire: a loop that ever holds the lock shows it held in its coarse image,
+  given the holder's unlock is always enabled and so fires in a fair loop. `check.rs` ends the
+  step after the body instead, with the unlock pending; that rests on the same two facts, since
+  the body's operations are local to the lock holder and the pending unlock is the holder's only
+  next move, but the proof is about the split at the acquire. `lock_lasso.dg` in `dangerc`'s fixtures and the
+  explorer's `explore/lock_lasso.rs` are the counterexample.
 - **Eventual visibility.** As `check.rs` assumes under weak orderings, every write becomes visible
   to every thread eventually: a step whose atomic access took a write older than the latest is
   never part of a fair cycle. A cycle repeats its states, so such a step would read the same stale
@@ -177,6 +203,15 @@ None of these is proved yet. Each is stated so that a proof in `proofs/` can dis
   thread whose step was cut still counts as enabled, so a cycle that leaves it out is not taken
   for fair: a reported lasso is a real fair run. No lasso found is a `PASS` only without the bound,
   and a search that `--max-states` stops checks no property.
+- **Dangling pointers.** A pointer into a freed block that no live block covers hashes as one
+  value, whatever its address. Under a script a block's address depends on how many blocks the
+  run placed before it, so hashing it split one state reached by two paths, and a loop that left a
+  reference to a freed temporary, such as `while x.compare_exchange(..).is_err() {}`, never
+  repeated a state: one such thread ran past 50,000 states, and closes at 138 now. The merge is sound if no run
+  can tell such pointers apart. A comparison with a live pointer cannot, since the live one lies in
+  a live block and the dangling one in none. Two dangling pointers compared with each other can,
+  and so can a dangling address cast to an integer; with random placement those already depend
+  on chance, so the explorer claims nothing about them, but that is to be proved harmless.
 - **The prefix before the first spawn.** No history is recorded before a second thread exists, so
   the hash of that prefix depends only on memory, which one thread determines.
 
@@ -184,16 +219,18 @@ None of these is proved yet. Each is stated so that a proof in `proofs/` can dis
 
 Measured on CT 222, one run at a time, each under a 6 GB address limit, with the fork's `-O3`
 build. The programs are in the fork's `compiler/interpreter/explore/`. Every run with
-`--preemptions` also has `--opaque heap,global,alloc,std::sync::arc`.
+`--preemptions` also has `--opaque heap,global,alloc,std::sync::arc`. States are counted with dangling
+pointers merged (see the proof obligations), which left every verdict as it was and cut states
+by up to 18%; times are from before that change.
 
 | Program | Options | Verdict | States | Time |
 |---|---|---|---|---|
-| racy counter | `--preemptions 1` | FAIL (lost update) | 745 | 0.19 s |
-| Peterson | `--preemptions 2 --invariant at_most_one_inside` | INCOMPLETE, holds within the bound | 4,921 | 0.92 s |
-| Peterson `bug` | the same | FAIL (invariant) | 678 | 0.17 s |
-| Peterson `weak` | the same | FAIL (invariant) | 502 | |
-| shrunk MPMC | `--preemptions 2` | INCOMPLETE, holds within the bound | 6,228 | 1.2 s |
-| shrunk MPMC `publish_first` | `--preemptions 2` | FAIL (assertion) | 1,563 | 0.66 s |
+| racy counter | `--preemptions 1` | FAIL (lost update) | 736 | 0.19 s |
+| Peterson | `--preemptions 2 --invariant at_most_one_inside` | INCOMPLETE, holds within the bound | 4,791 | 0.92 s |
+| Peterson `bug` | the same | FAIL (invariant) | 652 | 0.17 s |
+| Peterson `weak` | the same | FAIL (invariant) | 502, before the merge | |
+| shrunk MPMC | `--preemptions 2` | INCOMPLETE, holds within the bound | 5,130 | 1.2 s |
+| shrunk MPMC `publish_first` | `--preemptions 2` | FAIL (assertion) | 1,469 | 0.66 s |
 | `opaque_drop`: a lost update in a `Drop` run from `Arc::drop` | `--preemptions 2` | FAIL (assertion) | 5,042 | 1.9 s |
 | `blocked --feature bug`: `main` returns while a thread waits | `--preemptions 2` | FAIL (BLOCKED FOREVER) | 55 | |
 | `blocked` | `--preemptions 2` | INCOMPLETE, holds within the bound | 3,474 | 0.35 s |
@@ -267,8 +304,28 @@ checks, but the state counts cannot: the explorer counts the runtime's states (a
 threads, `Mutex` and `Condvar` futexes) and the prototype the model's. `peterson` has 74 states in
 `danger check` and its native program 4,921 within two preemptions.
 
+## Where the model lowering plugs in
+
+The explorer takes its predicates as functions in the program: `--invariant`, `--leads-to`,
+`--eventually-always` and `--refines` name them by path, and the same lists in `Exploration` are
+what the model lowering's `std::danger` hooks will fill. For a refinement the lowering gives three
+functions: the mapping from the generated view of the state to the spec's state as plain data,
+the spec's `init` on a reference to it, and its `next` on two. Until then, a hand-written stand-in
+does the same; `explore/refines.rs` is one.
+
+**Danger programs.** A program lowered from Danger, marked by the `__dg_total` its lowering
+defines, gets `--model-heap` unless `--no-model-heap` says otherwise.
+
 ## Gaps
 
+- Two threads that both loop forever writing one atomic never repeat a state. An endless
+  test-and-set loop closes at 869 states alone (`SeqCst`, `--model-heap`), but `lock_lasso.rs`,
+  two such loops on one lock, runs past 400,000. Even one endless loop beside a thread that
+  spawns, does nothing and is joined runs past 200,000. Dangling pointers and futex wake views are
+  not the cause. Under `--preemptions 2` or `3` the search ends, but the starving cycle costs a
+  preemption each round, so it is not in the bounded graph. Until the growth is found, the
+  explorer's counterexample for the lock split, `explore/lock_lasso.rs`, cannot show its `FAIL`,
+  and no liveness check over two endless writers terminates.
 - Refinement, strong fairness and the `--spec` explorer are not ported. Strong fairness is per
   receive from a sender, which needs the mailbox events that the model lowering's hooks will give.
 - `danger emit`'s native Rust drops labels, `invariant`s and aux code, so only a bug that a
