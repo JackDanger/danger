@@ -5,7 +5,7 @@ usage="usage: scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--
 
 Measures the benchmarks on a quiet build host, and only there. Each benchmark is built six ways:
 Rattle O3 release, LLVM release, LLVM release without noalias, LLVM with checks on, rustc -O and
-rustc -O with checks on. Builds take an ordinary lane. The runs then take \`lane --both\`, so that
+rustc -O with checks on. Builds take an ordinary lane. The runs then take \`lane --all\`, so that
 no other build runs, on the performance cores, CPUs 0-15, which \`light\` keeps free: one thread per
 physical core. Before each of N interleaved rounds (default 11) it waits until no other thread
 that last ran on CPUs 0-15 used more than 5% of a CPU over 5 s. If that takes longer than the
@@ -115,7 +115,7 @@ export -f build_all measure_all
 export names builds
 find bin out -type f -delete
 lane 60m bash -c build_all > out/build.log 2>&1 || { tail -n 30 out/build.log >&2; exit 1; }
-lane --both 2h bash -c measure_all >&2 || exit 1
+lane --all 2h bash -c measure_all >&2 || exit 1
 tar -c out
 EOF
   )
