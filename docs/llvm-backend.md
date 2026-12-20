@@ -613,7 +613,10 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    be checked against the MIR, so a lowering change would silently weaken the wrong operation. The
    design: core gains `#[inline]` `relaxed_load`, `relaxed_store` and `relaxed_fetch_*`, whose
    bodies are today's acquire/release intrinsics, so MIR, its proofs and the back end are unchanged;
-   `mir-llvm` recognizes them by path and emits `monotonic`, except under `--verified`. It waits on
+   `mir-llvm` recognizes them by path and emits `monotonic`, except under `--verified`
+   (`is_relaxed_atomic` in `tools/mir-llvm/src/emit.rs`: any `core::sync::atomic::` function whose
+   name begins `relaxed_`). With `llc-19 -O3`, AArch64 v8.2 then gives `ldr`, `str` and `ldadd`
+   where it gave `ldar`, `stlr` and `ldaddal`; x86-64 code is the same either way. Core waits on
    one change and one lemma for the proof track. The change: core's spec for `Relaxed` stops
    promising acquire and release (today `atomic.rt` says every read acquires), since otherwise code
    verified under that promise would race on AArch64, and Danger's checker would inherit the gap.
