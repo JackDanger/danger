@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-verdict.sh [-O3] [--release] [--feature NAME]... SOURCE.rs OUTPUT
+usage="usage: rattle-verdict.sh [-O3 | --llvm [--target-cpu NAME]] [--release] [--feature NAME]... SOURCE.rs OUTPUT
 
 Proves a single-file Danger native program safe with the Rattle fork, on the build host, and
 writes the executable that the verdict compiles. A failed proof fails the script. The steps are
@@ -10,17 +10,30 @@ contracts, and the verdict that links every crate's theorem and compiles their M
 no contracts, so the theorem says only that the program is safe. The crate's proofs/Lib.antt makes
 Rattle's auto the default tactic, which closes the range goals of the shifts that --release masks.
 
+With --llvm, the verdict writes the whole program's MIR that it verified in place of an executable,
+and tools/mir-llvm's compile.sh --verified compiles that file and nothing else, after checking its
+SHA-256, taken as the verdict wrote it, and the checksum inside. A function that mir-llvm can't
+compile, which it would make a stub, fails the build. Its alias facts come from the
+.references that the kit's compiler writes with \`rattle mir\` for the program and for the library
+(in the kit); mir-llvm uses a fact only where the function's header matches the verified MIR.
+
 Every step reads the kit that scripts/rattle-proof-kit.sh pins, never the shared checkout. It runs
 from the kit's src/ with the logic's roots as Bazel gives them, and starts with an empty cache of
 its own. The script runs under the host's \`light\`, beside any lane job, in 2 GiB of memory with
 no swap and 10 minutes: each example's verdict takes 5 to 8 s and fits.
   RATTLE_PROOFS   the kit (default ~/dg/proofs/current, or with --release ~/dg/proofs/current-release,
-                  whose standard library Bazel proved without debug assertions)"
+                  whose standard library Bazel proved without debug assertions)
+  MIR_LLVM        tools/mir-llvm, built, for --llvm (default ~/dg/mir-llvm)
+  RATTLE_VERDICTS where an --llvm build keeps, by the SHA-256 of the verified MIR, that MIR, the
+                  verdict's axioms and the provenance: the program, kit, and every tool's SHA-256
+                  (default ~/dg/verdicts)"
 
-arguments=("$@") level=() options_in=() positional=()
+arguments=("$@") level=() llvm= target_cpu= options_in=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     -O3) level=(-O3); shift ;;
+    --llvm) llvm=1; shift ;;
+    --target-cpu) target_cpu=$2; shift 2 ;;
     --release) options_in+=(release); shift ;;
     --feature) options_in+=("feature=$2"); shift 2 ;;
     -h|--help) echo "$usage"; exit 0 ;;
@@ -28,6 +41,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#positional[@]} -eq 2 ] || { echo "$usage" >&2; exit 2; }
+[ -z "$llvm" ] || [ ${#level[@]} -eq 0 ] || { echo "$usage" >&2; exit 2; }
+[ -n "$llvm" ] || [ -z "$target_cpu" ] || { echo "$usage" >&2; exit 2; }
 
 if [ -z "${RATTLE_VERDICT_SCOPED:-}" ]; then
   exec env RATTLE_VERDICT_SCOPED=1 "$HOME/bin/light" 10m bash "$0" "${arguments[@]}"
@@ -58,11 +73,12 @@ work=$(mktemp -d "$output.proof.XXXXXX")
 trap 'find "$work" -type f -delete; find "$work" -depth -type d -empty -delete' EXIT
 mkdir "$work/theorem.cache" "$work/verdict.cache"
 printf '%s\n' "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic" > "$work/Lib.antt"
-interfaces=() contracts=() bodies=() theorems=()
+interfaces=() contracts=() bodies=() theorems=() all_interfaces=()
 for crate in core std; do
   interfaces+=(--interface "$kit/library/$crate/$crate.rti" --codegen-interface "$kit/library/$crate/$crate.rtc")
 done
 for crate in "${crates[@]}"; do
+  all_interfaces+=(--interface "$kit/library/$crate/$crate.rti" --codegen-interface "$kit/library/$crate/$crate.rtc")
   contracts+=(--contracts "$kit/library/$crate/$crate.contracts")
   bodies+=(--bodies "$kit/library/$crate/$crate.rtb")
   theorems+=("$kit/library/$crate/$crate.theorem")
@@ -78,6 +94,51 @@ in_kit theorem --crate-name "$name" "${options[@]}" --output "$work/theorem" --t
   "${interfaces[@]}" "${contracts[@]}" --antt "Lib.antt=$work/Lib.antt" --untracked "$source_file"
 in_kit verdict --crate-name "$name" "${options[@]}" --output "$work/verdict" --threads 12 \
   --logic-hashes "$kit/bazel/linux_logic.hashes" "${verdict_logic[@]}" --checked-logic "$kit/bazel/checked_linux_logic" \
-  "${level[@]}" --no-fallback "${bodies[@]}" --bodies "$work/$name.rtb" "${theorems[@]}" "$work/theorem"
-mv -- "$work/verdict" "$output"
-echo "rattle-verdict: $name proved in $((SECONDS - started)) s with kit $(basename "$kit")" >&2
+  "${level[@]}" ${llvm:+--mir} --no-fallback "${bodies[@]}" --bodies "$work/$name.rtb" "${theorems[@]}" "$work/theorem"
+proved=$((SECONDS - started))
+if [ -z "$llvm" ]; then
+  mv -- "$work/verdict" "$output"
+  echo "rattle-verdict: $name proved in $proved s with kit $(basename "$kit")" >&2
+  exit 0
+fi
+
+sha256=$(sha256sum "$work/verdict" | cut -d' ' -f1)
+records=${RATTLE_VERDICTS:-$HOME/dg/verdicts}
+crate_list=$(IFS=,; echo "${crates[*]}")
+in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" --output "$work/$name.rtm" \
+  "${all_interfaces[@]}" "$source_file"
+references=(--references "$work/$name.rtm.references")
+for crate in "${crates[@]}"; do references+=(--references "$kit/references/$crate.rtm.references"); done
+mir_llvm=${MIR_LLVM:-$HOME/dg/mir-llvm}
+MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=clang-19 "$mir_llvm/compile.sh" --verified "$work/verdict" \
+  --sha256 "$sha256" "${references[@]}" --target x86_64 --output "$work/$name" 2> "$work/compile.log" \
+  || { cat "$work/compile.log" >&2; exit 1; }
+if grep -q '^unsupported: ' "$work/compile.log"; then
+  cat "$work/compile.log" >&2
+  echo "rattle-verdict: mir-llvm stubbed out proved functions it can't compile, so the executable isn't the proved program" >&2
+  exit 1
+fi
+
+record=$records/$sha256
+if [ ! -d "$record" ]; then
+  mkdir -p "$records"
+  staging=$(mktemp -d "$records/.$sha256.XXXXXX")
+  cp -- "$work/verdict" "$staging/program.mir"
+  [ ! -e "$work/verdict.axioms" ] || cp -- "$work/verdict.axioms" "$staging/axioms"
+  {
+    echo "program $(sha256sum "$source_file" | cut -d' ' -f1) $name ${options[*]}"
+    echo "kit $(basename "$kit")"
+    echo "verified-mir $sha256"
+    if [ -e "$work/verdict.axioms" ]; then echo "axioms listed in axioms"; else echo "axioms none"; fi
+    for file in "$mir_llvm/target/release/mir-llvm" "$mir_llvm/compile.sh" "$mir_llvm/runtime/runtime.c" "$mir_llvm"/runtime/compiler-rt/*.c \
+      "$(command -v clang-19)" "$(command -v ld.lld || command -v ld.lld-19)"; do
+      echo "tool $(sha256sum "$(realpath "$file")" | cut -d' ' -f1) $file"
+    done
+    echo "cpu ${target_cpu:-${CPU:-x86-64-v3}}"
+  } > "$staging/provenance"
+  chmod -R a-w "$staging"
+  chmod u+w "$staging"
+  mv -T -- "$staging" "$record" 2> /dev/null || { find "$staging" -type f -delete; rmdir "$staging"; }
+fi
+mv -- "$work/$name" "$output"
+echo "rattle-verdict: $name proved in $proved s with kit $(basename "$kit"), and its verified MIR (sha256 ${sha256:0:16}) compiled by mir-llvm $(sha256sum "$mir_llvm/target/release/mir-llvm" | cut -c1-16) in $((SECONDS - started - proved)) s; record in $record" >&2

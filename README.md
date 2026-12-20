@@ -173,15 +173,17 @@ acquire and release, and so does the LLVM back end, which reads Rattle's MIR.
 
 ### Verdicts
 
-A release build with Rattle's own back end, `rattle` or `rattle-o3`, carries a **verdict**: before
-it links, Rattle proves the emitted file, runtime included, safe against its proved standard
-library, and the executable is the one the verdict compiles. A failed proof fails the build. An
+A release build for x86-64 with `rattle`, `rattle-o3` or `llvm` carries a **verdict**: before it
+links, Rattle proves the emitted file, runtime included, safe against its proved standard library.
+With Rattle's back ends the executable is the one the verdict compiles; with `llvm` it is compiled
+from the whole-program MIR the verdict wrote. A failed proof fails the build. An
 unproved Rattle build has known type-checker holes through which safe code can corrupt memory
 (Rattle's threat model, "Safe code can corrupt memory in an unproved build"); a verdict rules them
 out. It says only that the program is safe, not that it is right: it may still panic or loop.
 
 ```
 ./danger build examples/mpmc_queue.dg --backend rattle-o3 --release    # with a verdict
+./danger build examples/mpmc_queue.dg --backend llvm --release         # with a verdict
 ./danger build examples/mpmc_queue.dg --backend rattle --verdict       # a dev build with one
 ./danger build examples/mpmc_queue.dg --backend rattle-o3 --release --unproved
 ```
@@ -212,8 +214,17 @@ out. It says only that the program is safe, not that it is right: it may still p
   build ran in 553.5 ms against 544.8 ms for the same compiler's unproved O3 build. Rattle O3
   trails rustc on `generic_dispatch` with or without a verdict
   ([llvm-backend.md](docs/llvm-backend.md)).
-- **Not covered:** `rustc` and `llvm` builds, which compile MIR of their own and get no verdict;
-  `--unproved` builds. The library is Rattle-dialect code, which a release build doesn't make
+- **LLVM:** `rattle-verdict.sh --llvm` has the verdict write the MIR it verified (`--mir`), and
+  `tools/mir-llvm/compile.sh --verified` compiles that file alone, after checking its SHA-256; a
+  function mir-llvm would stub fails the build. Its alias facts come from `.references` that the
+  kit's compiler writes for the program and, in the kit, for the library, whose sources a kit
+  accepts only if they rebuild the proved interfaces and bodies byte for byte. Each build keeps the
+  verified MIR, its axioms and every tool's SHA-256 in `~/dg/verdicts/<SHA-256 of the MIR>` on the
+  host. 3 to 6 s of proof and 2 s of compiling; at load 10, 11 interleaved rounds, medians:
+  `alias_kernel` 308.8 ms with a verdict, 309.6 ms without, 689.9 ms under `rustc -O`;
+  `mpmc_handwritten` 536.0, 533.6 and 572.1 ms. What it trusts beyond a Rattle verdict is in
+  [docs/power.md](docs/power.md), "No guarantee lost".
+- **Not covered:** `rustc` and AArch64 builds, which get no verdict; `--unproved` builds. The library is Rattle-dialect code, which a release build doesn't make
   wrap: its arithmetic, such as an integer `sum`, still panics on overflow, which Rust's rule
   allows, while the program's own `+ - *` wrap.
 

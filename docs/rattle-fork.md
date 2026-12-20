@@ -31,7 +31,9 @@ Paths below are relative to `rattle/` in the fork.
   library's contracts and theorems and the checked logic into `~/dg/proofs/<hash>`, and
   `scripts/rattle-verdict.sh` proves programs against `current`, or `current-release` for a release
   build, under `light`. A kit must prove a trivial program and refuse a read out of bounds before
-  it is linked, so a bootstrap that Bazel hasn't followed leaves the last good kit in place.
+  it is linked, so a bootstrap that Bazel hasn't followed leaves the last good kit in place. A kit
+  also holds the library's sources, which must rebuild the proved interfaces and bodies byte for
+  byte, and their `.references` for LLVM verdicts; `--extend KIT` adds them to an older kit.
 
 The fork's CI must run on that host, since nothing smaller can run the gate.
 

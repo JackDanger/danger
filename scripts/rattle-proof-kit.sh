@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-proof-kit.sh [--release-library] [--program BAZEL_TARGET]
+usage="usage: rattle-proof-kit.sh [--release-library] [--program BAZEL_TARGET | --extend KIT]
 
 Runs on the build host, as \`DANGER_BUILD_HOST\`'s shell reads it:
   ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\" < scripts/rattle-proof-kit.sh
@@ -24,6 +24,14 @@ leaves \`current\` as it was.
 With --release-library, the library is the one Bazel proved with
 --//bazel:library_debug_assertions=false, and the kit becomes \`current-release\`, which
 \`rattle-verdict.sh --release\` reads.
+
+For the LLVM back end, the kit also holds the library's sources and each crate's .references,
+which the kit's compiler writes with \`rattle mir\` in the library's mode. They are mir-llvm's
+alias facts, which it uses only where a function's header matches the verified MIR. The sources
+must be the ones proved: the kit's compiler has to rebuild each crate's .rti, .rtc and .rtb from
+them byte for byte, or there is no kit. --extend KIT
+makes a new kit of KIT's files plus these, with the library of RATTLE_SOURCES and no Bazel, for a
+kit made before kits held them; give --release-library exactly when KIT's library is a release one.
   RATTLE_SOURCES      the fork's rattle/ directory (default ~/rattle/rattle)
   RATTLE_BAZEL_OUTPUT_BASE
                       the --output_base of the Bazel run that proved the library, when it isn't the
@@ -32,11 +40,12 @@ With --release-library, the library is the one Bazel proved with
   RATTLE_PROOFS_ROOT  where kits are kept (default ~/dg/proofs)"
 
 program=//tests/first_programs/word_frequency:word_frequency
-settings=() link=current
+settings=() link=current mode=debug extend=
 while [ $# -gt 0 ]; do
   case $1 in
     --program) program=$2; shift 2 ;;
-    --release-library) settings=(--//bazel:library_debug_assertions=false); link=current-release; shift ;;
+    --release-library) settings=(--//bazel:library_debug_assertions=false); link=current-release; mode=release; shift ;;
+    --extend) extend=$(realpath "$2"); shift 2 ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
@@ -52,16 +61,19 @@ else
   execroot=$(readlink -f "$sources/bazel-$(basename "$sources")")
 fi
 crates=(core os access global alloc heap std)
+declare -A below=([core]="" [os]="core" [access]="core os" [heap]="core access os" [global]="core"
+  [alloc]="core global" [std]="core access alloc global heap os")
 crate_files=(rti rtc rtb contracts contracts.below contracts.records contracts.layouts theorem)
 
 mkdir -p "$root"
 staging=$(mktemp -d "$root/.staging.XXXXXX")
-trap 'if [ -d "$staging" ]; then chmod -R u+w "$staging"; find "$staging" -type f -delete; find "$staging" -depth -type d -empty -delete; fi' EXIT
-mkdir -p "$staging/library" "$staging/bazel" "$staging/src"
+trap 'if [ -d "$staging" ]; then find "$staging" -type d -exec chmod u+w {} +; find "$staging" -type f -delete; find "$staging" -depth -type d -empty -delete; fi' EXIT
 
-timeout 600 env -C "$sources" "$HOME/bin/bazel" "${startup[@]}" aquery --curses=no --noshow_progress --output=text "${settings[@]}" \
-  "mnemonic(\"RattleTheorem|RattleVerdict\", $program)" 2> /dev/null > "$staging/aquery.txt"
-python3 -I - "$staging" "$execroot" "$staging/aquery.txt" <<'EOF'
+stage_from_bazel() {
+  mkdir -p "$staging/library" "$staging/bazel" "$staging/src"
+  timeout 600 env -C "$sources" "$HOME/bin/bazel" "${startup[@]}" aquery --curses=no --noshow_progress --output=text "${settings[@]}" \
+    "mnemonic(\"RattleTheorem|RattleVerdict\", $program)" 2> /dev/null > "$staging/aquery.txt"
+  python3 -I - "$staging" "$execroot" "$staging/aquery.txt" <<'EOF'
 import re, shlex, sys
 staging, execroot, query = sys.argv[1:]
 known = {
@@ -93,21 +105,65 @@ for m in re.finditer(r"Mnemonic: Rattle(\w+).*?Command Line: \(exec (.*?)\)\n", 
 if seen != set(known):
     sys.exit("no theorem and verdict command lines for the program")
 EOF
-bin=$execroot/$(cat "$staging/bin.path")
-rm -f -- "$staging/bin.path"
+  local bin crate kind path
+  bin=$execroot/$(cat "$staging/bin.path")
+  rm -f -- "$staging/bin.path" "$staging/aquery.txt"
 
-cp -L --link "$bin/rattle" "$staging/rattle"
-for crate in "${crates[@]}"; do
-  mkdir -p "$staging/library/$crate"
-  for kind in "${crate_files[@]}"; do cp -L --link "$bin/library/$crate/$crate.$kind" "$staging/library/$crate/"; done
-done
-cp -RL --link "$bin/bazel/checked_logic" "$bin/bazel/checked_linux_logic" "$bin/bazel/logic.hashes" "$bin/bazel/linux_logic.hashes" "$staging/bazel/"
-while IFS='=' read -r _ path; do
-  mkdir -p "$staging/src/$(dirname "$path")"
-  [ -e "$staging/src/$path" ] || cp -RL "$execroot/$path" "$staging/src/$path"
-  [ -d "$staging/src/$path" ] || { echo "the logic's $path is missing from $execroot" >&2; exit 1; }
-done < "$staging/linux_logic.list"
-rm -f -- "$staging/aquery.txt"
+  cp -L --link "$bin/rattle" "$staging/rattle"
+  for crate in "${crates[@]}"; do
+    mkdir -p "$staging/library/$crate"
+    for kind in "${crate_files[@]}"; do cp -L --link "$bin/library/$crate/$crate.$kind" "$staging/library/$crate/"; done
+  done
+  cp -RL --link "$bin/bazel/checked_logic" "$bin/bazel/checked_linux_logic" "$bin/bazel/logic.hashes" "$bin/bazel/linux_logic.hashes" "$staging/bazel/"
+  while IFS='=' read -r _ path; do
+    mkdir -p "$staging/src/$(dirname "$path")"
+    [ -e "$staging/src/$path" ] || cp -RL "$execroot/$path" "$staging/src/$path"
+    [ -d "$staging/src/$path" ] || { echo "the logic's $path is missing from $execroot" >&2; exit 1; }
+  done < "$staging/linux_logic.list"
+}
+
+stage_from_kit() {
+  [ -s "$extend/linux_logic.list" ] || { echo "no kit at $extend" >&2; exit 1; }
+  [ ! -d "$extend/references" ] || { echo "$extend already holds the library's .references" >&2; exit 1; }
+  cp -R --link "$extend/." "$staging/"
+  find "$staging" -type d -exec chmod u+w {} +
+}
+
+add_library_references() {
+  local library_sources=$1 crate_list crate lower
+  crate_list=$(IFS=,; echo "${crates[*]}")
+  mkdir -p "$staging/references" "$staging/src/library"
+  for crate in "${crates[@]}"; do
+    cp -RL "$library_sources/$crate" "$staging/src/library/$crate"
+    local mode_options=() interfaces=()
+    [ "$mode" = release ] && mode_options=(--no-debug-assertions "$crate")
+    for lower in ${below[$crate]}; do
+      interfaces+=(--interface "$staging/library/$lower/$lower.rti" --codegen-interface "$staging/library/$lower/$lower.rtc")
+    done
+    local step=(env -C "$staging/src" "$staging/rattle")
+    local crate_options=(--crate-name "$crate" --library-crates "$crate_list" "${mode_options[@]}")
+    "${step[@]}" interface "${crate_options[@]}" --output "$staging/references/$crate.rti" \
+      --codegen-output "$staging/references/$crate.rtc" "${interfaces[@]}" "library/$crate/src/lib.rt"
+    "${step[@]}" bodies "${crate_options[@]}" --output "$staging/references/$crate.rtb" \
+      --export-output "$staging/references/$crate.rtg" "${interfaces[@]}" "library/$crate/src/lib.rt"
+    for kind in rti rtc rtb; do
+      cmp -s "$staging/references/$crate.$kind" "$staging/library/$crate/$crate.$kind" || {
+        echo "$library_sources/$crate doesn't give the $crate.$kind that Bazel proved, so its .references would describe other code" >&2
+        exit 1
+      }
+    done
+    "${step[@]}" mir "${crate_options[@]}" --output "$staging/references/$crate.rtm" "${interfaces[@]}" "library/$crate/src/lib.rt"
+    rm -f -- "$staging/references/$crate".{rti,rtc,rtb,rtg,rtm}
+  done
+}
+
+if [ -n "$extend" ]; then
+  stage_from_kit
+  add_library_references "$sources/library"
+else
+  stage_from_bazel
+  add_library_references "$execroot/library"
+fi
 
 smoke() {
   local name=$1 body=$2 cache
@@ -117,7 +173,7 @@ smoke() {
   while read -r line; do logic+=(--logic "$line"); done < "$staging/logic.list"
   for crate in core std; do interfaces+=(--interface "$staging/library/$crate/$crate.rti" --codegen-interface "$staging/library/$crate/$crate.rtc"); done
   for crate in "${crates[@]}"; do contracts+=(--contracts "$staging/library/$crate/$crate.contracts"); done
-  "$HOME/bin/lane" 20m env -C "$staging/src" "$staging/rattle" theorem --crate-name "$name" --edition "$name/2021" \
+  "$HOME/bin/light" 10m env -C "$staging/src" "$staging/rattle" theorem --crate-name "$name" --edition "$name/2021" \
     --output "$cache/theorem" --threads 4 --logic-hashes "$staging/bazel/logic.hashes" "${logic[@]}" \
     --checked-logic "$staging/bazel/checked_logic" "${interfaces[@]}" "${contracts[@]}" --untracked "$cache/$name.rs" \
     > "$cache/log" 2>&1
@@ -136,7 +192,8 @@ fi
 kit_hash=$(env -C "$staging" find . -type f -print0 | sort -z | env -C "$staging" xargs -0 sha256sum | sha256sum | cut -c1-16)
 kit=$root/$kit_hash
 if [ ! -d "$kit" ]; then
-  chmod -R a-w "$staging"
+  find "$staging" -type f -links 1 -exec chmod a-w {} +
+  find "$staging" -type d -exec chmod a-w {} +
   chmod u+w "$staging"
   mv -T -- "$staging" "$kit"
   chmod u-w "$kit"

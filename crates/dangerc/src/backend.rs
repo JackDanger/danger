@@ -79,10 +79,10 @@ pub struct Build<'a> {
     pub output: &'a Path,
 }
 
-/// A release build with Rattle's own back end, whose executable is the one the verdict compiles,
-/// carries a verdict unless `--unproved` says otherwise.
-pub fn verdict_by_default(backend: Backend, release: bool) -> bool {
-    release && matches!(backend, Backend::Rattle | Backend::RattleO3)
+/// A release build for x86-64 with a Rattle or LLVM back end, whose executable is compiled from the
+/// MIR that the verdict proved, carries a verdict unless `--unproved` says otherwise.
+pub fn verdict_by_default(backend: Backend, target: Target, release: bool) -> bool {
+    release && target == Target::X86_64 && backend != Backend::Rustc
 }
 
 impl Build<'_> {
@@ -90,11 +90,11 @@ impl Build<'_> {
         if self.target == Target::Aarch64 && self.backend != Backend::Llvm {
             return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", self.backend.name()));
         }
-        if self.verdict && !matches!(self.backend, Backend::Rattle | Backend::RattleO3) {
-            return Err(format!(
-                "the {} back end gives no verdict: a verdict compiles the MIR it proved with Rattle's own back end, so --verdict needs rattle or rattle-o3",
-                self.backend.name()
-            ));
+        if self.verdict && self.backend == Backend::Rustc {
+            return Err("rustc gives no verdict: a verdict's executable is compiled from the MIR it proved, so --verdict needs rattle, rattle-o3 or llvm".to_string());
+        }
+        if self.verdict && self.target != Target::X86_64 {
+            return Err("a verdict is proved for x86-64 only, so an AArch64 build needs --unproved".to_string());
         }
         if let Some(dir) = self.output.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -161,7 +161,11 @@ impl Build<'_> {
              cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n\
              cat > \"$dir/{name}.rs\" <<'{END_OF_TEXT}'\n{program}{END_OF_TEXT}\n"
         );
-        let level = if self.backend == Backend::RattleO3 { " -O3" } else { "" };
+        let level = match self.backend {
+            Backend::RattleO3 => " -O3".to_string(),
+            Backend::Llvm => format!(" --llvm{cpu}"),
+            _ => String::new(),
+        };
         script += &if self.verdict {
             format!("bash \"$dir/rattle-verdict.sh\"{level}{release}{features} \"$dir/{name}.rs\" \"$dir/{name}\" >&2\n")
         } else {

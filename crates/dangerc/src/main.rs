@@ -48,12 +48,15 @@ const USAGE: &str = "usage:
       the bash script on its standard input there, default:
         {build_host}
       scripts/rattle-build.sh --help lists the paths it uses on that host.
-      --verdict has Rattle prove the program safe on the build host, against the proved standard
-      library that scripts/rattle-proof-kit.sh pins there, and fails the build if the proof fails;
-      the executable is the one the verdict compiles, so it needs rattle or rattle-o3. A --release
-      build on either has a verdict unless --unproved is given. A verdict build links the library
-      proved with debug assertions, so the program's own + - * wrap in release but the library's
-      arithmetic, such as an integer sum, still panics on overflow, which Rust's rule also allows.
+      --verdict has Rattle prove the program safe on the build host, with the trusted compiler and
+      the proved standard library that scripts/rattle-proof-kit.sh pins there, and fails the build
+      if the proof fails. For rattle and rattle-o3 the executable is the one the verdict compiles.
+      For llvm, tools/mir-llvm compiles the whole-program MIR the verdict wrote, checked by its
+      SHA-256, and the build then also trusts mir-llvm, clang and the unproved alias facts that
+      docs/power.md lists. Verdicts are for x86-64. A --release build on
+      x86-64 with any back end but rustc has a verdict unless --unproved is given, and links a
+      library proved without debug assertions; the library's own arithmetic, such as an integer
+      sum, still panics on overflow, which Rust's rule also allows.
   danger emit <file.dg> [--variant NAME]... [--model NAME]
       Write the generated Rust for both builds and print where it went.";
 
@@ -218,7 +221,7 @@ impl Source {
             target: invocation.target,
             release: invocation.release,
             target_cpu: invocation.target_cpu.as_deref(),
-            verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(invocation.backend, invocation.release)),
+            verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(invocation.backend, invocation.target, invocation.release)),
             output: &output,
         }
         .run()?;
