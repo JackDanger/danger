@@ -393,12 +393,24 @@ type (direct, by method or through a pointer) and a raw pointer's `Deref`, and t
 exactly those two in the typed body. Rattle has no unions; a type with a written `Drop` counts as
 keeping an invariant.
 
-**Open for the proof track:** a frame that writes no guarded field itself may call a safe helper
-that does, and then a callee that panics. Its frame passes the panic on, which is sound only if
-Rattle requires a type's `ghost` invariant of every `&mut` argument at each function's return, so
-that no helper can return with it broken. If it does not, the rule has to close over callees:
-a function is a barrier if it calls, before another call, any function that writes a guarded field
-of a type it reaches through a `&mut` argument.
+**A helper that returns.** A frame that writes no guarded field itself may call a helper that
+does, and then a callee that panics. The frame passes the panic on.
+- **Safe helpers are covered.** Rattle makes a `ghost` invariant a goal right after each field is
+  written or lent mutably, not only at a return (`compiler/proving/statements/README.md`,
+  "Invariants"). So a safe helper returns with every invariant it touched restored. A frame
+  whose earlier calls left only such writes, and whose tail drops values or writes typed ones,
+  meets the `#[unwinds]` goal of `Unwinds.antt` with no mark
+  (`proofs/src/Helpers.antt`, `a_frame_after_safe_helpers_meets_the_goal`).
+- **A helper with `unsafe` is not covered.** It can store into a guarded field through a raw
+  pointer, which is not a field write and carries no goal, and return. Its safe caller then
+  misses the goal, and a panic in its next call shows the catcher the broken invariant
+  (`a_raw_store_in_a_helper_misses_the_goal`, `the_catcher_sees_what_the_helper_broke`).
+- **The rule that closes it:** `compiler/proving` makes each guarded value that a function with
+  `unsafe` can reach through an argument a goal at that function's return. A type with
+  `impl Owns`, such as `Vec`, has no `ghost` invariant, and its contract already gives its value
+  back owned at its type. Until that goal exists, the facts treat a call of a function whose body
+  has `unsafe`, and that takes a `&mut` or raw pointer to a type with a `ghost` invariant, as a
+  guarded write by its caller, so the caller is a barrier.
 
 ## 3. The runtime
 
