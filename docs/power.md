@@ -66,8 +66,8 @@ checked by AnTT in CI. [proofs/README.md](../proofs/README.md) states each one p
   stated facts, acquire loads make program order plus reads-from acyclic, so there is no load
   buffering. Store buffering is not ruled out by this; the checker refuses programs whose weak
   orderings race. A stronger ordering only removes executions.
-- **Races** (`Races.antt`): the prototype's partial happens-before tracking reports every race
-  the full relation has.
+- **Races** (`Races.antt`, `Rc11.antt`): the prototype's partial happens-before tracking reports
+  every race the full relation has, and its edges are RC11 happens-before edges.
 
 ## What is not proved
 
@@ -79,7 +79,10 @@ These are trusted, and each is named here so nobody mistakes it for proved:
 - That sends always complete. The prototype's native network panics past 32 queued messages,
   where the proofs assume a send never blocks.
 - That the prototype's step semantics is an instance of RC11, which its DRF-SC refusal relies
-  on, and that its happens-before clocks add no edge RC11 lacks.
+  on, and RC11's program-level DRF-SC theorem itself, which is cited. `Rc11.antt` proves that the
+  five orderings are RC11's modes, that the checker's happens-before edges are RC11's, and that an
+  execution with no race at all is SC. It also checks that one execution is not enough when
+  `seqcst` accesses race: the refusal is sound only because it looks at every SC execution.
 - The LLVM lowering (about 5,450 lines of Rust), LLVM, lld and the C runtime. `differential.sh`
   tests them against Rattle's back ends and its MIR interpreter; they are not proved.
 - Both explorers: the prototype's, and the one being built from Rattle's interpreter
