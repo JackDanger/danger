@@ -356,6 +356,10 @@ on the release path. There are two ways to keep it:
 - **Where Danger can do better, take it.** Use proved bounds, aliasing and verdicts to drop
   checks the Rust build pays for. Restructure hot loops where the borrow and model guarantees
   allow it. Record each such win here, with its measured effect.
+  - **Checks are not where the time goes.** Branches that can only lead to a panic are 0%, 0.13%
+    and 0.07% of the rustc build's hot compression instructions at levels 1, 6 and 9. `fast.rs`
+    and `ldx` already read through raw pointers. Proving them away gains less than the run-to-run
+    noise.
 - **What the LLVM build must fix first.** Profile both builds with callgrind, because the build
   host allows no `perf`. The arch-less rustc build compresses as fast as the Cargo build, so the
   whole compression gap is in `mir-llvm`'s output.
