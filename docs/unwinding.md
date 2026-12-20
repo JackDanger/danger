@@ -336,13 +336,18 @@ closes the leak by passing a hidden `Drop` witness for each type parameter in un
 `lower` carries proved specs, and MIR has erased what the test needs: references and raw pointers
 are one kind of place, a move is a copy, and most unsafe operations (`Transmute`, `Offset`,
 `CopyNonoverlapping`, a union read, a `static mut` store) are not calls. So barriers are not
-decided from MIR. `rattle mir --panic unwind` writes facts from the compiler beside each `.rtm`,
-in `NAME.rtu`, with the `.rtm`'s checksum, and `mir-llvm` applies them:
+decided from MIR. `rattle mir --panic unwind` writes facts from the compiler beside each MIR file,
+in `OUTPUT.unwind`, and `mir-llvm emit --unwind` applies them. A line is `mode abort|unwind|library`
+or `barrier ID REASON`, the id being the function's MIR id in hexadecimal; an abort crate lists
+none, since all of its functions are barriers. Before U5 the file gets the `.rtm`'s checksum, so a
+stale file is refused:
 
 - **The facts, per function item, closures being items of their own:** whether typeck required
   `unsafe` anywhere in its body (`require_unsafe`, `compiler/typeck/src/checker/calls.rt`),
-  whether its typed body must move any value (`Function::must_move`, a bare type parameter
-  with no `Drop` bound included), and whether it writes or `&mut`-borrows a field of a type that
+  whether its typed body may hold a linear value: one of its `Function::must_move` places has a
+  type that the elaborator's `is_linear` finds neither trivial nor `Drop`, a bare type parameter
+  with no `Drop` bound included (`Elaborated::is_free_of_linear`; a body the elaborator didn't
+  record counts as holding one), and whether it writes or `&mut`-borrows a field of a type that
   has a `ghost` invariant, an `unsafe` method or a `Drop` with `unsafe` in it. Per crate: its
   mode.
 - **A barrier function** is one of an abort crate, an `extern "C" fn`, a coroutine's `poll`, or
@@ -356,7 +361,7 @@ This is coarse: a frame that holds a linear value anywhere, or touches an invari
 barrier for all its calls. That is sound, and costs aborts that Rust would not have. U5 refines
 the linear rule to call sites, with a set of the linear places that may be full at each call
 written by `borrowck` (`compiler/borrowck/src/moves.rt`, which already tracks them), keyed by the
-call's index in the typed body. Two lemmas back it, in `proofs/src/Barriers.antt`, over a model
+point of the body statement that produced each MIR `Call`, never by a count of body calls. Two lemmas back it, in `proofs/src/Barriers.antt`, over a model
 of the typed body (statements, branches, loops and blocks) and of its lowering per statement as
 `compiler/body/specs/Lowering.antt` writes it:
 
