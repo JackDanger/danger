@@ -319,6 +319,19 @@ the CPU-bound `bench/collatz.rs` is reported beside it:
 
 Binary sizes: LLVM 76 KB, Rattle O3 185 KB, rustc 4.5 MB (std linked statically, unstripped).
 
+## Asked by the Danger front end
+
+What the prototype's native output (`danger build --backend llvm`) needed from `tools/mir-llvm`,
+and how the front end works around each until the tool has it:
+
+- **128-bit division and remainder.** `udiv` and `urem` on `i128` become calls to compiler-rt's
+  `__udivti3` and `__umodti3`, and the freestanding link has no compiler-rt, so `ld.lld` fails with
+  an undefined symbol. `clang-19 -O3` emits `__udivti3`, `__umodti3`, `__divti3` and `__modti3`
+  for `i128` division and remainder on both targets. The ask: link clang's builtins
+  archive (`libclang_rt.builtins-<arch>.a`) or add them to `runtime.c`, for both targets, plus a
+  differential program that divides `u128`s. The workaround: `danger-rt`'s `choose_range`
+  computes its modulo in 64 bits.
+
 ## What is trusted
 
 The table in syntax-v3 ("What is trusted") gains these rows for the LLVM path. None of them is

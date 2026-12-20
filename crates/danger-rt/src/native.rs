@@ -74,7 +74,16 @@ where
         state.set(x);
         x
     });
-    T::try_from(lo + (random as u128) % (hi - lo)).ok().expect("choose: value out of bounds")
+    T::try_from(lo + offset_below(random, hi - lo)).ok().expect("choose: value out of bounds")
+}
+
+/// `random % span`, computed in 64 bits: a span past `u64::MAX` leaves every 64-bit value
+/// unchanged, and the LLVM back end's freestanding runtime has no 128-bit division.
+fn offset_below(random: u64, span: u128) -> u128 {
+    match u64::try_from(span) {
+        Ok(span) => u128::from(random % span),
+        Err(_) => u128::from(random),
+    }
 }
 
 pub fn spin_wait(attempt: &mut u32) {
