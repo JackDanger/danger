@@ -57,21 +57,27 @@ instead goes through a contract and one theorem:
   and `split_last_mut` call it: their proofs (`Sequences/Slice/Matching.antt`) open the `&mut`
   borrow over the elements they step across, pass those places, and close it again. `middle` and
   `middle_mut` still step with `with_addr`.
-- **The claim lists the functions.** `Claim` gains `steps : List FunctionId`, which the compiler
-  fills with `with_addr_inbounds`'s instances, as it fills `limit`. Listing a function whose
-  contract doesn't give the fact only makes the proof fail.
-- **`IsCorrect` gains `keeps_steps`:** at every reachable state, a thread about to call a listed
-  function with `[ptr p, usize a]` has `p` and `a` in one live block `b`, with `p`'s provenance
-  `to_block b`: `start ≤ min(p, a) ≤ max(p, a) ≤ start + size`, every byte from `min(p, a)` up
-  to `max(p, a)` mapped, since a heap block may have unmapped pages (`memory/tests/src/Blocks.antt`),
-  and `size ≤ isize::MAX`, so the offset doesn't wrap as an `i64`. Or `a` is `p`'s address.
-- **Core's lemma states only that the precondition owns those bytes.** Adequacy applies
-  `find_bytes` (`logic/sep/src/State/Accessing.antt`) once, so core's proofs don't depend on how
-  memory is represented. `seat_fact` (`Adequate/Books.antt`) drops the memory state; `call_fact`
-  (`logic/sep/src/Adequate/Limits.antt`) keeps it: for a thread about to call `i`, any fact that
-  `machine_state w n ∗ L.pre u i z` gives for every row `z` the caller may pick holds. It reads the
-  precondition through the thread's view by `seat_shows` (`Adequate/Settled.antt`). What remains
-  is the lemma from `machine_state` and the owned places to `keeps_steps`'s fact, by `find_bytes`.
+- **The verdict lists the functions beside the claim.** `KeepsSteps program main steps`
+  (`logic/guarantees/src/Steps.antt`) is its own statement, because 92 files build a `Claim`
+  record and the examples pin theirs by `refl`. `Callee.id` names the generic item, so one id
+  covers every instance. Listing a function whose contract doesn't give the fact only makes the
+  proof fail. The compiler has yet to emit the list: make `with_addr_inbounds` a lang item
+  (`compiler/types/src/lang.rt` and its encoding proofs under `compiler/types/specs` and
+  `proofs/Answers`, `resolve/src/headers/lang.rt`, `parameters_of_lang` in `types/src/closed.rt`),
+  then have `claims.rt` emit `steps` from it as `add_main` emits `limit`.
+- **`KeepsSteps`:** at every reachable state, an awake thread about to call a listed function with
+  `[ptr p, usize a]` has `a` equal to `p`'s address, or `StaysInside`: `p`'s provenance names a
+  live block, every address in `[p, a)` is mapped there (a heap block may have unmapped pages,
+  `memory/tests/src/Blocks.antt`), and `2 * (a - p) < 2^64`, so the offset fits an `isize`. Steps
+  only go forward, so `a ≥ p`.
+- **Adequacy proves it from the step's precondition.** `steps_stay` (`logic/sep/src/Proofs/Adequacy.antt`)
+  needs only that `machine_state w n ∗ L.pre me i z` gives `Stays` for a listed call, and gets
+  the rest from `call_fact` (`Adequate/Limits.antt`), which keeps the memory state that
+  `seat_fact` drops. `owned_step` (`logic/sep/src/State/Blocks/Exposing.antt`) gives `StaysInside`
+  from bytes owned at a pointer, by `owned_block` per byte. What remains is the link-level proof
+  that the contract's `values_at` places reach those bytes through `points`, and the isize bound:
+  add `requires* { specs.fact (specs.IsSize (index * specs.size_of T-name)) }`, which callers
+  discharge from `HasLayout` (`size_fits` in `logic/sep/src/Places/Typing.antt`).
 - **mir-llvm marks `inbounds` by id, never by path:** only in a function whose id is in the
   verdict's `steps` and whose MIR body is exactly `WithAddr` of its two parameters. Its lowering
   must keep each Rattle block one LLVM object: each stack local its own `alloca`, and an
