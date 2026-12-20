@@ -23,5 +23,8 @@
   - Every job on the build host runs under `~/bin/lane` (`lane --help`). `lane --both` is only for
     bootstraps and runs over 10 GB; it leaves lane 3 free for 10 GB jobs. `lane --all` takes every
     lane, and only `scripts/bench-quiet.sh` uses it.
+  - A push to `fork danger` holds `~/push.lock` on the build host from the rebase onto
+    `fork/danger` through the bootstrap to the push (`flock ~/push.lock lane --both ...`), so no
+    other push lands between them and forces another bootstrap. Do everything else first.
   - Never wait idle on a job: do the next step that doesn't need its result.
   - A step that is slow twice gets measured, and the time sink fixed, before a third run.
