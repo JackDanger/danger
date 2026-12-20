@@ -20,13 +20,26 @@ fn closes(t: &Token) -> bool {
 }
 
 /// Rewrites a predicate's sugar: `forall x in D { BODY }` to `(D).into_iter().all(|x| { BODY })`,
-/// `exists` likewise to `any`, and `p.at(LABEL)` to `p.at_LABEL()`, so that a misspelled label is a
-/// compile error.
+/// `exists` likewise to `any`, `p.at(LABEL)` to `p.at_LABEL()`, so that a misspelled label is a
+/// compile error, and `panicked(P)` to `(P).panicked()`.
 pub fn quantify(tokens: &[Token]) -> Result<Tokens> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         let t = &tokens[i];
+        let panicked = t.is_ident()
+            && t.text == "panicked"
+            && tokens.get(i + 1).is_some_and(|n| n.is("("))
+            && (i == 0 || !(tokens[i - 1].is(".") || tokens[i - 1].is("fn")));
+        if panicked {
+            let close = matching_close(tokens, i + 1)
+                .ok_or_else(|| Error::at(t.line, "`panicked(` needs its `)`".to_string()))?;
+            out.extend(toks("(", t.line));
+            out.extend(quantify(&tokens[i + 2..close])?);
+            out.extend(toks(").panicked()", t.line));
+            i = close + 1;
+            continue;
+        }
         let label = t.is(".")
             && tokens.get(i + 1).is_some_and(|n| n.is("at"))
             && tokens.get(i + 2).is_some_and(|n| n.is("("))
@@ -200,4 +213,19 @@ pub fn clause_expr(tokens: &[Token], olds: &mut Vec<String>) -> Result<Tokens> {
         i += 1;
     }
     Ok(out)
+}
+
+fn matching_close(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, t) in tokens.iter().enumerate().skip(open) {
+        if opens(t) {
+            depth += 1;
+        } else if closes(t) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at);
+            }
+        }
+    }
+    None
 }

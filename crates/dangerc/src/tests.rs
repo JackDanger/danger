@@ -450,3 +450,10 @@ fn the_panic_setting_opens_the_file_and_may_panic_needs_it() {
     rejected_with("#![panic(unwind)]\n#[total]\n#[may_panic]\nproc p { }", "takes no `#[may_panic]`");
     rejected_with("#![panic(sometimes)]\nproc p { }", "the panic setting is");
 }
+
+#[test]
+fn panicked_reads_as_a_method_of_the_process() {
+    let tokens = lexer::lex("panicked(worker[i + 1]) || !panicked(p)").unwrap();
+    let rewritten = lexer::render(&crate::sugar::quantify(&tokens).unwrap());
+    assert!(rewritten.matches(". panicked ( )").count() == 2 && rewritten.starts_with("( worker ["), "{rewritten}");
+}

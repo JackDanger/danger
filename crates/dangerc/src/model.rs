@@ -251,6 +251,7 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
 
     writeln!(out, "impl {n}Locals {{").unwrap();
     out.push_str("    pub fn done(&self) -> bool { self.pc == DONE }\n");
+    out.push_str("    pub fn panicked(&self) -> bool { false }\n");
 
     let mut labels: Vec<(&str, Vec<usize>)> = Vec::new();
     for (id, b) in lowerer.blocks.iter().enumerate() {
