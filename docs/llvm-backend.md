@@ -250,14 +250,23 @@ wider than 64 bits does not fit one register, so it goes through a stack slot wh
    where the prover found an `abort heap_overflow` reachable through the panic path. With this
    lemma, integer `sum` and `product` can combine through Rust-dialect helpers and wrap in a
    release library, as rustc's do.
-5. *Place projections in bounds:* rustc emits `getelementptr inbounds` for field and index
-   projections. In `bench/generic_dispatch.rs`, adding `inbounds` to every pointer step cut the
-   static phase from about 295 ms to 200–240 ms (rustc: 177 ms), because LLVM could then drop the
-   slice iterator's null test and vectorize. The emitter does not do it. MIR's `Offset` wraps
-   (`core::ptr`'s `offset` is `with_addr(wrapping_add(..))`), so `inbounds` there would add UB.
-   Whether a projection of a place may leave its allocation in `logic/semantics` is the open
-   question. If it may not, projections can carry `inbounds`.
-
+5. *Pointer steps in bounds:* rustc emits `getelementptr inbounds` for field and index
+   projections and for `ptr::add`. In `bench/generic_dispatch.rs`, adding `inbounds` to every
+   pointer step cut the static phase from about 295 ms to 200–240 ms (rustc: 177 ms). The step that
+   matters is the slice iterator's `ptr.add(1)`. Without `inbounds`, LLVM cannot show the new
+   pointer is non-null, so each loop keeps an `icmp eq ptr %next, null` exit, its trip count stays
+   unknown, and it is not vectorized. MIR's `Offset` wraps (`core::ptr`'s `offset` is
+   `with_addr(wrapping_add(..))`), so `inbounds` on every `Offset` would add UB. Two lemmas would
+   allow it where it is true:
+   - **Steps:** core gets an in-bounds step, say `ptr::add_in_bounds(p, n)`, whose contract
+     requires that `p` and `p + n * size_of::<T>()` both lie in one live allocation or one past its
+     end. The slice iterators use it, and `mir-llvm` recognizes it by path. The lemma: on every
+     execution that meets that contract, LLVM's `getelementptr inbounds T, ptr p, i64 n` gives the
+     same address as MIR's wrapping `Offset`, and no live allocation contains address 0, so the
+     result is non-null whenever `p` is.
+   - **Projections:** for every place projection (field or index) evaluated in a proved program,
+     the address stays within the base's allocation or one past its end. With that,
+     projections carry `inbounds` too.
 **Release builds wrap, as Rust's do.** In a crate built with `--no-debug-assertions`, which
 `danger build --release` passes, the fork's elaborator
 (`compiler/elaborate/src/emit/arithmetic.rt`) emits the Rust dialect's checked `+`, `-` and `*`
