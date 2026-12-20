@@ -101,8 +101,8 @@ A call that unwinds is one more exit. Its target is outside the function.
 
 ### The form
 
-In a function elaborated with `--panic unwind`, a call that may unwind and has something to clean
-up is followed by a check:
+In a function elaborated with `--panic unwind`, every call that is not an intrinsic and has
+something to clean up is followed by a check:
 
 ```
 Call(dest, f, args)
@@ -134,7 +134,9 @@ The rules for the form:
 - **The destination is not written when the call unwinds.** The elaborator computes the tail with
   the destination empty and the moved arguments empty.
 - **A call with no check passes unwinding through,** in a function of an unwind or inherit crate.
-  The elaborator leaves the check out when nothing is full at the call.
+  The elaborator leaves the check out only when nothing is full at the call. It never decides
+  that a callee cannot unwind: a generic callee is known only after monomorphization, and a
+  second guess there that disagreed with `mir-llvm`'s would leave a full value with no tail.
 - **A barrier site** has the check, and its tail is `Call(_, stuck, [])` then `Unreachable`.
 - **Every call inside a tail is a barrier.** A panic that escapes a destructor during cleanup
   aborts, as in Rust. `mir-llvm` and the interpreter apply this by position, so the elaborator
@@ -189,6 +191,23 @@ LLVM build on both targets, as it does for the first meaning.
 - `a_tail_drops_each_full_part_once`: after a tail runs, each part that was full at the call has
   been dropped exactly once, and no part that was empty has been dropped.
 
+**To prove, for gaps a critical review found in the model** (it gives each site a filter or an
+entry with no pad, and one machine frame per source frame):
+
+- `tables_agree_with_three_entries`: `tables_agree_with_checked_returns` with each site's entry
+  one of three kinds: a pad (cleanup, catch or filter), an entry with no pad (the personality
+  continues), and no entry (the personality aborts). Premise: a site has no entry only where the
+  callee cannot raise. That premise is what LLVM's inference must keep, since no definition is
+  `nounwind` by hand, and the inferred attribute is trusted, as LLVM is.
+- `inlined_chains_agree`: inlining frame `g`, at a site whose action chain is `c₁`, into frame
+  `f` at a site whose chain is `c₂` gives one machine frame whose chain is `c₁` followed by `c₂`,
+  cut after the first filter, and whose `resume` in `g`'s pad becomes a jump to `f`'s pad.
+  Claim: the personality's search over that one frame, and its cleanup phase, give the outcome,
+  events and drops of searching and unwinding `g` and then `f` as two frames. With it, the three
+  lemmas above hold of the optimized program, given that LLVM's inliner builds chains that way
+  (**checked** for the barrier-under-catch shape by `facts.sh`, which also runs the executed
+  cases after `opt -O3`).
+
 **A test, not a proof:** erasing the checks from a function's unwind MIR, with its unread flags,
 gives its abort MIR. `mir-llvm erase` does the erasure and `cmp` checks it, for every function of
 every library crate. This ties the proofs, which are checked on the abort elaboration, to the
@@ -217,13 +236,22 @@ Paths under `tools/mir-llvm/`.
   unwind program, it is in the unwind flavor, because there is one table per witness.
 - **The abort flavor ignores checks.** `unwound` is `false`, `raise` is `@rattle_user_abort`, and
   `unwinding` is `false`. LLVM deletes the tails and the unread flags.
-- **Which calls may unwind** is a least fixpoint over the instances, computed before emission. An
-  instance may unwind if it is the unwind flavor of `raise`, or if it calls an instance that may
-  unwind at a site that is not a barrier. A call through a table or pointer may unwind if any
-  instance it can reach may. An instance that cannot unwind is `nounwind`, and calls to it stay
-  `call`.
-- **In an abort-flavor instance, every call that may unwind is a barrier `invoke`.** These are
-  the calls from an abort crate into an unwind crate, and calls through tables and pointers.
+- **No definition in an unwind program is `nounwind`.** LLVM's function-attribute pass infers it
+  from the IR, which is sound by construction. A hand-computed fixpoint is not: a callee it missed,
+  such as a closure that reaches `attempt` as a data pointer, would make an instance `nounwind`
+  that can unwind. SimplifyCFG would then turn a barrier `invoke` of it into a `call` and delete
+  the filter, and once inlined, the callee's own calls would pass a panic through the barrier's
+  frame, popping a linear value. `@rattle_raise` is declared with no `nounwind`, `willreturn` or
+  memory attribute, so nothing can infer that a call to it does not unwind. The runtime's own
+  routines that cannot unwind (`@rattle_user_abort`, `@rattle_resource_abort`, `@rattle_caught`)
+  are declared `nounwind` once per module, so an abort in a pad is never turned into an `invoke`
+  by inlining (**checked**).
+- **In an abort-flavor instance of an unwind program, every call is a barrier `invoke`,** except
+  to those runtime routines. LLVM turns one back into a `call` only where it proved the callee
+  cannot unwind. These add table entries and cold pads, and no instruction on the path taken.
+- **The dispatchers and table shims** that `mir-llvm` writes have no personality. The unwinder
+  passes through such a frame, which is right: a shim holds nothing, and the barrier, if any, is
+  in the frame that called it.
 - **Every function of an unwind program has `uwtable(sync)` and `personality ptr
   @rattle_personality`.** A program with no unwind crate gets neither.
 
@@ -338,6 +366,12 @@ the action's filter.
 "Abort now" is `rattle_user_abort`: `ud2` or `udf #0`, status 132, as for any panic today. The
 panic's message was already printed before `raise`.
 
+**An unwinder failure is not an abort.** libunwind's own `abort`, an `_Unwind_RaiseException`
+that returns anything but `_URC_END_OF_STACK` (a search that ran off the stack, which is a correct
+abort), an exception of another class, a forced unwind, and a second caught panic before the first
+was taken all print "unwinder failure: .." and exit with status 134. The differential tests then
+never score a broken unwinder as a correct abort.
+
 **Checked (U0),** each with a ten-line `.ll` file in `tests/unwind/facts/`, `llc-19` and `opt-19`
 on both targets:
 
@@ -368,7 +402,9 @@ struct rattle_panic {
   block, after the five words that `runtime.c` keeps there. `_Unwind_Exception` is 16-byte
   aligned, so the area starts at 48 and not 40. In an unwind program `mir-llvm` reserves the
   block's first 4,096 bytes for the runtime and places the program's thread-locals after them. A
-  program with no unwind crate keeps today's 40. Raising a panic allocates nothing, so it cannot fail for want
+  program with no unwind crate keeps today's 40. The reserve is a link-time contract: `unwind.c`
+  reads `rattle_unwind_area_bytes`, which only an unwind-mode emit defines, so an unwind runtime
+  linked with an emit that did not reserve the area fails to link. Raising a panic allocates nothing, so it cannot fail for want
   of heap.
 - **A ninth panic in flight on one thread is a resource abort,** status 133. It takes eight
   destructors, each catching a panic raised inside the one before. When a resource abort strikes
