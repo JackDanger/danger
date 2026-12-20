@@ -356,9 +356,29 @@ This is coarse: a frame that holds a linear value anywhere, or touches an invari
 barrier for all its calls. That is sound, and costs aborts that Rust would not have. U5 refines
 the linear rule to call sites, with a set of the linear places that may be full at each call
 written by `borrowck` (`compiler/borrowck/src/moves.rt`, which already tracks them), keyed by the
-call's index in the typed body. **To prove** before U5 relies on it: `barrier_facts_agree`, each
-fact of the `.rtu` file holds of the crate's typed items, and `call_indices_agree`, the typed
-body's calls and the MIR's `Call` statements correspond one to one in order.
+call's index in the typed body. Two lemmas back it, in `proofs/src/Barriers.antt`, over a model
+of the typed body (statements, branches, loops and blocks) and of its lowering per statement as
+`compiler/body/specs/Lowering.antt` writes it:
+
+- **`call_indices_agree` is false as stated.** Lowering keeps the order, but not the count. A drop
+  the elaborator wrote is a MIR `Call` with no call in the typed body, and a `transmute` is a
+  call in the typed body with no MIR `Call` (`a_drop_is_a_mir_call_and_no_body_call`,
+  `a_transmute_is_a_body_call_and_no_mir_call`). The same holds for `Replace`, `Await`, the
+  `free_dyn` after a by-value `dyn` call on a `BoxDyn`, the other intrinsics, system calls,
+  `abort` and opening a `dyn`. **Corrected, and proved (`call_keys_agree`):** key each MIR `Call`
+  by the point of the body statement that produced it. `rattle mir` writes one entry per MIR
+  `Call`, in the order of a walk of the MIR that enters each `Cond`, `Loop` and `Block` where it
+  stands. Each statement contributes the calls its lowering emits: none, one, or two from the same
+  point. The list of points equals the points of the MIR's `Call`s in that order, with branches
+  and loops nested to any depth. `mir-llvm` then takes the n-th entry for the n-th `Call`, and
+  never counts body calls.
+- **`barrier_facts_agree` (proved):** the set written for each MIR `Call` is the may-be-full
+  analysis of `moves.rt` at that call's statement: a `Branch` joins its arms, and a loop's head is
+  its entry joined with one pass of its body (`sets_belong_to_mir_calls` lines the sets up with
+  the MIR's calls). In any run, with any branch taken and any number of loop iterations, a linear
+  place that is full at a call is in that call's set. So a call outside every set is a site where
+  no linear value can be popped. The per-function facts (unsafe, `must_move`, writes to guarded
+  fields) are read from typeck and the typed body as they stand, and stay as tested.
 
 ## 3. The runtime
 
