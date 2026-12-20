@@ -77,11 +77,14 @@ checked by AnTT in CI. [proofs/README.md](../proofs/README.md) states each one p
 
 These are trusted, and each is named here so nobody mistakes it for proved:
 
-- Weak fairness for a lock acquire over coarse steps. A process that takes and releases a lock
-  in one step starves another in a weakly fair fine run, and that run's coarse image is unfair
-  (`Lassos.antt`, `weak_fairness_does_not_carry_over`). So coarse mode can pass a liveness
-  property that `--fine` fails. A liveness verdict that rests on weak fairness for an acquire
-  needs `--fine` until the checker handles it. The rest is proved over coarse steps:
+- That both checkers split a coarse step at a lock acquire when they judge liveness. Without the
+  split, a process that takes and releases a lock in one step starves another in a weakly fair
+  fine run whose coarse image is unfair (`Lassos.antt`, `weak_fairness_does_not_carry_over`), so
+  coarse mode could pass a liveness property that `--fine` fails. With it, the coarse image shows
+  the lock held somewhere whenever the fine loop holds it, so weak fairness for an acquire
+  carries over (`Completion.antt`, `the_split_shows_a_held_lock`,
+  `fairness_carries_over_with_the_split`). That proof assumes the holder is treated fairly, so
+  its unlock, which is always enabled, fires. The rest is proved over coarse steps:
   - Finite runs (`Stuttering.antt`). If no left mover changes what a property sees, a fine run
     and its coarse reordering show the same states once repeats are merged. So finite leads-to
     and refinement checks agree, and so do the pending left movers that weak fairness makes a
@@ -100,8 +103,12 @@ These are trusted, and each is named here so nobody mistakes it for proved:
     The compiler evaluates them in the invariants' view, which cannot name a mailbox or a lock's
     owner, and DESIGN and syntax-v3 say a constraint may not. One that read a mailbox length
     would break this (`a_constraint_that_sees_a_mover_prunes_one_mode`).
-  - Assumed, not proved: that this map takes each fine step to a coarse step or a repeat. This is
-    Lipton's lemma on states; `Reduction.antt` proves it on traces.
+  - Lipton's lemma on states (`Completion.antt`), which that map rests on. A fine state is a
+    world and its pending left movers, and finishing runs them. A left mover's step leaves the
+    finished state unchanged (`a_mover_step_is_a_repeat`). A step that starts a process's next
+    step is that coarse step from the finished state (`a_step_is_a_coarse_step`). Finishing
+    keeps the view (`finishing_looks_the_same`). The model fixes a step's left movers when the
+    step starts.
   - Today no property can name a mailbox or a lock's owner, and the checker must keep it so.
     `danger test` runs every expectation in both atomicity modes as a cross-check.
 - That sends always complete. The prototype's native network panics past 32 queued messages,
