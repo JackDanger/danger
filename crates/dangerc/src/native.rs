@@ -64,7 +64,7 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
                 format!("std::array::from_fn(|__k| {}::new(({init})(__k)))", atomic_type(prim))
             }
             SharedKind::AtomicArray { prim, len } => {
-                format!("{{ let values: [{prim}; {}] = {init}; values.map({}::new) }}", render(len), atomic_type(prim))
+                format!("{{ let values: [{prim}; {}] = {init}; values.map(|value| {}::new(value)) }}", render(len), atomic_type(prim))
             }
             SharedKind::Mutex { .. } => format!("std::sync::Mutex::new({init})"),
         };
