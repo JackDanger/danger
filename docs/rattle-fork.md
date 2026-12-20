@@ -330,15 +330,16 @@ release binary carries none of this.
   process starts, `main` prints `danger: explore OPTIONS` on stderr through
   `std::danger::model::explore`: an `--invariant` per invariant, a `--leads-to` or
   `--eventually-always` per property, and `--fair` with every proc but the `unfair` ones when
-  there is one, naming each function by the crate's name. `fair` items are not lowered: without
-  them each proc is weakly fair, which is what `--fair` gives; strong fairness per mailbox sender
-  waits on the explorer.
+  there is one, naming each function by the crate's name. `fair strong PROC;` adds `PROC` to
+  `--strong` when there is a property, as `danger check`'s `is_strong` makes every member of
+  `PROC` strongly fair; `fair strong` on one member or a label is refused, since `--strong` takes
+  whole procs. `fair weak` changes nothing: each proc that is not `unfair` is weakly fair.
 - A `transition` reads `shared` atomics as they were, `old.NAME`, and as they are. The crate gets
   `__DgView`, the shared atomics as plain data, `__dg_view() -> __DgView`, and
   `__dg_next(old: &__DgView, new: &__DgView) -> bool`, which holds when every transition does
   (`__dg_transition_violated` names the first that doesn't). These are the mapping and the `next`
-  of a refinement check with an `init` that always holds; the explorer judges them once it takes
-  them.
+  of a refinement check whose `__dg_init` always holds, and the options name the three with
+  `--refines`.
 - A `monitor` is a field of `__DgAux` holding its state and `var`s, and its handlers are one
   function, `__dg_on_NAME`, that matches the state and the event. `announce(e)` in `aux` code
   calls it through `__DgObserve`, the trait every observed type implements, inside the same
@@ -353,7 +354,7 @@ release binary carries none of this.
 - Each `expect` line whose variants are exactly the build's features prints
   `danger: expect VERDICT [PROPERTY]` on stderr, through `std::danger::model::expect`, before any
   process starts.
-- Not lowered yet: `refines`, `spec` and `fair` items stay erased.
+- Not lowered yet: `refines` and `spec` items stay erased.
 
 **Lock levels are checked at the lowering.** `shared m: Mutex<T> level N` records `N`, which must be
 an integer literal or a `param`. A `lock` lexically inside another `lock`'s body must take a
@@ -424,8 +425,9 @@ time, with atomics, futexes and deadlock detection. It needs four changes:
 
 Fairness, liveness lassos, refinement checking and the `--spec` explorer move over from
 `danger-rt/src/check.rs`, rewritten in Rattle. Weak fairness, `~>` lassos and `eventually always`
-have (`--leads-to P,Q`, `--eventually-always P`, `--fair PROC,...`); strong fairness, refinement
-and `--spec` have not.
+have (`--leads-to P,Q`, `--eventually-always P`, `--fair PROC,...`), and so do strong fairness
+(`--strong PROC,...`), daemons (`--daemon PROC,...`) and refinement (`--refines MAP,INIT,NEXT`);
+`--spec` has not.
 
 **Where it stands:** [explorer.md](explorer.md) has what `rattle interpret --explore` does, its
 proof obligations, its runs on native programs and the prototype's examples, and its speed.
