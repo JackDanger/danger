@@ -16,10 +16,11 @@
     (`~/BUILDING.md` on the build host); run the trusted bootstrap only before a push to
     `fork danger`.
   - Runs under 2 GB, such as proof checks, explorer batches and bisects over a built compiler,
-    take `light` or no lock.
+    take `light`, which pins them to the efficiency cores: CPUs 0-15 are kept for
+    `scripts/bench-quiet.sh`.
   - Install a script on the host by writing a new file and `mv`-ing it into place: bash reads a
     running script as it goes.
   - Every job on the build host runs under `~/bin/lane` (`lane --help`). `lane --both` is only for
-    bootstraps and runs over 10 GB; it holds every lane while it waits, so never use it otherwise.
+    bootstraps, runs over 10 GB and `scripts/bench-quiet.sh`; it holds every lane while it waits, so never use it otherwise.
   - Never wait idle on a job: do the next step that doesn't need its result.
   - A step that is slow twice gets measured, and the time sink fixed, before a third run.
