@@ -453,20 +453,36 @@ the proofs are about.
 
 ### Overflow, bounds, casts and floats
 
-| Operation | Meaning | Rattle back ends | LLVM |
-|---|---|---|---|
-| `a + b` and the other checked operators | The exact result, or `user_abort` | Check, then the operation | `llvm.*.with.overflow` and a branch to the abort. Never `nsw` or `nuw` without a proof. |
-| `a[i]` | The element, or `user_abort` | Check | Check. Never `inbounds` beyond what the check establishes. |
-| `wrapping_add`, `saturating_add`, .. | As named | MIR's `wrapping`, `saturating` modes | Plain `add`, `llvm.sadd.sat` |
-| An operator whose goal has a checked proof | The exact result | Check removed | Check removed, and `nsw`/`nuw`/`inbounds` and range metadata may be emitted from the proved fact |
-| Float `+ - * /`, `sqrt` | IEEE 754 binary, round to nearest even | As today | No fast-math flag, no contraction, no x87 |
-| A NaN result | Some NaN; payload and sign unspecified | Any | Any. The checker uses one canonical NaN and reports a program whose branch or stored bits depend on the payload. |
-| `min`, `max` on two zeros | The first | As today | A helper with that result, not `llvm.minnum` |
-| `mul_add`, `%` on floats, 128-bit division | MIR's definition | Proved helpers | The same helpers compiled from MIR, never the platform's `libm` |
-| Float to integer `as` | Saturates | As today | `llvm.fptosi.sat` |
+Overflow follows Rust's rule. It is a program error, which a build may report by panicking or
+let wrap:
 
-Rust's split, where debug builds trap on overflow and release builds wrap, is two meanings.
-Danger has one: the check is there until a proof removes it.
+- Default and dev builds panic.
+- `danger build --release` wraps, exactly as `rustc -O` does.
+
+The front end decides, so every back end compiles the same MIR. Without debug assertions, the
+fork's elaborator makes the Rust dialect's operators wrap; `--release` passes
+`--no-debug-assertions`. `danger check` always checks. A reachable overflow is the verdict
+`OVERFLOW`, with a counterexample, in every mode. So a program the checker passes relies on
+neither panicking nor wrapping.
+
+| Operation | Meaning | Default and dev builds | `--release` builds | LLVM |
+|---|---|---|---|---|
+| `a + b`, `-`, `*`, unary `-` | The exact result; an overflow is a program error | Check, then `user_abort` | The wrapped result | Default builds: the check, then `nsw`/`nuw` on the operation it guards. Release: plain `add`, `sub`, `mul`. |
+| `a << b`, `>>` | The shifted value; an amount of at least the width is a program error | Check | The amount modulo the width, as Rust | The same as the MIR |
+| `/`, `%` | The quotient; dividing by zero, or the least value by -1, is `user_abort` | Check | Check, as in Rust | Check |
+| 128-bit `+ - *` | As above | Check | Check: the library's method, which Rust's rule also allows | The same helpers |
+| `a[i]` | The element, or `user_abort` | Check | Check, as in Rust | Check. Never `inbounds` beyond what the check establishes. |
+| `wrapping_add`, `saturating_add`, .. | As named | MIR's wrapping intrinsics | The same | Plain `add`, `llvm.sadd.sat` |
+| An operator whose goal has a checked proof | The exact result | Check removed | Check removed | `nsw`/`nuw`/`inbounds` and range metadata may come from the proved fact |
+| Float `+ - * /`, `sqrt` | IEEE 754 binary, round to nearest even | As today | As today | No fast-math flag, no contraction, no x87 |
+| A NaN result | Some NaN; payload and sign unspecified | Any | Any | Any. The checker uses one canonical NaN and reports a program whose branch or stored bits depend on the payload. |
+| `min`, `max` on two zeros | The first | As today | As today | A helper with that result, not `llvm.minnum` |
+| `mul_add`, `%` on floats, 128-bit division | MIR's definition | Proved helpers | Proved helpers | The same helpers compiled from MIR, never the platform's `libm` |
+| Float to integer `as` | Saturates | As today | As today | `llvm.fptosi.sat` |
+
+Why two meanings: Jack's rule is that a release binary's speed is never traded away. Always-on
+checks made `bench/collatz.rs` 1.52 times as slow as under `rustc -O` (`docs/llvm-backend.md`). The checker keeps the
+guarantee where it costs nothing at run time: before a program is built.
 
 ### Panics and aborts
 
@@ -583,12 +599,12 @@ what closing the gap takes.
 
 | Rust's advantage | v3's answer | Standing |
 |---|---|---|
-| LLVM's optimizer | The LLVM back end, plus facts no Rust compiler has: a proved range, a proved non-overflow, a proved bound. | Equal on unproved code once the back end exists, minus `noalias`. Ahead where proofs exist. |
-| `noalias` from `&mut` | MIR has no aliasing model, so none is emitted unless a proof shows exclusivity. | **Behind** on unproved code. Closing it takes an aliasing model in MIR's semantics, which changes what `unsafe` code may do. |
+| LLVM's optimizer | The LLVM back end, plus facts no Rust compiler has: a proved range, a proved non-overflow, a proved bound. | Equal on unproved code, minus `noalias` on thin references. Ahead where proofs exist. |
+| `noalias` from `&mut` | Rust's rules, as rustc emits them: `noalias` on a `&mut [T]` parameter, and `noalias readonly` on a `&[T]` whose `T` has no `UnsafeCell`. The price: `unsafe` code must obey Rust's aliasing rules (Tree Borrows), which neither MIR nor the checker enforces. Thin `&T` and `&mut T` parameters get none yet. MIR erases them to `NonNull`. A new field in MIR's functions would change `compiler/backend`'s tests, so the kind has to travel in a side file from `rattle mir`. | Equal for slice parameters. **Behind** for thin references until that side file exists. |
 | Many targets | LLVM for code. The runtime and `os` layer are x86-64 Linux system calls and must be ported per target. | **Behind** until ported. AArch64 Linux first, then RISC-V, then macOS. |
 | `Relaxed` and weak orderings | Five orderings in the grammar, explored by the checker, emitted exactly by LLVM. | Ahead of both: Rust cannot check them, Rattle strengthens them. |
 | Unwinding, `catch_unwind` | None. A panic aborts. Recovery is a supervised restart of a process, which the model can explore once crash and restart are in the grammar. | **Behind** for code that must survive a panic in one address space. Ahead in what can be verified: no poisoned locks, no half-run destructors. Matching Rust would need unwind edges in MIR and in the reduction theorem. |
-| Run-time checks | The checks, in every build, removed only by proof. | Ahead of both: Rust's release builds wrap, Rattle's unproved builds do not check. |
+| Run-time checks | Rust's rule. Default and dev builds panic on overflow, and `--release` builds wrap, on every back end, so a release binary pays for no check that `rustc -O` skips. Bounds and division checks stay in every build, as in Rust. `danger check` reports any reachable overflow as `OVERFLOW`. | Equal to Rust in what a build does. Ahead in that the checker finds the overflows a release build would wrap. |
 | Compile-time errors for oversized or recursive types | Inherited from Rattle: some abort at run time. LLVM monomorphization reports the ones it meets as warnings. | **Behind.** Closing it takes a front-end check for the non-generic case. |
 | crates.io and Cargo | `.rs` modules are read as the Rust dialect, so vendored Rust source that avoids procedural macros, build scripts, `union`, `static mut` and `asm!` compiles. A `danger vendor` tool would resolve and lock dependencies, expand procedural macros and build scripts once with `rustc` at vendor time, and store the expanded source. Crates with `unsafe` come in unproved, and verdicts say so. | **Behind**, and it stays behind for crates that need unsupported language features. |
 | Procedural macros, build scripts | Not on the build path, by design. Expanded at vendor time only. | Behind in convenience, ahead in build determinism and speed. |
