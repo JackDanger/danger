@@ -168,9 +168,25 @@ mir-llvm lowers `relaxed_*` this way only once both theorems hold:
      acyclic `ob`, external `rf`, `co` and `fr` inside `ob`, and the `bob` edges of `dmb ish` and
      `dmb ishld`. It does not need `ldapr`.
 
-   The open part is that an execution with such an order and such views is a run of `Weak`. That
-   needs `Weak` itself written in AnTT, as Rattle's machine with the relaxed mode above. The fields
-   of `FencedExecution` and `Mapped` are read off `aarch64.cat` by hand, not derived from it.
+   Each hypothesis that comes from `aarch64.cat` has a litmus test whose herd7 verdict witnesses
+   it, and `proofs/litmus/check.sh` fails when a verdict drifts (`proofs/README.md` pairs them).
+
+   `Weak` is not in Rattle yet. Fork 99b4c7d17 adds `relaxed_row` as a law over the machine's
+   existing `acquire_release` step; the machine itself (`perform_atomic`) still makes every read
+   `learn` its message's view and every write publish the thread's view. Without the relaxed mode,
+   the table's `str` stores do not refine the machine: when T0 stores `x = 1`, `x = 2`, `y = 1` and
+   T1 reads `y` then `x` with `ldapr`, herd7 allows `y = 1, x = 1`
+   (`proofs/litmus/MP2W+po+ldaprs.litmus`), and a replay of the machine's rules forbids it
+   ([`proofs/src/Views.antt`](../proofs/src/Views.antt),
+   `the_machine_forbids_stale_data_after_the_flag`). The corrected statement has two forms:
+   - **With `Weak`.** Add the relaxed mode above to `logic/semantics/machine`, then prove that an
+     execution with such an order and such views replays as a run of `Weak`. The fork's machine
+     fence is the global `after_fence`, not C11's acquire and release fences, so the relaxed mode
+     needs C11's fences beside it.
+   - **Without `Weak`.** Lower relaxed stores to `stlr`, so that the machine's `acquire_release`
+     step is what runs. herd7 forbids the outcome then (`MP2W+stlr+ldaprs.litmus`). The open
+     lemma is that every such execution replays as a run of today's machine. It costs `stlr`
+     wherever `str` would do.
 
 Core's `relaxed_load`, `relaxed_store` and `relaxed_fetch_*` come with that change: each calls its
 method with `Ordering::Relaxed` and promises only `relaxed_row`.

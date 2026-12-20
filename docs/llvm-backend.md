@@ -664,8 +664,13 @@ its own test, comparing `size_of` and tag placement for every type in std agains
    (`fences_forbid_stale_message_passing`). Each such execution also has an execution order that
    extends program order and reads-from (`every_mapped_execution_has_an_execution_order`).
    Through those fences it satisfies C11's coherence with views, `hb ; eco` irreflexive
-   (`happens_before_never_meets_coherence_backwards`). What remains open is `Weak` itself written
-   in AnTT, and the proof that these executions are its runs.
+   (`happens_before_never_meets_coherence_backwards`). Each hypothesis taken from `aarch64.cat`
+   has a herd7 litmus test, rerun by `proofs/litmus/check.sh`. Rattle's machine has no relaxed mode
+   yet: fork 99b4c7d17's `relaxed_row` is a law over the `acquire_release` step. So `str` stores
+   do not refine today's machine (`MP2W+po+ldaprs.litmus` against
+   `the_machine_forbids_stale_data_after_the_flag` in `proofs/src/Views.antt`). Either the
+   machine gains `Weak`'s relaxed mode, or relaxed stores become `stlr`
+   (`MP2W+stlr+ldaprs.litmus`). `docs/proof-track.md` states both forms.
 
    herd7 7.56.3 checked each verdict on the tests in `proofs/litmus/`, built from source on the
    build host with `herd.exe -set-libdir herd/libdir -model aarch64.cat T.litmus`:
