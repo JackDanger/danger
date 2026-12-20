@@ -385,6 +385,21 @@ of the typed body (statements, branches, loops and blocks) and of its lowering p
   no linear value can be popped. The per-function facts (unsafe, `must_move`, writes to guarded
   fields) are read from typeck and the typed body as they stand, and stay as tested.
 
+The facts fail closed: the file lists `passes ID` for each function a panic may leave, and
+`mir-llvm` takes every function it finds no `passes` for as a barrier, so an abort crate, a body
+whose elaboration failed and an id the two sides disagree on all abort. An `extern "C" fn`'s own
+body is a barrier. typeck requires `unsafe` for two things only, a call of an `unsafe` function
+type (direct, by method or through a pointer) and a raw pointer's `Deref`, and the facts look for
+exactly those two in the typed body. Rattle has no unions; a type with a written `Drop` counts as
+keeping an invariant.
+
+**Open for the proof track:** a frame that writes no guarded field itself may call a safe helper
+that does, and then a callee that panics. Its frame passes the panic on, which is sound only if
+Rattle requires a type's `ghost` invariant of every `&mut` argument at each function's return, so
+that no helper can return with it broken. If it does not, the rule has to close over callees:
+a function is a barrier if it calls, before another call, any function that writes a guarded field
+of a type it reaches through a `&mut` argument.
+
 ## 3. The runtime
 
 All of this is linked only into an unwind program.
