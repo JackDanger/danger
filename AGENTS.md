@@ -28,5 +28,7 @@
   - A push to `fork danger` holds `~/push.lock` on the build host from the rebase onto
     `fork/danger` through the bootstrap to the push (`flock ~/push.lock lane --both ...`), so no
     other push lands between them and forces another bootstrap. Do everything else first.
+    After the push, still holding the lock, run `trusted-promote CHECKOUT` on the bootstrapped
+    checkout, so the fast loop's stage 0 accepts every syntax `fork/danger` has.
   - Never wait idle on a job: do the next step that doesn't need its result.
   - A step that is slow twice gets measured, and the time sink fixed, before a third run.
