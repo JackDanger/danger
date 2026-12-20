@@ -249,6 +249,11 @@ fn silence_panics() {
     }));
 }
 
+/// Whether a panic is Rust's report of an arithmetic overflow, which a release build would wrap.
+fn is_overflow(message: &str) -> bool {
+    message.starts_with("attempt to ") && message.ends_with(" with overflow")
+}
+
 enum Verdict {
     Pass,
     Fail,
@@ -432,7 +437,8 @@ impl<M: Model> Explorer<M> {
                 let (status, nexts) = match stepped {
                     Ok(found) => found,
                     Err(StepPanic { message, choices }) => {
-                        println!("\nASSERTION FAILED in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));
+                        let kind = if is_overflow(&message) { "OVERFLOW" } else { "ASSERTION FAILED" };
+                        println!("\n{kind} in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));
                         if !choices.is_empty() {
                             println!("  (nondeterministic choices in the failing step: {choices:?})");
                         }

@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--feature NAME]... SOURCE.rs OUTPUT
+usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--feature NAME]... SOURCE.rs OUTPUT
 
-Builds a single-file Danger native program with the Rattle fork, on the build host.
+Builds a single-file Danger native program with the Rattle fork, on the build host. With --release,
+the program is built without debug assertions, so its integer overflow wraps as in Rust's release
+builds; otherwise it panics.
   RATTLE          the compiler (default ~/rattle/rattle/build/rattle)
   RATTLE_SOURCES  the fork's rattle/ directory (default ~/rattle/rattle)
   RATTLE_LIBRARY  the built standard library (default \$RATTLE_SOURCES/bazel-bin/library)
   MIR_LLVM        a copy of the fork's tools/mir-llvm, built with cargo (default ~/dg/mir-llvm)
   MIR_CACHE       where the library's MIR is kept between builds (default ~/dg/mir)"
 
-backend= target=x86_64 features=() positional=()
+backend= target=x86_64 release= features=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
     --target) target=$2; shift 2 ;;
     --feature) features+=("$2"); shift 2 ;;
+    --release) release=1; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) positional+=("$1"); shift ;;
   esac
@@ -33,6 +36,7 @@ crate_list=$(IFS=,; echo "${crates[*]}")
 
 options=(--edition "$name/2021")
 for feature in "${features[@]}"; do options+=(--feature "$name/$feature"); done
+if [ -n "$release" ]; then options+=(--no-debug-assertions "$name"); fi
 
 case $backend in
   rattle|rattle-o3)

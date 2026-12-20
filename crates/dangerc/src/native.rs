@@ -164,7 +164,7 @@ impl Emitter<'_> {
             Op::Swap { place, order, value } => format!("{}.swap({}, {})", self.place(place), render(value), order.rust()),
             Op::Fetch { place, order, kind, value } => match kind.checked() {
                 Some(check) => format!(
-                    "{{ let __value = {}; let __previous = {}.{}(__value, {}); __previous.{check}(__value).expect(\"fetch {}= overflowed\"); __previous }}",
+                    "{{ let __value = {}; let __previous = {}.{}(__value, {}); if cfg!(debug_assertions) {{ __previous.{check}(__value).expect(\"fetch {}= overflowed\"); }} __previous }}",
                     render(value),
                     self.place(place),
                     kind.method(),

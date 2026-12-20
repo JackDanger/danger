@@ -29,12 +29,13 @@ const USAGE: &str = "usage:
   danger test <file.dg> [--quick] [-- checker options]
       Check every `expect` in the file in both atomicity modes, and each spec that states
       properties of its own. --quick skips expectations marked #[slow].
-  danger run <file.dg> [--variant NAME]... [--backend NAME] [--target NAME]
+  danger run <file.dg> [--variant NAME]... [--backend NAME] [--target NAME] [--release]
       Build the native program (real threads, real atomics, aux code erased) and run it. An
       AArch64 build runs under qemu-aarch64.
-  danger build <file.dg> [--variant NAME]... [--backend NAME] [--target NAME] [--output PATH]
-      Build the native program and print the executable's path. The program is one Rust file,
-      which every back end compiles unchanged:
+  danger build <file.dg> [--variant NAME]... [--backend NAME] [--target NAME] [--release] [--output PATH]
+      Build the native program and print the executable's path. An integer overflow panics, unless
+      --release makes it wrap, as Rust's release builds do. `danger check` reports an overflow
+      either way. The program is one Rust file, which every back end compiles unchanged:
         rustc      rustc -O, here (the default)
         rattle     the Rattle fork's own back end, unoptimized
         rattle-o3  the Rattle fork's own back end at -O3
@@ -60,6 +61,7 @@ struct Invocation {
     quick: bool,
     backend: Backend,
     target: Target,
+    release: bool,
     output: Option<PathBuf>,
     passthrough: Vec<String>,
 }
@@ -81,6 +83,7 @@ fn parse_args() -> Result<Invocation, String> {
         quick: false,
         backend: Backend::Rustc,
         target: Target::X86_64,
+        release: false,
         output: None,
         passthrough: Vec::new(),
     };
@@ -93,6 +96,7 @@ fn parse_args() -> Result<Invocation, String> {
             "--quick" => invocation.quick = true,
             "--backend" => invocation.backend = Backend::parse(&args.next().ok_or("--backend takes a name")?)?,
             "--target" => invocation.target = Target::parse(&args.next().ok_or("--target takes a name")?)?,
+            "--release" => invocation.release = true,
             "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
             "--" => invocation.passthrough.extend(args.by_ref()),
             other => return Err(format!("unknown option {other}\n{}", usage())),
@@ -158,7 +162,8 @@ impl Source {
             "[package]\nname = \"dg_{}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n\n\
              [[bin]]\nname = \"{0}-check\"\npath = \"src/check.rs\"\n\n\
              [features]\n{feature_table}\n[dependencies]\ndanger-rt = {{ path = \"{}\" }}\n\n\
-             [profile.release]\ndebug = 1\npanic = \"unwind\"\n",
+             [profile.release]\ndebug = 1\npanic = \"unwind\"\noverflow-checks = true\n\n\
+             [profile.release.package.danger-rt]\noverflow-checks = false\n",
             self.stem,
             repo_root().join("crates").join("danger-rt").display()
         );
@@ -185,7 +190,8 @@ impl Source {
         let output = invocation.output.clone().unwrap_or_else(|| {
             let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
             let target = if invocation.target == Target::Aarch64 { "-aarch64" } else { "" };
-            repo_root().join("target").join("danger-build").join(format!("{}{variants}-{}{target}", self.stem, invocation.backend.name()))
+            let release = if invocation.release { "-release" } else { "" };
+            repo_root().join("target").join("danger-build").join(format!("{}{variants}-{}{target}{release}", self.stem, invocation.backend.name()))
         });
         backend::Build {
             source: &self.native_source(),
@@ -193,6 +199,7 @@ impl Source {
             variants: &invocation.variants,
             backend: invocation.backend,
             target: invocation.target,
+            release: invocation.release,
             output: &output,
         }
         .run()?;
@@ -376,6 +383,9 @@ fn verdict_of(output: &str) -> Option<Verdict> {
         }
         if line.starts_with("ASSERTION FAILED") {
             return Some(Verdict::Assertion);
+        }
+        if line.starts_with("OVERFLOW") {
+            return Some(Verdict::Overflow);
         }
         if line.starts_with("DEADLOCK") {
             return Some(Verdict::Deadlock);

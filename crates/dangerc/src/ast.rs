@@ -255,6 +255,7 @@ pub enum Verdict {
     Pass,
     Violates(String),
     Assertion,
+    Overflow,
     Deadlock,
     Leak,
 }
@@ -265,6 +266,7 @@ impl std::fmt::Display for Verdict {
             Verdict::Pass => write!(f, "pass"),
             Verdict::Violates(name) => write!(f, "violates {name}"),
             Verdict::Assertion => write!(f, "assertion"),
+            Verdict::Overflow => write!(f, "overflow"),
             Verdict::Deadlock => write!(f, "deadlock"),
             Verdict::Leak => write!(f, "leak"),
         }

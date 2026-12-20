@@ -69,6 +69,8 @@ pub struct Build<'a> {
     pub variants: &'a [String],
     pub backend: Backend,
     pub target: Target,
+    /// Integer overflow wraps instead of panicking, as in Rust's release builds.
+    pub release: bool,
     pub output: &'a Path,
 }
 
@@ -98,7 +100,10 @@ impl Build<'_> {
 
     fn rustc(&self) -> Result<(), String> {
         let mut rustc = Command::new("rustc");
-        rustc.args(["--edition", "2021", "-O", "-C", "strip=debuginfo", "--crate-name", self.crate_name, "-o"]).arg(self.output).arg(self.source);
+        let checks = if self.release { "off" } else { "on" };
+        rustc.args(["--edition", "2021", "-O", "-C", "strip=debuginfo", "--crate-name", self.crate_name]);
+        rustc.arg("-C").arg(format!("overflow-checks={checks}")).arg("-C").arg(format!("debug-assertions={checks}")).arg("-o");
+        rustc.arg(self.output).arg(self.source);
         for v in self.variants {
             rustc.arg("--cfg").arg(format!("feature=\"{v}\""));
         }
@@ -117,11 +122,12 @@ impl Build<'_> {
             return Err(format!("{} contains {END_OF_TEXT}, which ends the text sent to the build host", self.source.display()));
         }
         let features: String = self.variants.iter().map(|v| format!(" --feature {v}")).collect();
-        let dir = format!("\"$HOME/dg/build/{}-{}-{}\"", self.crate_name, self.backend.name(), self.target.name());
+        let release = if self.release { " --release" } else { "" };
+        let dir = format!("\"$HOME/dg/build/{}-{}-{}{}\"", self.crate_name, self.backend.name(), self.target.name(), release.replace(" --", "-"));
         let script = format!(
             "set -euo pipefail\nmkdir -p {dir}\ncat > {dir}/rattle-build.sh <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
              cat > {dir}/{name}.rs <<'{END_OF_TEXT}'\n{program}{END_OF_TEXT}\n\
-             bash {dir}/rattle-build.sh --backend {backend} --target {target}{features} {dir}/{name}.rs {dir}/{name} >&2\n\
+             bash {dir}/rattle-build.sh --backend {backend} --target {target}{release}{features} {dir}/{name}.rs {dir}/{name} >&2\n\
              cat {dir}/{name}\n",
             name = self.crate_name,
             backend = self.backend.name(),

@@ -1113,6 +1113,7 @@ impl Parser {
             "pass" => Verdict::Pass,
             "violates" => Verdict::Violates(self.ident()?),
             "assertion" => Verdict::Assertion,
+            "overflow" => Verdict::Overflow,
             "deadlock" => Verdict::Deadlock,
             "leak" => Verdict::Leak,
             "race" => {
@@ -1122,7 +1123,7 @@ impl Parser {
                 ))
             }
             other => {
-                return Err(Error::at(line, format!("unknown verdict `{other}`: expected pass, violates NAME, assertion, deadlock or leak")))
+                return Err(Error::at(line, format!("unknown verdict `{other}`: expected pass, violates NAME, assertion, overflow, deadlock or leak")))
             }
         };
         self.expect(";")?;
