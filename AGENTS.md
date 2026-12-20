@@ -11,3 +11,10 @@
   little on anything else, including compile-time and proof guarantees, before a release build
   runs slower than `rustc -O` on the same program. Keep every guarantee that costs the release
   binary nothing.
+- **Keep the work fast** (per Jack, 2026-12-20). Time lost to a slow loop is a bug to fix now.
+  - Iterate with the incremental unproved compiler (`~/BUILDING.md` on the build host); run the
+    trusted bootstrap only before a push to `fork danger`.
+  - Every job on the build host runs under `~/bin/lane` (`lane --help`). `lane --both` is only for
+    bootstraps and runs over 12 GB; it holds both lanes while it waits, so never use it otherwise.
+  - Never wait idle on a job: do the next step that doesn't need its result.
+  - A step that is slow twice gets measured, and the time sink fixed, before a third run.
