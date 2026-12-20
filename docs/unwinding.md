@@ -191,22 +191,30 @@ LLVM build on both targets, as it does for the first meaning.
 - `a_tail_drops_each_full_part_once`: after a tail runs, each part that was full at the call has
   been dropped exactly once, and no part that was empty has been dropped.
 
-**To prove, for gaps a critical review found in the model** (it gives each site a filter or an
-entry with no pad, and one machine frame per source frame):
+**Proved, for gaps a critical review found in the model** (it gave each site a filter or an
+entry with no pad, and one machine frame per source frame), in `proofs/src/CallSites.antt`:
 
 - `tables_agree_with_three_entries`: `tables_agree_with_checked_returns` with each site's entry
   one of three kinds: a pad (cleanup, catch or filter), an entry with no pad (the personality
-  continues), and no entry (the personality aborts). Premise: a site has no entry only where the
-  callee cannot raise. That premise is what LLVM's inference must keep, since no definition is
-  `nounwind` by hand, and the inferred attribute is trusted, as LLVM is.
+  continues), and no entry (the personality aborts, in either phase). Each call site carries
+  whether its callee can raise and whether LLVM inferred it `nounwind`; a `nounwind` site has no
+  entry. Premise: on the stack of a raise every callee raises, and no site is `nounwind` whose
+  callee can raise. The premise is needed: one wrong `nounwind` below an `attempt` aborts a panic
+  the reference meaning catches (`a_wrong_nounwind_is_caught_by_the_reference`,
+  `a_wrong_nounwind_aborts_in_the_tables`). That premise is what LLVM's inference must keep,
+  since no definition is `nounwind` by hand, and the inferred attribute is trusted, as LLVM is.
 - `inlined_chains_agree`: inlining frame `g`, at a site whose action chain is `c₁`, into frame
   `f` at a site whose chain is `c₂` gives one machine frame whose chain is `c₁` followed by `c₂`,
   cut after the first filter, and whose `resume` in `g`'s pad becomes a jump to `f`'s pad.
-  Claim: the personality's search over that one frame, and its cleanup phase, give the outcome,
-  events and drops of searching and unwinding `g` and then `f` as two frames. With it, the three
-  lemmas above hold of the optimized program, given that LLVM's inliner builds chains that way
-  (**checked** for the barrier-under-catch shape by `facts.sh`, which also runs the executed
-  cases after `opt -O3`).
+  The personality's search over that one frame, and its cleanup phase, give the outcome,
+  events and popped frames of searching and unwinding `g` and then `f` as two frames. The lemma
+  takes each machine frame as a chain of any number of source frames, so it covers repeated
+  inlining, and the stack of source frames is the machine stack flattened. A catch clause
+  matches every panic, as `catch ptr null` does. With it, the three lemmas above hold of the
+  optimized program, given that LLVM's inliner builds chains that way (**checked** for the
+  barrier-under-catch shape by `facts.sh`, which also runs the executed cases after `opt -O3`;
+  the model gives that shape the filter alone as its chain, as LLVM does,
+  `a_barrier_inlined_under_a_catch_keeps_only_the_filter`).
 
 **A test, not a proof:** erasing the checks from a function's unwind MIR, with its unread flags,
 gives its abort MIR. `mir-llvm erase` does the erasure and `cmp` checks it, for every function of
