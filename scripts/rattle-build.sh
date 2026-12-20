@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--feature NAME]... SOURCE.rs OUTPUT
+usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--feature NAME]... SOURCE.rs OUTPUT
 
 Builds a single-file Danger native program with the Rattle fork, on the build host. With --release,
 the program and its standard library are built without debug assertions, so integer overflow wraps
 as in Rust's release builds; otherwise it panics. --target-cpu sets the processor that LLVM builds
-may assume.
+may assume. --no-alias-attributes leaves noalias and readonly off an LLVM build's parameters, to
+measure what they are worth.
   RATTLE          the compiler (default ~/dg/rattle/rattle/build/rattle)
   RATTLE_SOURCES  the fork's rattle/ directory (default ~/dg/rattle/rattle, a worktree of the fork)
   RATTLE_LIBRARY  the standard library that Bazel built (default \$RATTLE_SOURCES/bazel-bin/library)
@@ -14,7 +15,7 @@ may assume.
   MIR_CACHE       where the library is kept between builds, its MIR and, for --release, the whole
                   library built without debug assertions (default ~/dg/mir)"
 
-backend= target=x86_64 release= target_cpu= features=() positional=()
+backend= target=x86_64 release= target_cpu= features=() emit_options=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
@@ -22,6 +23,7 @@ while [ $# -gt 0 ]; do
     --feature) features+=("$2"); shift 2 ;;
     --release) release=1; shift ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
+    --no-alias-attributes) emit_options+=("$1"); shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) positional+=("$1"); shift ;;
   esac
@@ -66,7 +68,7 @@ case $backend in
     done
     "$rattle" mir --crate-name "$name" --output "$output.rtm" --library-crates "$crate_list" "${options[@]}" \
       "${interfaces[@]}" "$source_file"
-    MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$name" --target "$target" \
+    MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$name" --target "$target" "${emit_options[@]}" \
       --output "$output" "${library_mir[@]}" "$output.rtm"
     ;;
   *) echo "$usage" >&2; exit 2 ;;
