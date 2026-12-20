@@ -187,23 +187,35 @@ out. It says only that the program is safe, not that it is right: it may still p
 ```
 
 - **How:** [scripts/rattle-verdict.sh](scripts/rattle-verdict.sh) runs Bazel's steps for a
-  program, `bodies`, `theorem` and `verdict`, under the host's `lane`. A `.rs` file has no
-  contracts; its `proofs/Lib.antt` only makes Rattle's `auto` the default tactic, which closes the
-  range goals of the shifts that `--release` masks.
+  program, `bodies`, `theorem` and `verdict`, under the host's `light` lock: a verdict fits in
+  2 GB, so it never waits for a lane. A `.rs` file has no contracts; its `proofs/Lib.antt` only
+  makes Rattle's `auto` the default tactic, which closes the range goals of the shifts that
+  `--release` masks.
 - **Against what:** [scripts/rattle-proof-kit.sh](scripts/rattle-proof-kit.sh), run on the host
-  after Bazel has proved `//library/...`, pins that compiler, the library's contracts and theorems
-  and the checked logic in `~/dg/proofs/<hash>`. A kit must prove a trivial program and refuse a
-  read out of bounds before it becomes `current`.
-- **Cost:** 3 to 7 s of proof for each of the six examples and each of their 14 variants, at dev
-  level and at O3 with `--release`. On `mpmc_queue` with `crossbeam_fix`, built with `--release`
-  (11 interleaved rounds on the build host), the verdict build's median is 553.5 ms, against 544.8 ms
-  for the same compiler's unproved O3 build and 531.3 ms for `rustc -O`: within the noise of the
-  unproved build.
+  after Bazel has proved the library, pins that compiler, the library's contracts and theorems
+  and the checked logic in `~/dg/proofs/<hash>`, as hard links to Bazel's outputs. A kit must
+  prove a trivial program and refuse a read out of bounds before it becomes `current`. A release
+  build is proved against `current-release`: the library that Bazel proved with the fork's
+  `--//bazel:library_debug_assertions=false` (`rattle-proof-kit.sh --release-library`), so its
+  `debug_assert!`s are gone as in a release library.
+- **Cost:** 3 to 9 s of proof for each of the six examples and each of their 14 variants, and for
+  `bench/word_frequency.rs` and `bench/generic_dispatch.rs`. Release builds, O3, 11 interleaved
+  rounds on the build host at load 21, medians:
+
+  | Program | `rustc -O` | verdict, debug library | verdict, release library |
+  |---|---|---|---|
+  | `mpmc_queue` (`crossbeam_fix`) | 535.8 ms | 478.5 ms | 501.2 ms |
+  | `bench/word_frequency.rs` | 242.6 ms | 151.9 ms | 145.3 ms |
+  | `bench/generic_dispatch.rs` | 375.3 ms | 411.4 ms | 429.2 ms |
+
+  The two libraries are within the noise of each other. Earlier, at load 6, `mpmc_queue`'s verdict
+  build ran in 553.5 ms against 544.8 ms for the same compiler's unproved O3 build. Rattle O3
+  trails rustc on `generic_dispatch` with or without a verdict
+  ([llvm-backend.md](docs/llvm-backend.md)).
 - **Not covered:** `rustc` and `llvm` builds, which compile MIR of their own and get no verdict;
-  `--unproved` builds. A verdict build links the library proved with debug assertions, so in a
-  release build the program's own `+ - *` wrap but the library's arithmetic, such as an integer
-  `sum`, still panics on overflow, which Rust's rule allows. The release library that the LLVM path
-  builds is not proved.
+  `--unproved` builds. The library is Rattle-dialect code, which a release build doesn't make
+  wrap: its arithmetic, such as an integer `sum`, still panics on overflow, which Rust's rule
+  allows, while the program's own `+ - *` wrap.
 
 ## How the design changed under review
 

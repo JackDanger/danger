@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-proof-kit.sh [--program BAZEL_TARGET]
+usage="usage: rattle-proof-kit.sh [--release-library] [--program BAZEL_TARGET]
 
 Runs on the build host, as \`DANGER_BUILD_HOST\`'s shell reads it:
   ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\" < scripts/rattle-proof-kit.sh
@@ -9,7 +9,8 @@ Runs on the build host, as \`DANGER_BUILD_HOST\`'s shell reads it:
 Copies what proving a single-file Danger program needs out of the fork checkout, once Bazel has
 proved its standard library there with the checkout's compiler: that compiler, each library
 crate's interfaces, bodies, contracts and theorem, the two checked logics with their hashes, and
-the logic's sources. The kit goes to ~/dg/proofs/<hash of every file in it>, read-only, and
+the logic's sources. Bazel's outputs are hard links, since Bazel replaces an output instead of
+rewriting it, so a kit takes little disk and its bytes can't change. The kit goes to ~/dg/proofs/<hash of every file in it>, read-only, and
 \`current\` there links to it. \`rattle-verdict.sh\` reads the kit, so later edits and rebuilds in
 the shared checkout can't mix two builds into one verdict.
 
@@ -19,13 +20,23 @@ the libraries of the hash lists, in their order, and use no option that rattle-v
 Before it links \`current\`, the kit has to prove a trivial program safe and refuse a read out of
 bounds, so a compiler that Bazel's library proofs don't match, or proving that silently stopped,
 leaves \`current\` as it was.
+
+With --release-library, the library is the one Bazel proved with
+--//bazel:library_debug_assertions=false, and the kit becomes \`current-release\`, which
+\`rattle-verdict.sh --release\` reads.
   RATTLE_SOURCES      the fork's rattle/ directory (default ~/rattle/rattle)
+  RATTLE_BAZEL_OUTPUT_BASE
+                      the --output_base of the Bazel run that proved the library, when it isn't the
+                      checkout's own, as for a run with --symlink_prefix=/ that leaves another
+                      agent's bazel-bin alone
   RATTLE_PROOFS_ROOT  where kits are kept (default ~/dg/proofs)"
 
 program=//tests/first_programs/word_frequency:word_frequency
+settings=() link=current
 while [ $# -gt 0 ]; do
   case $1 in
     --program) program=$2; shift 2 ;;
+    --release-library) settings=(--//bazel:library_debug_assertions=false); link=current-release; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
@@ -33,21 +44,26 @@ done
 
 sources=${RATTLE_SOURCES:-$HOME/rattle/rattle}
 root=${RATTLE_PROOFS_ROOT:-$HOME/dg/proofs}
-bin=$(readlink -f "$sources/bazel-bin")
-execroot=$(readlink -f "$sources/bazel-$(basename "$sources")")
+startup=()
+if [ -n "${RATTLE_BAZEL_OUTPUT_BASE:-}" ]; then
+  startup=(--output_base="$RATTLE_BAZEL_OUTPUT_BASE")
+  execroot=$RATTLE_BAZEL_OUTPUT_BASE/execroot/_main
+else
+  execroot=$(readlink -f "$sources/bazel-$(basename "$sources")")
+fi
 crates=(core os access global alloc heap std)
 crate_files=(rti rtc rtb contracts contracts.below contracts.records contracts.layouts theorem)
 
 mkdir -p "$root"
 staging=$(mktemp -d "$root/.staging.XXXXXX")
-trap 'chmod -R u+w "$staging" 2> /dev/null; find "$staging" -type f -delete 2> /dev/null; find "$staging" -depth -type d -empty -delete 2> /dev/null' EXIT
+trap 'if [ -d "$staging" ]; then chmod -R u+w "$staging"; find "$staging" -type f -delete; find "$staging" -depth -type d -empty -delete; fi' EXIT
 mkdir -p "$staging/library" "$staging/bazel" "$staging/src"
 
-timeout 600 env -C "$sources" "$HOME/bin/bazel" aquery --curses=no --noshow_progress --output=text \
+timeout 600 env -C "$sources" "$HOME/bin/bazel" "${startup[@]}" aquery --curses=no --noshow_progress --output=text "${settings[@]}" \
   "mnemonic(\"RattleTheorem|RattleVerdict\", $program)" 2> /dev/null > "$staging/aquery.txt"
-python3 -I - "$staging" "$bin/bazel" "$staging/aquery.txt" <<'EOF'
+python3 -I - "$staging" "$execroot" "$staging/aquery.txt" <<'EOF'
 import re, shlex, sys
-staging, hashes, query = sys.argv[1:]
+staging, execroot, query = sys.argv[1:]
 known = {
     "Theorem": {"--crate-name", "--output", "--threads", "--logic-hashes", "--logic", "--checked-logic",
                 "--interface", "--codegen-interface", "--contracts", "--untracked"},
@@ -63,7 +79,13 @@ for m in re.finditer(r"Mnemonic: Rattle(\w+).*?Command Line: \(exec (.*?)\)\n", 
         sys.exit(f"Bazel's {step.lower()} step now passes {sorted(unknown)}, which rattle-verdict.sh doesn't")
     roots = [words[i + 1] for i, w in enumerate(words) if w == "--logic"]
     listed, hashed = lists[step]
-    names = [line.split()[0] for line in open(f"{hashes}/{hashed}") if line.strip()]
+    hashes = words[words.index("--logic-hashes") + 1]
+    if not hashes.endswith("/bazel/" + hashed):
+        sys.exit(f"the {step.lower()} step reads {hashes}, not {hashed}")
+    names = [line.split()[0] for line in open(f"{execroot}/{hashes}") if line.strip()]
+    if step == "Theorem":
+        interface = words[words.index("--interface") + 1]
+        open(f"{staging}/bin.path", "w").write(interface.split("/library/")[0] + "\n")
     if [root.split("=")[0] for root in roots] != names:
         sys.exit(f"the {step.lower()} step's --logic libraries differ from {hashed}")
     open(f"{staging}/{listed}", "w").writelines(root + "\n" for root in roots)
@@ -71,13 +93,15 @@ for m in re.finditer(r"Mnemonic: Rattle(\w+).*?Command Line: \(exec (.*?)\)\n", 
 if seen != set(known):
     sys.exit("no theorem and verdict command lines for the program")
 EOF
+bin=$execroot/$(cat "$staging/bin.path")
+rm -f -- "$staging/bin.path"
 
-cp "$bin/rattle" "$staging/rattle"
+cp -L --link "$bin/rattle" "$staging/rattle"
 for crate in "${crates[@]}"; do
   mkdir -p "$staging/library/$crate"
-  for kind in "${crate_files[@]}"; do cp -L "$bin/library/$crate/$crate.$kind" "$staging/library/$crate/"; done
+  for kind in "${crate_files[@]}"; do cp -L --link "$bin/library/$crate/$crate.$kind" "$staging/library/$crate/"; done
 done
-cp -RL "$bin/bazel/checked_logic" "$bin/bazel/checked_linux_logic" "$bin/bazel/logic.hashes" "$bin/bazel/linux_logic.hashes" "$staging/bazel/"
+cp -RL --link "$bin/bazel/checked_logic" "$bin/bazel/checked_linux_logic" "$bin/bazel/logic.hashes" "$bin/bazel/linux_logic.hashes" "$staging/bazel/"
 while IFS='=' read -r _ path; do
   mkdir -p "$staging/src/$(dirname "$path")"
   [ -e "$staging/src/$path" ] || cp -RL "$execroot/$path" "$staging/src/$path"
@@ -117,5 +141,5 @@ if [ ! -d "$kit" ]; then
   mv -T -- "$staging" "$kit"
   chmod u-w "$kit"
 fi
-ln -sfn "$kit_hash" "$root/current"
+ln -sfn "$kit_hash" "$root/$link"
 echo "$kit"

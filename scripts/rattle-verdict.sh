@@ -12,9 +12,10 @@ Rattle's auto the default tactic, which closes the range goals of the shifts tha
 
 Every step reads the kit that scripts/rattle-proof-kit.sh pins, never the shared checkout. It runs
 from the kit's src/ with the logic's roots as Bazel gives them, and starts with an empty cache of
-its own. The script runs under the host's \`lane\`, which waits for one of its two lanes and caps
-the job at 12 GiB of memory, no swap and 30 minutes.
-  RATTLE_PROOFS   the kit (default ~/dg/proofs/current)"
+its own. The script runs under the host's \`light\`, beside any lane job, in 2 GiB of memory with
+no swap and 10 minutes: each example's verdict takes 5 to 8 s and fits.
+  RATTLE_PROOFS   the kit (default ~/dg/proofs/current, or with --release ~/dg/proofs/current-release,
+                  whose standard library Bazel proved without debug assertions)"
 
 arguments=("$@") level=() options_in=() positional=()
 while [ $# -gt 0 ]; do
@@ -29,13 +30,15 @@ done
 [ ${#positional[@]} -eq 2 ] || { echo "$usage" >&2; exit 2; }
 
 if [ -z "${RATTLE_VERDICT_SCOPED:-}" ]; then
-  exec env RATTLE_VERDICT_SCOPED=1 "$HOME/bin/lane" 30m bash "$0" "${arguments[@]}"
+  exec env RATTLE_VERDICT_SCOPED=1 "$HOME/bin/light" 10m bash "$0" "${arguments[@]}"
 fi
 
 source_file=$(realpath "${positional[0]}") output=$(realpath "${positional[1]}")
 name=$(basename "$source_file" .rs)
-kit=${RATTLE_PROOFS:-$HOME/dg/proofs/current}
-[ -s "$kit/linux_logic.list" ] || { echo "no proof kit at $kit; run scripts/rattle-proof-kit.sh on this host" >&2; exit 1; }
+default_kit=current
+[[ " ${options_in[*]} " == *" release "* ]] && default_kit=current-release
+kit=${RATTLE_PROOFS:-$HOME/dg/proofs/$default_kit}
+[ -s "$kit/linux_logic.list" ] || { echo "no proof kit at $kit; run scripts/rattle-proof-kit.sh on this host, with --release-library for a release kit" >&2; exit 1; }
 kit=$(realpath "$kit")
 rattle=$kit/rattle
 crates=(core os access global alloc heap std)

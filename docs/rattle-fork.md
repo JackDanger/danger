@@ -23,13 +23,15 @@ Paths below are relative to `rattle/` in the fork.
   about 19 minutes on CT 222, and `dev/fastloop.sh` builds a dev compiler from it in seconds
   (below).
 - **No shortcut:** the repo publishes no prebuilt compiler and no proof cache.
-- **Proofs:** a verdict needs the standard library proved by Bazel (`bazel build //library/...`)
-  with the same compiler. `scripts/rattle-proof-kit.sh`, run on the host, copies that compiler,
-  the library's contracts and theorems and the checked logic into `~/dg/proofs/<hash>`, and
-  `scripts/rattle-verdict.sh` proves programs against `~/dg/proofs/current`, so a rebuild in the
-  shared checkout can't mix two compilers into one verdict. A kit must prove a trivial program and
-  refuse a read out of bounds before it becomes `current`, so a bootstrap that Bazel hasn't
-  followed leaves the last good kit in place.
+- **Proofs:** a verdict needs the standard library proved by Bazel with the same compiler: the
+  seven crates and `//tests/first_programs/word_frequency`, with `--remote_download_outputs=all`
+  so the disk cache materializes every file a kit takes, and with
+  `--//bazel:library_debug_assertions=false` for a release library. `scripts/rattle-proof-kit.sh`
+  (`--release-library` for the release one), run on the host, hard-links that compiler, the
+  library's contracts and theorems and the checked logic into `~/dg/proofs/<hash>`, and
+  `scripts/rattle-verdict.sh` proves programs against `current`, or `current-release` for a release
+  build, under `light`. A kit must prove a trivial program and refuse a read out of bounds before
+  it is linked, so a bootstrap that Bazel hasn't followed leaves the last good kit in place.
 
 The fork's CI must run on that host, since nothing smaller can run the gate.
 
