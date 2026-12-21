@@ -97,6 +97,9 @@ rattle=$kit/rattle
 crates=(core os access global alloc heap std)
 
 options=()
+if [[ $target == aarch64 && $("$rattle" --help 2>&1 || true) == *"--target TARGET"* ]]; then
+  options+=(--target aarch64-linux)
+fi
 case "$source_file" in
   *.rs) options+=(--edition "$name/$edition") ;;
 esac

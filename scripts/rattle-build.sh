@@ -113,6 +113,14 @@ else
     exit 1
   fi
   rattle_help=$("$rattle" --help 2>&1 || true)
+  target_flags=()
+  if [[ $target == aarch64 && $rattle_help == *"--target TARGET"* ]]; then
+    target_flags=(--target aarch64-linux)
+    if [[ $backend != llvm && $(uname -s) == Darwin ]]; then target_flags=(--target arm64-macos); fi
+  elif [[ $target == aarch64 && $backend != llvm ]]; then
+    echo "This Rattle compiler lacks --target. Install a newer compiler for ARM64." >&2
+    exit 2
+  fi
   crates=(core os access heap global alloc std)
   crate_list=$(IFS=,; echo "${crates[*]}")
   toolchain_inputs=("$rattle")
@@ -126,12 +134,7 @@ else
   for crate in "${crates[@]}"; do named+=("$crate=$library/$crate/$crate.rti"); done
 fi
 
-if [[ ($backend == rattle || $backend == rattle-o3) && $target == aarch64 && $rattle_help != *--target* ]]; then
-  echo "this Rattle compiler targets x86-64 only; AArch64 needs a Rattle binary with --target support or --backend llvm" >&2
-  exit 2
-fi
-
-options=()
+options=(${target_flags[@]+"${target_flags[@]}"})
 case "$source_file" in
   *.rs) options+=(--edition "$name/$edition") ;;
 esac
@@ -153,28 +156,9 @@ fi
 
 case $backend in
   rattle|rattle-o3)
-    target_flags=()
-    if [[ $rattle_help == *--target* ]]; then
-      case $target in
-        aarch64)
-          if [[ $(uname -s) == Darwin ]]; then
-            target_flags=(--target arm64-macos)
-          else
-            target_flags=(--target aarch64-linux)
-          fi
-          ;;
-        x86_64)
-          target_flags=(--target x86_64-linux)
-          ;;
-        *) echo "no target $target" >&2; exit 2 ;;
-      esac
-    elif [[ $target != x86_64 ]]; then
-      echo "this Rattle compiler targets x86-64 only; AArch64 needs a Rattle binary with --target support or --backend llvm" >&2
-      exit 2
-    fi
     optimize=()
     [ "$backend" = rattle-o3 ] && optimize=(-O3)
-    "$rattle" build --unproved ${optimize[@]+"${optimize[@]}"} ${target_flags[@]+"${target_flags[@]}"} ${lib_flags[@]+"${lib_flags[@]}"} ${options[@]+"${options[@]}"} --crate-name "$name" --output "$output" \
+    "$rattle" build --unproved ${optimize[@]+"${optimize[@]}"} ${lib_flags[@]+"${lib_flags[@]}"} ${options[@]+"${options[@]}"} --crate-name "$name" --output "$output" \
       --library-crates "$crate_list" ${named[@]+"${named[@]}"} "$name=$source_file,core,std" 2> >(grep -v '^note: this build checks no proof' >&2 || true)
     ;;
   llvm)

@@ -701,7 +701,9 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
         return Ok(with_cargo(request)?.map_or(Product::Library, Product::Executable));
     }
     let host = backend::BuildHost::choose()?;
-    let platform = TargetPlatform::for_build(request.target, backend::BuildHost::is_local());
+    // mir-llvm emits Linux ELF even when clang is running on a Mac.
+    let native_local = request.backend != Backend::Llvm && backend::BuildHost::is_local();
+    let platform = TargetPlatform::for_build(request.target, native_local);
     let started = Instant::now();
     let (work, _lock) = crate::home::project_cache(&request.manifest)?;
     let graph = Graph::load(&request.manifest, &work, &request.selection, platform)?;
@@ -712,7 +714,7 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
     let started = Instant::now();
     let bin_name = if request.lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
     let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), request.release, has_dg)?;
-    if verbose { eprintln!("danger: build scripts (cargo check) {:.1} s, {} ran", started.elapsed().as_secs_f64(), outputs.len()); }
+    if verbose { eprintln!("danger: build scripts {:.1} s, {} ran", started.elapsed().as_secs_f64(), outputs.len()); }
     let started = Instant::now();
     let crates = host::build(&graph, &outputs, &work, &macros)?;
     let prepared = prepare(&graph, request.release, &work, &units, &outputs, &crates, None)?;

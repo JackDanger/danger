@@ -88,6 +88,9 @@ while read -r root; do theorem_logic+=(--logic "$root"); done < "$kit/logic.list
 while read -r root; do verdict_logic+=(--logic "$root"); done < "$kit/linux_logic.list"
 
 options=()
+if [[ $target == aarch64 && $("$rattle" --help 2>&1 || true) == *"--target TARGET"* ]]; then
+  options+=(--target aarch64-linux)
+fi
 while IFS= read -r word; do [ -z "$word" ] || options+=("${word//@DIR@/$dir}"); done < "$dir/options.txt"
 names=() roots=() below=()
 while IFS=$'\t' read -r name root deps; do

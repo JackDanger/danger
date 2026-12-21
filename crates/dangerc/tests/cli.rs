@@ -21,6 +21,17 @@ impl Project {
     fn new(label: &str) -> Self {
         let path = std::env::temp_dir().join(format!("danger-cli-{label}-{}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
+        // First-run fixtures must not discover a fast-loop compiler just
+        // because the developer bootstrapped Rattle in this checkout.
+        #[cfg(unix)]
+        {
+            let home = path.with_extension("runtime");
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            fs::create_dir_all(&home).unwrap();
+            for entry in ["Cargo.toml", "crates", "examples", "bench"] {
+                std::os::unix::fs::symlink(root.join(entry), home.join(entry)).unwrap();
+            }
+        }
         Self(path)
     }
     fn file(&self, name: &str, contents: &str) {
@@ -30,6 +41,8 @@ impl Project {
     }
     fn cmd(&self) -> Command {
         let mut c = cli();
+        #[cfg(unix)]
+        c.env("DANGER_HOME", self.0.with_extension("runtime"));
         c.current_dir(&self.0)
             .env("CARGO_TARGET_DIR", self.0.join("target"))
             .env("DANGER_TARGET_DIR", self.0.join("cache"))
@@ -43,6 +56,8 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        #[cfg(unix)]
+        let _ = fs::remove_dir_all(self.0.with_extension("runtime"));
     }
 }
 fn stdout(out: Output) -> String {
@@ -688,6 +703,7 @@ fn a_mixed_suite_prepares_each_module_once_and_isolates_variants() {
     use std::os::unix::fs::PermissionsExt;
     let p = Project::new("batch");
     p.file("Cargo.toml", APP);
+    p.file("build.rs", "fn main() {}");
     p.file("src/main.rs", RUST);
     p.file(
         "src/model.dg",
@@ -1092,6 +1108,7 @@ fn alternative_cargo_builds_obey_lock_and_feature_options_without_vendoring() {
     use std::os::unix::fs::PermissionsExt;
     let p = Project::new("cargo-policy");
     p.file("Cargo.toml", &format!("{APP}\n[features]\nextra=[]\n"));
+    p.file("build.rs", "fn main() {}");
     p.file(
         "src/main.rs",
         "#[cfg(not(feature=\"extra\"))]\ncompile_error!(\"missing extra\");\nfn main() {}",
@@ -1144,6 +1161,11 @@ exec "$real_cargo" "$@"
         }
     }
     assert!(p.0.join("sent").exists());
+    fs::remove_file(p.0.join("build.rs")).unwrap();
+    fs::remove_file(p.0.join("trace")).unwrap();
+    stdout(run(&["--frozen"]));
+    let calls = fs::read_to_string(p.0.join("trace")).unwrap();
+    assert!(calls.starts_with("metadata ") && calls.lines().count() == 1, "{calls}");
 }
 
 #[test]

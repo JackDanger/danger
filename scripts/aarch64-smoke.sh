@@ -11,7 +11,7 @@ AArch64 it runs them directly. It unpacks ARCHIVE into a fresh folder and checks
   2. with --x86-rattle, rattle mir writes the same MIR on both compilers for peterson.dg's model;
   3. danger-fork check finds mutual_exclusion violated in peterson.dg with the variant bug, and
      ends INCOMPLETE without it;
-  4. danger-fork build and danger build --backend llvm build peterson.dg, and the build exits 0;
+  4. both LLVM builds run peterson.dg and target cfg selects ARM64 Linux on each backend;
   5. danger check fails peterson.dg with the variant bug and passes it without.
 An llvm build needs clang-19 and ld.lld for AArch64 on the host. Step 5 runs this host's cargo."
 
@@ -97,7 +97,21 @@ danger=$top/bin/danger
 built=$("${run[@]}" "$danger" build "$example" --backend llvm --target aarch64 2> "$trial/build.log") \
   || { cat "$trial/build.log" >&2; fail "danger build --backend llvm could not build peterson.dg"; }
 "${run[@]}" "$built" > /dev/null || fail "the danger build of peterson.dg exited nonzero"
-echo "aarch64-smoke.sh: 4. both builds run" >&2
+# An ELF header alone cannot catch a front end that expanded the x86 branch.
+cat > "$trial/platform.rs" <<'RS'
+fn main() {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux", target_vendor = "unknown",
+              target_env = "gnu", target_feature = "neon", not(target_feature = "sse2")))]
+    println!("arm-linux");
+}
+RS
+for backend in rattle rattle-o3 llvm; do
+  "${run[@]}" "$danger" build "$trial/platform.rs" --backend "$backend" --target aarch64 \
+    --unproved -o "$trial/platform" > "$trial/platform.log" 2>&1 \
+    || { cat "$trial/platform.log" >&2; fail "$backend did not build platform.rs"; }
+  [[ $("${run[@]}" "$trial/platform") == arm-linux ]] || fail "$backend selected the wrong cfg"
+done
+echo "aarch64-smoke.sh: 4. both builds run and all backends select ARM64 Linux" >&2
 
 if "${run[@]}" "$danger" check "$example" --variant bug > "$trial/bug.log" 2>&1; then
   fail "danger passed peterson.dg with the variant bug"

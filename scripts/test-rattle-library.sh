@@ -20,7 +20,7 @@ echo stale > "$bazel_library/std/std.rti"
 cat > "$rattle" <<'SH'
 #!/usr/bin/env bash
 [[ $1 == --help ]] || exit 2
-echo '--library-crates'
+echo '--library-crates --target TARGET'
 SH
 cat > "$mir_llvm/library.sh" <<'SH'
 #!/usr/bin/env bash
@@ -40,6 +40,17 @@ chmod +x "$rattle" "$mir_llvm/library.sh"
   source "$helper"
   [[ ${named[0]} == "core=$sources/library/core/src/lib.rt" ]]
   [[ ${#lib_flags[@]} == 14 && ! -d $MIR_CACHE ]]
+  [[ ${#target_flags[@]} == 0 ]]
+)
+(
+  backend=rattle
+  target=aarch64
+  uname() { echo Darwin; }
+  source "$helper"
+  [[ ${target_flags[*]} == '--target arm64-macos' ]]
+  backend=llvm
+  source "$helper"
+  [[ ${target_flags[*]} == '--target aarch64-linux' ]]
 )
 key() (
   backend=

@@ -61,7 +61,7 @@ fi
 panic_options=()
 source "$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh"
 
-options=()
+options=(${target_flags[@]+"${target_flags[@]}"})
 while IFS= read -r word; do [ -z "$word" ] || options+=("${word//@DIR@/$dir}"); done < "$dir/options.txt"
 names=() roots=() below=()
 while IFS=$'\t' read -r name root deps; do
@@ -74,25 +74,6 @@ quiet() { grep -v '^note: this build checks no proof' >&2 || true; }
 case $backend in
   rattle|rattle-o3) [ -n "$check" ] || {
     [ -z "$target_cpu" ] || { echo "--target-cpu is for the llvm back end" >&2; exit 2; }
-    target_flags=()
-    if [[ $rattle_help == *--target* ]]; then
-      case $target in
-        aarch64)
-          if [[ $(uname -s) == Darwin ]]; then
-            target_flags=(--target arm64-macos)
-          else
-            target_flags=(--target aarch64-linux)
-          fi
-          ;;
-        x86_64)
-          target_flags=(--target x86_64-linux)
-          ;;
-        *) echo "no target $target" >&2; exit 2 ;;
-      esac
-    elif [[ $target != x86_64 ]]; then
-      echo "this Rattle compiler targets x86-64 only; AArch64 needs a Rattle binary with --target support or --backend llvm" >&2
-      exit 2
-    fi
     inputs=() optimize=()
     for i in "${!names[@]}"; do
       deps=core,std
@@ -100,7 +81,7 @@ case $backend in
       inputs+=("${names[$i]}=${roots[$i]},$deps")
     done
     [ "$backend" = rattle-o3 ] && optimize=(-O3)
-    "$rattle" build --unproved ${optimize[@]+"${optimize[@]}"} ${target_flags[@]+"${target_flags[@]}"} ${lib_flags[@]+"${lib_flags[@]}"} ${options[@]+"${options[@]}"} --crate-name "$program" --output "$output" \
+    "$rattle" build --unproved ${optimize[@]+"${optimize[@]}"} ${lib_flags[@]+"${lib_flags[@]}"} ${options[@]+"${options[@]}"} --crate-name "$program" --output "$output" \
       --library-crates "$crate_list" ${named[@]+"${named[@]}"} "${inputs[@]}" 2> >(quiet)
     exit 0
   } ;;

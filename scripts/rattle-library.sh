@@ -24,6 +24,23 @@ else
   exit 1
 fi
 rattle_help=$("$rattle" --help 2>&1 || true)
+# Application expansion, interfaces and MIR all need the target at the
+# point where cfg removes source. mir-llvm emits Linux ELF on every host.
+target_flags=()
+if [[ ${target:-x86_64} == aarch64 ]]; then
+  if [[ $rattle_help == *"--target TARGET"* ]]; then
+    target_flags=(--target aarch64-linux)
+    if [[ ${backend:-} == rattle* && $(uname -s) == Darwin ]]; then
+      target_flags=(--target arm64-macos)
+    fi
+  elif [[ ${backend:-} == rattle* ]]; then
+    echo "This Rattle compiler lacks --target. Install a newer compiler for ARM64." >&2
+    exit 2
+  fi
+elif [[ ${target:-x86_64} != x86_64 ]]; then
+  echo "Unknown target $target. Choose x86_64 or aarch64." >&2
+  exit 2
+fi
 if [[ $rattle_help != *--library-crates* ]]; then
   echo "Cannot run the Rattle compiler. Check RATTLE and the architecture of the build host." >&2
   exit 1

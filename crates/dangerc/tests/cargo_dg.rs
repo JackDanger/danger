@@ -188,6 +188,7 @@ fn danger_owns_build_help_and_backend_selection() {
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("rustup target add"));
             let script = fs::read_to_string(dir.join("arm-request")).unwrap();
             let backend = if args.contains(&"--backend=rattle-o3") { "rattle-o3" } else { "rattle" };
             assert!(script.contains(&format!("--backend {backend} --target aarch64")));

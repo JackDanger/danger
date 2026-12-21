@@ -69,6 +69,12 @@ pub fn run(
     release: bool,
     allow_root_error: bool,
 ) -> Result<HashMap<String, Output>, String> {
+    // Keep Cargo's dependency diagnostics, including for mixed .dg roots.
+    // A standalone crate without a build script has no inputs to prepare.
+    let has_scripts = graph.packages.values().any(|package| package.has_build_script);
+    if graph.packages.len() == 1 && !has_scripts {
+        return Ok(HashMap::new());
+    }
     let mut command = Command::new("cargo");
     let locked = selection.locked || has_lockfile(&graph.manifest);
     command
@@ -84,7 +90,7 @@ pub fn run(
     if host_target_triple().as_deref() != Some(platform.triple) {
         if has_rustc_target(platform.triple) {
             command.args(["--target", platform.triple]);
-        } else {
+        } else if has_scripts {
             eprintln!(
                 "danger: rustc target {} is not installed; running build scripts for the host target. Run `rustup target add {}` for exact cross-target build scripts.",
                 platform.triple, platform.triple

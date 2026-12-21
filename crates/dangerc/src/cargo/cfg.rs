@@ -100,10 +100,15 @@ impl Cfg {
         match name {
             "feature" => self.features.iter().any(|feature| feature == value),
             "panic" => value == "abort",
-            "target_abi" | "target_env" => value.is_empty(),
+            "target_abi" => value.is_empty(),
+            "target_env" => value == if self.target_os == "macos" { "" } else { "gnu" },
             "target_arch" => value == self.target_arch,
             "target_endian" => value == "little",
             "target_family" => value == "unix",
+            "target_feature" if self.target_arch == "aarch64" => {
+                value == "neon" || (value == "lse" && self.target_os == "macos")
+            }
+            "target_feature" => matches!(value, "fxsr" | "sse" | "sse2"),
             "target_has_atomic" => matches!(value, "8" | "16" | "32" | "64" | "ptr"),
             "target_os" => value == self.target_os,
             "target_pointer_width" => value == "64",
@@ -131,9 +136,14 @@ mod tests {
         assert!(!holds(&cfg, r#"any(feature = "alloc", windows, test, target_os = "macos", target_arch = "aarch64")"#));
         assert!(holds(&cfg, r#"not(any(slow, level = "2"),)"#));
         assert!(holds(&cfg, "debug_assertions"));
+        assert!(holds(&cfg, r#"all(target_env = "gnu", target_feature = "sse2", not(target_feature = "neon"))"#));
 
+        let arm_linux = Cfg { target_arch: "aarch64".into(), ..Cfg::default() };
+        assert!(holds(&arm_linux, r#"all(target_env = "gnu", target_feature = "neon", not(target_feature = "lse"))"#));
+        assert!(!holds(&arm_linux, r#"target_feature = "sse2""#));
         let arm_macos = Cfg { target_arch: "aarch64".into(), target_os: "macos".into(), target_vendor: "apple".into(), ..Cfg::default() };
         assert!(holds(&arm_macos, r#"all(target_arch = "aarch64", target_os = "macos", target_vendor = "apple")"#));
+        assert!(holds(&arm_macos, r#"all(target_env = "", target_feature = "neon", target_feature = "lse")"#));
         assert!(!holds(&arm_macos, r#"any(target_arch = "x86_64", target_os = "linux")"#));
     }
 }
