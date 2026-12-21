@@ -3,8 +3,15 @@
 The [Bash installer](../install.sh) downloads one checksummed archive from
 [GitHub Releases](https://github.com/JackDanger/danger/releases), checks it
 against the pinned manifest, runs the included native counter and prints a
-command you can use immediately. Try `danger demo` to check both the safe and
-broken counter. Use `danger --version` to confirm the release and architecture.
+command you can use immediately. Use `danger --version` to confirm the
+release and architecture.
+
+Run `danger demo` to see two workers read the same count and overwrite each
+other’s update. The table highlights the four steps involved. Run
+`danger demo --trace` for the complete schedule. Both commands check the
+atomic and deliberately broken counters in both step modes. They succeed
+when the atomic version passes and the broken version loses an update.
+Redirecting output or setting `NO_COLOR=1` disables terminal colors.
 
 On macOS and Linux, the default install links into an existing writable
 `~/.local/bin` on your PATH when the name is available. Otherwise it
@@ -22,7 +29,7 @@ tools require their own [backend setup](backends.md).
 
 The [Homebrew workflow](https://github.com/JackDanger/danger/actions/workflows/homebrew.yml)
 tests each release before publishing to the [JackDanger tap](https://github.com/JackDanger/homebrew-tap).
-If the tap lacks `Formula/danger.rb`, use the shell installer above.
+The [formula](https://github.com/JackDanger/homebrew-tap/blob/main/Formula/danger.rb) selects the archive for your CPU and operating system.
 
 On macOS or Linux, add the tap once. On Homebrew versions that require
 explicit trust, review the formula and trust just that formula.
