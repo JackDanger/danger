@@ -894,3 +894,36 @@ fn doctor_finds_a_compiler_linked_from_a_checkout_on_path_without_running_it() {
     );
     assert!(!p.0.join("unexpected").exists());
 }
+
+#[test]
+fn mixed_cargo_hints_only_after_a_failed_human_build() {
+    let p = Project::new("mixed-build-hints");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file(
+        "src/queue.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    let built = p.run(&["build", "--offline"]);
+    assert!(built.status.success());
+    assert!(!String::from_utf8_lossy(&built.stderr).contains("Danger fork"));
+    p.file("src/main.rs", "mod queue;\nfn main() {}\n");
+    for args in [
+        &["build"][..],
+        &["run", "--offline"],
+        &["build", "--manifest-path", "Cargo.toml"],
+    ] {
+        let result = p.run(args);
+        let e = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(101), "{e}");
+        assert!(
+            e.contains("E0583") && e.contains("queue.dg") && e.contains("--backend rattle"),
+            "{e}"
+        );
+    }
+    for opt in ["--cargo", "--message-format=json", "--quiet"] {
+        let result = p.run(&["build", opt]);
+        assert_eq!(result.status.code(), Some(101));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("Danger fork"));
+    }
+}

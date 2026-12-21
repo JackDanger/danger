@@ -3,7 +3,7 @@
 use crate::backend::Backend;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 fn looks_like_input(path: &Path) -> bool {
     path.file_name().is_some_and(|v| v == "Cargo.toml")
@@ -168,6 +168,35 @@ fn danger_options(args: &mut Vec<OsString>, project: Option<PathBuf>) -> Result<
     Ok(())
 }
 
+// Leave ordinary Cargo invocations on the exec path. A package can have a
+// model next to Rust without importing it, so only advise after Cargo fails.
+// Check the top level cheaply, without running metadata or lexing a workspace.
+fn sibling_model(manifest: &Path) -> Option<PathBuf> {
+    let src = manifest.parent()?.join("src");
+    if !src.join("main.rs").is_file() && !src.join("lib.rs").is_file() {
+        return None;
+    }
+    std::fs::read_dir(src)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "dg") && p.is_file())
+        .min()
+}
+
+fn mixed_cargo(args: &[OsString], model: &Path) -> Result<ExitCode, String> {
+    let status = Command::new("cargo").args(args).status().map_err(|e| {
+        format!("cannot run cargo: {e}. Install Rust from https://rustup.rs and put cargo on PATH.")
+    })?;
+    if status.code() == Some(101) {
+        eprintln!(
+            "\nThis package also contains {}.\nIf Cargo cannot find a .dg module, try `danger {} --backend rattle` or `--backend llvm` with the Danger fork.\nSee `danger help backends` for setup.",
+            model.display(), args[0].to_string_lossy()
+        );
+    }
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
 /// Return early via exec on Unix, or with Cargo's status on Windows.
 /// For Danger inputs the caller continues with the normalized arguments.
 pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
@@ -299,6 +328,18 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
         danger_options(args, project)?;
         return Ok(None);
     }
+    let explain = !checking
+        && !force_cargo
+        && !backend
+        && positional.is_none()
+        && !forwarded.iter().take_while(|a| *a != "--").any(|v| {
+            v == "-q" || v == "--quiet" || v.as_encoded_bytes().starts_with(b"--message-format")
+        });
     forwarded.insert(0, command);
+    if explain {
+        if let Some(model) = selected.and_then(|p| sibling_model(p)) {
+            return mixed_cargo(&forwarded, &model).map(Some);
+        }
+    }
     crate::cli::projects::cargo(&forwarded).map(Some)
 }
