@@ -9,6 +9,8 @@ raise it. Each item says what it unlocks in the corpus, what it does for the
 | Script | What it checks | Where the result is |
 |---|---|---|
 | `scripts/corpus.sh run` | Each crate of `corpus/crates.lock` compiled as a library, unproved, on the fork's dev compiler: the top 200 crates on crates.io by recent downloads, with their dependencies resolved for x86-64 Linux | [corpus/report.md](../corpus/report.md) |
+| `scripts/corpus.sh one <crate>` | Compiles a single crate from the lock (plus its already-compiled dependencies) in ~1–2 seconds for tight dialect iteration | stdout |
+| `scripts/corpus.sh diff <old> <new>` | Diffs two `results.jsonl` snapshots by newly passing, regressed, and shifted-cause crates | stdout |
 | `scripts/programs.sh` | Each single-file program: `bench/*.rs`, the fork's `tools/mir-llvm/tests/programs/*.rs` and its single-file tests, built with `rustc -O`, Rattle O3 and LLVM, and compared by output and exit status | [corpus/programs.md](../corpus/programs.md) |
 | `scripts/unchanged.sh` | Programs built by two compilers, before and after a change | Its exit status: the Rattle O3 executable, the MIR and the LLVM IR must be byte for byte the same |
 
@@ -31,12 +33,16 @@ What the corpus number does and doesn't say:
 
 ## What blocks the corpus
 
-At the fork's `fork/danger` of 2026-12-20, **32 of 200 crates compile (16.0%)**; leaving out the 15
-procedural macro crates, 32 of 185 (17.3%). Of the single-file programs, 99 of 126 (78.6%) build
-and run identically on rustc, Rattle O3 and LLVM.
+At the fork's initial `fork/danger` baseline of 2026-12-20, **32 of 200 crates compiled (16.0%)**;
+leaving out the 15 procedural macro crates, 32 of 185 (17.3%). Of the single-file programs, 99 of
+126 (78.6%) built and ran identically on rustc, Rattle O3 and LLVM.
 
-Most failures sit behind a few hub crates. The figures count the top-200 crates whose dependencies
-include each one:
+**Current measured corpus reach (2026-12-21, unproved library compile without Cargo):**
+- **61 of 200 top crates compile (30.5%)** — **61 of 185 non-proc-macro crates (33.0%)**, and **75 of 238** resolved crates in `corpus/crates.lock`, with zero regressions.
+- Major hub crates unlocked since baseline include **`libc`** (#13), **`windows-sys`** (#10), **`log`** (#29), **`once_cell`** (#32), **`autocfg`** (#36), **`zmij`** (#41), **`foldhash`** (#42), **`pin-project-lite`** (#49), **`typenum`** (#54), **`num-traits`** (#55), **`errno`** (#64), **`version_check`** (#65), **`slab`** (#68), **`lazy_static`** (#114), **`num-integer`** (#175), **`bit-vec`** (#188), **`ipnet`** (#194), and **`tower-layer`** (#196).
+- What landed to reach 61/200: C variadics & C-compatible ABIs, foreign `extern "C"` statics, post-macro-expansion `union` rewriting (and `#[derive(Copy, Clone, Debug)]` on unions), recursive `include!`, generic consts lowered as methods, Rust 2015 `::item` / `a...b` / bare `&Trait` / `r#ident` / `try`, `target_env = "gnu"`, `Location::caller() -> &'static Location<'static>`, `type_name<T>()` without `Any`, `std::os::unix::thread::JoinHandleExt`, `core::arch::x86_64` `__m512*` & SSE intrinsics, `ExternFn` comparisons/hashing, trait impl overrides of `final` methods, and `follow_assumption` fallback for pending trait goals.
+
+Remaining failures sit behind a smaller set of blockers (see [corpus/report.md](../corpus/report.md) for the live breakdown). At the 32/200 baseline, the main hub crates were:
 - `proc-macro2` (45) and `syn` (43): procedural macros;
 - `libc` (20): C variadic declarations;
 - `bytes` (13): unsized types;
