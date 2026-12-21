@@ -641,3 +641,19 @@ fn only_single_owner_unconditional_range_locks_can_span_iterations() {
         assert!(!native.contains("__range"), "{source}");
     }
 }
+
+#[test]
+fn pause_only_after_all_poll_exits_fail() {
+    let probe = |body: &str| {
+        let (rs, _) = compiles(&format!("shared a: bool = false; shared b: bool = false;
+            proc p {{ loop {{ {body} }} }}"));
+        rs.split("fn main()").next().unwrap().to_owned()
+    };
+    let first = "if load a { break; }";
+    let both = format!("{first} if !load b {{ break; }}");
+    let rs = probe(&both);
+    assert_eq!(rs.matches("spin_loop()").count(), 1);
+    assert!(rs.rfind("break;").unwrap() < rs.find("spin_loop()").unwrap());
+    assert!(!probe(first).contains("spin_loop()"));
+    assert!(!probe(&format!("{both} store a = true;")).contains("spin_loop()"));
+}

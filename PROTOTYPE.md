@@ -154,3 +154,13 @@ for each `fair strong` item, strong for receiving from each sender, and per acti
 
 Every trace step names the process, the source statement it moved from and to, and every
 variable that changed.
+
+### Polling on x86-64
+
+When a loop consists entirely of two or more atomic load and conditional
+break pairs, native code issues one spin hint after the last unsuccessful
+check. Successful checks bypass the hint. All loads retain their original
+ordering. Disassembly of both Linux Peterson workers showed `pause` on the
+retry edge. [Stuttering.antt](proofs/src/Stuttering.antt) proves
+`pause_preserves_poll` for any sequence of exit outcomes, assuming the hint
+leaves program state unchanged. Scheduling and elapsed time can change.

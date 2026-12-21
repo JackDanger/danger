@@ -281,6 +281,16 @@ fn specialize(proc: &Proc) -> bool {
     matches!(&proc.index, Some((_, lo, hi)) if render(lo) == "0" && render(hi) == "2")
 }
 
+// Only repeated atomic probes with independent exits. Single-load handoffs
+// have different latency costs, and loops doing useful work should never pause.
+fn polling_loop(body: &[Stmt]) -> bool {
+    let (pairs, tail) = body.as_chunks::<2>();
+    pairs.len() >= 2 && tail.is_empty() && pairs.iter().all(|pair| matches!(&pair[0].kind,
+            StmtKind::Let { rhs: Rhs::Op(Op::Load { until: None, .. }), aux: false, .. })
+            && matches!(&pair[1].kind, StmtKind::If { then, otherwise: None, .. }
+                if matches!(then.as_slice(), [Stmt { kind: StmtKind::Break, .. }])))
+}
+
 struct Emitter<'a> {
     out: String,
     depth: usize,
@@ -515,6 +525,14 @@ impl Emitter<'_> {
                 }
             }
             StmtKind::While { cond, body } => self.block(&format!("while {}", render(cond)), body),
+            StmtKind::Loop { body } if polling_loop(body) => {
+                self.line("loop {");
+                self.depth += 1;
+                self.stmts(body);
+                self.line("#[cfg(target_arch = \"x86_64\")] std::hint::spin_loop();");
+                self.depth -= 1;
+                self.line("}");
+            }
             StmtKind::Loop { body } => self.block("loop", body),
             StmtKind::For { var, iter, body } => {
                 if !self.locked_range(var, iter, body) {
