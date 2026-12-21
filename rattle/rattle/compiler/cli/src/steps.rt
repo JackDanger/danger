@@ -4,7 +4,7 @@
 
 //! What each step reads and writes.
 
-use crate::arguments::{Arguments, has_name};
+use crate::arguments::{Arguments, Arm64Cpu, CrateType, Target, effective_soname, has_name};
 use crate::disk::Summed;
 use crate::header::Kind;
 use crate::stored::{self, Input};
@@ -251,6 +251,53 @@ pub fn link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     link_inputs(arguments, inputs, pool)
 }
 
+#[unconfined]
+pub fn arm64_link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let limits = arguments.limits;
+    let mut units = Vec::new();
+    for outcome in pool.map(&arguments.inputs, |path| {
+        disk::read_with_limits::<(Unit, Foreign)>(path, Kind::Mir, limits)
+    }) {
+        let (_, (unit, _)) = outcome?;
+        units.push(unit);
+    }
+    check_ids(&units, arguments.crate_name)?;
+    let os = match arguments.target {
+        Target::Arm64Linux => arm64_macos::Arm64Os::Linux,
+        _ => arm64_macos::Arm64Os::Macos,
+    };
+    let cpu = match arguments.cpu {
+        Some(Arm64Cpu::Armv80A) => arm64_macos::Arm64Cpu::Armv80A,
+        Some(Arm64Cpu::Armv81Lse) => arm64_macos::Arm64Cpu::Armv81Lse,
+        None => os.default_cpu(),
+    };
+    let output_kind = match arguments.crate_type {
+        CrateType::Bin => arm64_macos::Arm64OutputKind::Executable,
+        CrateType::Cdylib => arm64_macos::Arm64OutputKind::SharedLib,
+        CrateType::Staticlib => arm64_macos::Arm64OutputKind::StaticLib,
+    };
+    let image = arm64_macos::compile_with_options(
+        os,
+        cpu,
+        output_kind,
+        &units,
+        &units,
+        &[],
+        arguments.crate_name,
+        &arguments.images,
+        arguments.dynamic_linker,
+        effective_soname(arguments),
+        limits,
+    )?;
+    let outcome = if matches!(arguments.crate_type, CrateType::Staticlib) {
+        disk::write(arguments.output, &image)
+    } else {
+        disk::write_executable_bytes(arguments.output, &image)
+    };
+    std::mem::forget((units, image));
+    outcome
+}
+
 pub fn check_versions(objects: &[Versions]) -> Result<(), String> {
     link_versions::check(objects).map_err(
         |error| format!("error: {}", messages::version_error(&error)),
@@ -264,7 +311,7 @@ pub fn link_inputs(
     inputs: Vec<Input>,
     pool: &Pool,
 ) -> Result<(), String> {
-    if let Some(path) = arguments.image {
+    if let Some(path) = arguments.single_image() {
         return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
     }
     check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;

@@ -1,0 +1,471 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Relocatable `EM_AARCH64` ELF64 (`ET_REL`) object file emitter and standard deterministic
+//! GNU `ar` (`!<arch>\n`) static archive writer for `aarch64-linux` (`--crate-type staticlib`).
+//!
+//! Emits standard PIE/PIC-compatible AArch64 relocations (`R_AARCH64_ADR_PREL_PG_HI21`,
+//! `R_AARCH64_ADD_ABS_LO12_NC`, `R_AARCH64_CALL26`, `R_AARCH64_ABS64`) and a non-executable
+//! `.note.GNU-stack` section so `gcc main.c libfoo.a -o app` links cleanly with zero warnings
+//! and zero extra dynamic dependencies.
+
+use crate::linux_elf::ExportedSymbol;
+
+const ET_REL: u16 = 1;
+const EM_AARCH64: u16 = 183;
+
+const EHDR_SIZE: u64 = 64;
+const SHDR_SIZE: u64 = 64;
+const SYM_SIZE: u64 = 24;
+const RELA_SIZE: u64 = 24;
+
+const SHT_NULL: u32 = 0;
+const SHT_PROGBITS: u32 = 1;
+const SHT_SYMTAB: u32 = 2;
+const SHT_STRTAB: u32 = 3;
+const SHT_RELA: u32 = 4;
+const SHT_NOBITS: u32 = 8;
+
+const SHF_WRITE: u64 = 1;
+const SHF_ALLOC: u64 = 2;
+const SHF_EXECINSTR: u64 = 4;
+const SHF_INFO_LINK: u64 = 0x40;
+
+const STB_LOCAL: u8 = 0;
+const STB_GLOBAL: u8 = 1;
+const STT_FUNC: u8 = 2;
+const STT_SECTION: u8 = 3;
+
+const SYM_LOCAL_SECTION: u8 = (STB_LOCAL << 4) | STT_SECTION;
+const SYM_GLOBAL_FUNC: u8 = (STB_GLOBAL << 4) | STT_FUNC;
+
+/// AArch64 ELF64 relocation types for `ET_REL` objects.
+pub const R_AARCH64_ABS64: u64 = 257;
+pub const R_AARCH64_ADR_PREL_PG_HI21: u64 = 275;
+pub const R_AARCH64_ADD_ABS_LO12_NC: u64 = 277;
+pub const R_AARCH64_CALL26: u64 = 283;
+
+/// Fixed section / local-section-symbol indices in emitted `ET_REL` objects.
+pub const SEC_TEXT: u32 = 1;
+pub const SEC_RODATA: u32 = 2;
+pub const SEC_DATA: u32 = 3;
+pub const SEC_BSS: u32 = 4;
+pub const FIRST_GLOBAL_SYM: u32 = 5;
+
+/// One `Elf64_Rela` entry for `.rela.text` or `.rela.data`.
+#[derive(Clone, Copy)]
+pub struct ElfRela {
+    pub offset: u64,
+    pub sym_idx: u32,
+    pub reloc_type: u64,
+    pub addend: i64,
+}
+
+fn align_up(n: u64, align: u64) -> u64 {
+    let mask = align.wrapping_sub(1);
+    n.wrapping_add(mask) & !mask
+}
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 24) & 0xFF) as u8);
+}
+
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    push_u32(out, (v & 0xFFFF_FFFF) as u32);
+    push_u32(out, ((v >> 32) & 0xFFFF_FFFF) as u32);
+}
+
+fn push_be32(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push((v & 0xFF) as u8);
+}
+
+#[partial]
+fn pad_to(out: &mut Vec<u8>, target: u64) {
+    while (out.len() as u64) < target {
+        out.push(0);
+    }
+}
+
+fn push_shdr(
+    out: &mut Vec<u8>,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+) {
+    push_u32(out, sh_name);
+    push_u32(out, sh_type);
+    push_u64(out, sh_flags);
+    push_u64(out, sh_addr);
+    push_u64(out, sh_offset);
+    push_u64(out, sh_size);
+    push_u32(out, sh_link);
+    push_u32(out, sh_info);
+    push_u64(out, sh_addralign);
+    push_u64(out, sh_entsize);
+}
+
+fn push_sym(
+    out: &mut Vec<u8>,
+    st_name: u32,
+    st_info: u8,
+    st_other: u8,
+    st_shndx: u16,
+    st_value: u64,
+    st_size: u64,
+) {
+    push_u32(out, st_name);
+    out.push(st_info);
+    out.push(st_other);
+    push_u16(out, st_shndx);
+    push_u64(out, st_value);
+    push_u64(out, st_size);
+}
+
+#[partial]
+fn encode_relas(relas: &[ElfRela]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(relas.len().wrapping_mul(RELA_SIZE as usize));
+    let mut i: usize = 0;
+    while i < relas.len() {
+        if let Some(r) = relas.get(i).copied() {
+            let r_info = ((r.sym_idx as u64) << 32) | r.reloc_type;
+            push_u64(&mut out, r.offset);
+            push_u64(&mut out, r_info);
+            push_u64(&mut out, r.addend as u64);
+        }
+        i = i.wrapping_add(1);
+    }
+    out
+}
+
+/// Emit a complete relocatable `EM_AARCH64` ELF64 (`ET_REL`) `.o` object file.
+#[partial]
+pub fn emit_relocatable_object(
+    text: &[u8],
+    rodata: &[u8],
+    rodata_align: u64,
+    data: &[u8],
+    data_align: u64,
+    bss_size: u64,
+    bss_align: u64,
+    exports: &[ExportedSymbol],
+    external_imports: &[String],
+    text_relas: &[ElfRela],
+    data_relas: &[ElfRela],
+) -> Vec<u8> {
+    let rodata_al = rodata_align.max(16);
+    let data_al = data_align.max(16);
+    let bss_al = bss_align.max(16);
+    // 1. Build `.strtab` and `.symtab`
+    let mut strtab: Vec<u8> = Vec::new();
+    strtab.push(0);
+
+    let mut export_name_offs: Vec<u32> = Vec::with_capacity(exports.len());
+    let mut i: usize = 0;
+    while i < exports.len() {
+        if let Some(exp) = exports.get(i) {
+            export_name_offs.push(strtab.len() as u32);
+            strtab.extend_from_slice(exp.name.as_bytes());
+            strtab.push(0);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    let mut import_name_offs: Vec<u32> = Vec::with_capacity(external_imports.len());
+    i = 0;
+    while i < external_imports.len() {
+        if let Some(sym) = external_imports.get(i) {
+            import_name_offs.push(strtab.len() as u32);
+            strtab.extend_from_slice(sym.as_bytes());
+            strtab.push(0);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    let sym_count = (FIRST_GLOBAL_SYM as usize)
+        .wrapping_add(exports.len())
+        .wrapping_add(external_imports.len());
+    let mut symtab: Vec<u8> = Vec::with_capacity(sym_count.wrapping_mul(SYM_SIZE as usize));
+    // 0: STN_UNDEF
+    push_sym(&mut symtab, 0, 0, 0, 0, 0, 0);
+    // 1..=4: local section symbols (.text, .rodata, .data, .bss)
+    push_sym(&mut symtab, 0, SYM_LOCAL_SECTION, 0, SEC_TEXT as u16, 0, 0);
+    push_sym(&mut symtab, 0, SYM_LOCAL_SECTION, 0, SEC_RODATA as u16, 0, 0);
+    push_sym(&mut symtab, 0, SYM_LOCAL_SECTION, 0, SEC_DATA as u16, 0, 0);
+    push_sym(&mut symtab, 0, SYM_LOCAL_SECTION, 0, SEC_BSS as u16, 0, 0);
+
+    // 5..: global exported functions in .text
+    i = 0;
+    while i < exports.len() {
+        let name_off = *export_name_offs.get(i).unwrap_or(&0);
+        let (val, sz) = match exports.get(i) {
+            Some(exp) => (exp.offset, exp.size),
+            None => (0, 0),
+        };
+        push_sym(&mut symtab, name_off, SYM_GLOBAL_FUNC, 0, SEC_TEXT as u16, val, sz);
+        i = i.wrapping_add(1);
+    }
+
+    // Undefined external imports (e.g. libc functions if referenced via R_AARCH64_CALL26)
+    i = 0;
+    while i < external_imports.len() {
+        let name_off = *import_name_offs.get(i).unwrap_or(&0);
+        push_sym(&mut symtab, name_off, SYM_GLOBAL_FUNC, 0, 0, 0, 0);
+        i = i.wrapping_add(1);
+    }
+
+    let rela_text_bytes = encode_relas(text_relas);
+    let rela_data_bytes = encode_relas(data_relas);
+
+    // 2. Build `.shstrtab` (11 sections)
+    let mut shstrtab: Vec<u8> = Vec::new();
+    shstrtab.push(0);
+    let sn_text = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".text\0");
+    let sn_rodata = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".rodata\0");
+    let sn_data = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".data\0");
+    let sn_bss = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".bss\0");
+    let sn_gnustack = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".note.GNU-stack\0");
+    let sn_rela_text = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".rela.text\0");
+    let sn_rela_data = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".rela.data\0");
+    let sn_symtab = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".symtab\0");
+    let sn_strtab = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".strtab\0");
+    let sn_shstrtab = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".shstrtab\0");
+
+    // 3. Lay out sections
+    let text_off = align_up(EHDR_SIZE, 16);
+    let rodata_off = align_up(text_off.wrapping_add(text.len() as u64), rodata_al);
+    let data_off = align_up(rodata_off.wrapping_add(rodata.len() as u64), data_al);
+    let bss_off = data_off.wrapping_add(data.len() as u64);
+    let rela_text_off = align_up(bss_off, 8);
+    let rela_data_off = align_up(rela_text_off.wrapping_add(rela_text_bytes.len() as u64), 8);
+    let symtab_off = align_up(rela_data_off.wrapping_add(rela_data_bytes.len() as u64), 8);
+    let strtab_off = symtab_off.wrapping_add(symtab.len() as u64);
+    let shstrtab_off = strtab_off.wrapping_add(strtab.len() as u64);
+    let shdr_off = align_up(shstrtab_off.wrapping_add(shstrtab.len() as u64), 8);
+    let shnum: u16 = 11;
+    let total_size = shdr_off.wrapping_add((shnum as u64).wrapping_mul(SHDR_SIZE));
+
+    let mut out = Vec::with_capacity(total_size as usize);
+
+    // Elf64_Ehdr
+    out.push(0x7F);
+    out.push(b'E');
+    out.push(b'L');
+    out.push(b'F');
+    out.push(2); // ELFCLASS64
+    out.push(1); // ELFDATA2LSB
+    out.push(1); // EV_CURRENT
+    out.push(0); // ELFOSABI_NONE
+    out.push(0); // EI_ABIVERSION
+    i = 0;
+    while i < 7 {
+        out.push(0);
+        i = i.wrapping_add(1);
+    }
+    push_u16(&mut out, ET_REL);
+    push_u16(&mut out, EM_AARCH64);
+    push_u32(&mut out, 1);
+    push_u64(&mut out, 0); // e_entry
+    push_u64(&mut out, 0); // e_phoff
+    push_u64(&mut out, shdr_off);
+    push_u32(&mut out, 0); // e_flags
+    push_u16(&mut out, EHDR_SIZE as u16);
+    push_u16(&mut out, 0); // e_phentsize
+    push_u16(&mut out, 0); // e_phnum
+    push_u16(&mut out, SHDR_SIZE as u16);
+    push_u16(&mut out, shnum);
+    push_u16(&mut out, 10); // e_shstrndx = .shstrtab
+
+    // Section payloads
+    pad_to(&mut out, text_off);
+    out.extend_from_slice(text);
+
+    pad_to(&mut out, rodata_off);
+    out.extend_from_slice(rodata);
+
+    pad_to(&mut out, data_off);
+    out.extend_from_slice(data);
+
+    pad_to(&mut out, rela_text_off);
+    out.extend_from_slice(&rela_text_bytes);
+
+    pad_to(&mut out, rela_data_off);
+    out.extend_from_slice(&rela_data_bytes);
+
+    pad_to(&mut out, symtab_off);
+    out.extend_from_slice(&symtab);
+
+    pad_to(&mut out, strtab_off);
+    out.extend_from_slice(&strtab);
+
+    pad_to(&mut out, shstrtab_off);
+    out.extend_from_slice(&shstrtab);
+
+    pad_to(&mut out, shdr_off);
+
+    // ---- 11 Elf64_Shdr entries
+    // 0: SHT_NULL
+    push_shdr(&mut out, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0);
+    // 1: .text
+    push_shdr(&mut out, sn_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, text_off, text.len() as u64, 0, 0, 16, 0);
+    // 2: .rodata
+    push_shdr(&mut out, sn_rodata, SHT_PROGBITS, SHF_ALLOC, 0, rodata_off, rodata.len() as u64, 0, 0, rodata_al, 0);
+    // 3: .data
+    push_shdr(&mut out, sn_data, SHT_PROGBITS, SHF_WRITE | SHF_ALLOC, 0, data_off, data.len() as u64, 0, 0, data_al, 0);
+    // 4: .bss
+    push_shdr(&mut out, sn_bss, SHT_NOBITS, SHF_WRITE | SHF_ALLOC, 0, bss_off, bss_size, 0, 0, bss_al, 0);
+    // 5: .note.GNU-stack (non-executable)
+    push_shdr(&mut out, sn_gnustack, SHT_PROGBITS, 0, 0, bss_off, 0, 0, 0, 1, 0);
+    // 6: .rela.text (sh_link=8 .symtab, sh_info=1 .text)
+    push_shdr(&mut out, sn_rela_text, SHT_RELA, SHF_INFO_LINK, 0, rela_text_off, rela_text_bytes.len() as u64, 8, SEC_TEXT, 8, RELA_SIZE);
+    // 7: .rela.data (sh_link=8 .symtab, sh_info=3 .data)
+    push_shdr(&mut out, sn_rela_data, SHT_RELA, SHF_INFO_LINK, 0, rela_data_off, rela_data_bytes.len() as u64, 8, SEC_DATA, 8, RELA_SIZE);
+    // 8: .symtab (sh_link=9 .strtab, sh_info=5 first global symbol)
+    push_shdr(&mut out, sn_symtab, SHT_SYMTAB, 0, 0, symtab_off, symtab.len() as u64, 9, FIRST_GLOBAL_SYM, 8, SYM_SIZE);
+    // 9: .strtab
+    push_shdr(&mut out, sn_strtab, SHT_STRTAB, 0, 0, strtab_off, strtab.len() as u64, 0, 0, 1, 0);
+    // 10: .shstrtab
+    push_shdr(&mut out, sn_shstrtab, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab.len() as u64, 0, 0, 1, 0);
+
+    out
+}
+
+#[partial]
+fn push_ar_field(out: &mut Vec<u8>, text: &[u8], width: usize) {
+    let mut i: usize = 0;
+    while i < width {
+        if i < text.len() {
+            out.push(*text.get(i).unwrap_or(&b' '));
+        } else {
+            out.push(b' ');
+        }
+        i = i.wrapping_add(1);
+    }
+}
+
+#[partial]
+fn push_ar_header(out: &mut Vec<u8>, name: &[u8], mode: &[u8], size: usize) {
+    let size_str = format!("{size}");
+    push_ar_field(out, name, 16);
+    push_ar_field(out, b"0", 12);
+    push_ar_field(out, b"0", 6);
+    push_ar_field(out, b"0", 6);
+    push_ar_field(out, mode, 8);
+    push_ar_field(out, size_str.as_bytes(), 10);
+    out.push(b'`');
+    out.push(b'\n');
+}
+
+/// Wrap an `ET_REL` object file in a standard deterministic GNU `!<arch>\n` static archive
+/// with a `/` symbol index mapping every exported global symbol to the object member.
+#[partial]
+pub fn wrap_ar_archive(
+    crate_name: &str,
+    obj_bytes: &[u8],
+    exports: &[ExportedSymbol],
+) -> Vec<u8> {
+    // Build member filename `<stem>.o/` fitting within GNU ar's 16-byte short-name field
+    let mut member_name: Vec<u8> = Vec::with_capacity(16);
+    let raw = crate_name.as_bytes();
+    let max_stem = raw.len().min(13);
+    let mut i: usize = 0;
+    while i < max_stem {
+        let ch = *raw.get(i).unwrap_or(&b'_');
+        let safe = if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-' {
+            ch
+        } else {
+            b'_'
+        };
+        member_name.push(safe);
+        i = i.wrapping_add(1);
+    }
+    if member_name.is_empty() {
+        member_name.extend_from_slice(b"rattle");
+    }
+    member_name.extend_from_slice(b".o/");
+
+    // Compute `/` symbol table payload length to determine Member 1's exact archive file offset
+    let mut names_bytes_len: usize = 0;
+    i = 0;
+    while i < exports.len() {
+        if let Some(exp) = exports.get(i) {
+            names_bytes_len = names_bytes_len
+                .wrapping_add(exp.name.as_bytes().len())
+                .wrapping_add(1);
+        }
+        i = i.wrapping_add(1);
+    }
+    let symtab_len = 4usize
+        .wrapping_add(exports.len().wrapping_mul(4))
+        .wrapping_add(names_bytes_len);
+    let symtab_pad = symtab_len & 1;
+    let member1_off = 8usize
+        .wrapping_add(60)
+        .wrapping_add(symtab_len)
+        .wrapping_add(symtab_pad);
+
+    let obj_pad = obj_bytes.len() & 1;
+    let total_len = member1_off
+        .wrapping_add(60)
+        .wrapping_add(obj_bytes.len())
+        .wrapping_add(obj_pad);
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"!<arch>\n");
+
+    // Member 0: GNU `/` symbol index
+    push_ar_header(&mut out, b"/", b"0", symtab_len);
+    push_be32(&mut out, exports.len() as u32);
+    i = 0;
+    while i < exports.len() {
+        push_be32(&mut out, member1_off as u32);
+        i = i.wrapping_add(1);
+    }
+    i = 0;
+    while i < exports.len() {
+        if let Some(exp) = exports.get(i) {
+            out.extend_from_slice(exp.name.as_bytes());
+            out.push(0);
+        }
+        i = i.wrapping_add(1);
+    }
+    if symtab_pad != 0 {
+        out.push(b'\n');
+    }
+
+    // Member 1: ET_REL object file
+    push_ar_header(&mut out, &member_name, b"100644", obj_bytes.len());
+    out.extend_from_slice(obj_bytes);
+    if obj_pad != 0 {
+        out.push(b'\n');
+    }
+
+    out
+}

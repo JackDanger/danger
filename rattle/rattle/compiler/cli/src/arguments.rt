@@ -28,6 +28,7 @@ steps:
   object BODIES EXPORT... write machine code that no theorem covers, given every crate below
   imports OBJECT...       write an ELF object that names their foreign functions, for an image
   link OBJECT...          write an executable that runs the crate's main
+  arm64-link MIR...       compile MIR crates directly to a native arm64 Mach-O or aarch64-linux ELF executable
   interpret MIR...        interpret the crate's main, print its output and write how it ended
   expand ROOT             write what the crate's macros write outside its bodies, for a reader
   logic                   check the logic into a folder, for the steps below
@@ -56,7 +57,7 @@ options:
                             wrap on overflow instead of panicking, as Rust's release builds do
   --panic unwind|abort      what a panic does in every crate of the program: `unwind` makes
                             `cfg(panic = \"unwind\")` hold and allows `#![panic(unwind)]`, and is
-                            only for `mir` and the steps before it, as only the LLVM back end runs it
+                            supported by `mir`, `interpret` and the LLVM back end
   --edition CRATE/YEAR      the edition of that crate's `.rs` files; before 2024, some temporaries
                             end later, and nothing else changes
   --env CRATE/NAME=VALUE    what `env!(\"NAME\")` gives in that crate
@@ -70,7 +71,8 @@ options:
   --codegen-interface FILE  the codegen interface of a dependency
   --codegen-output FILE     where the interface step also writes the codegen interface
   --export-output FILE      where the bodies step also writes what `export` would
-  --image FILE              what the system's linker made of the imports, foreign code and libc
+  --image FILE              what the system's linker made of the imports, foreign code and libc;
+                            repeatable on ARM64 targets (`arm64-macos` and `aarch64-linux`)
   --axiom PATH              let a verdict with an --image take the contracts of the foreign
                             functions in a crate or MODULE::*, or of this one, as axioms
   --axiom MODULE.NAME       let proofs use Prim.Axiom.lem, Prim.Axiom.ac or an axiom of a --logic;
@@ -101,6 +103,12 @@ options:
                             (default: 100 KiB)
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
+  --target TARGET           executable target: x86_64-linux (default), arm64-macos, or aarch64-linux (or arm64-linux)
+  --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
+                            or armv8.1-lse (LSE atomics; default on arm64-macos)
+  --dynamic-linker PATH     ELF PT_INTERP path on aarch64-linux (default: /lib/ld-linux-aarch64.so.1; supports musl & Android Bionic)
+  --crate-type KIND         output artifact kind: bin (default), cdylib (.so / .dylib), or staticlib (.a)
+  --soname NAME             shared library soname (Linux DT_SONAME) or install name (macOS LC_ID_DYLIB)
   --explore                 make the interpret step explore every schedule and every write that an
                             atomic read may find, switching threads only at atomics, fences, futexes
                             and spawns, and report the first assertion, fault, data race, deadlock or
@@ -228,6 +236,7 @@ pub enum Step {
     Bodies,
     Export,
     Link,
+    Arm64Link,
     Interpret,
     Expand,
     Logic,
@@ -239,13 +248,33 @@ pub enum Step {
 }
 
 impl Step {
-    /// Those that write code for Rattle's back ends or run its MIR, which only aborts on a panic.
+    /// Rattle's native back ends only abort. The interpreter reads unwind facts beside MIR.
     fn writes_code(self) -> bool {
         matches!(
             self,
-            Step::Build | Step::Object | Step::Imports | Step::Link | Step::Interpret | Step::Verdict
+            Step::Build | Step::Object | Step::Imports | Step::Link | Step::Arm64Link | Step::Verdict
         )
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Arm64Macos,
+    Arm64Linux,
+    X86_64Linux,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Arm64Cpu {
+    Armv80A,
+    Armv81Lse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CrateType {
+    Bin,
+    Cdylib,
+    Staticlib,
 }
 
 /// How much to optimize. Each names a preset of the backend's `Config`.
@@ -277,7 +306,7 @@ pub struct Arguments<'a> {
     pub codegen_interfaces: Vec<&'a str>,
     pub codegen_output: Option<&'a str>,
     pub export_output: Option<&'a str>,
-    pub image: Option<&'a str>,
+    pub images: Vec<&'a str>,
     pub axioms: Vec<&'a str>,
     /// Their names have dots, unlike a foreign function's path.
     pub logic_axioms: Vec<&'a str>,
@@ -337,6 +366,11 @@ pub struct Arguments<'a> {
     pub strong: Option<&'a str>,
     pub max_waiting: Option<u64>,
     pub state: Option<&'a str>,
+    pub target: Target,
+    pub cpu: Option<Arm64Cpu>,
+    pub dynamic_linker: Option<&'a str>,
+    pub crate_type: CrateType,
+    pub soname: Option<&'a str>,
 }
 
 impl<'a> Arguments<'a> {
@@ -359,7 +393,7 @@ impl<'a> Arguments<'a> {
             codegen_interfaces: Vec::new(),
             codegen_output: None,
             export_output: None,
-            image: None,
+            images: Vec::new(),
             axioms: Vec::new(),
             logic_axioms: Vec::new(),
             logic: Vec::new(),
@@ -418,6 +452,11 @@ impl<'a> Arguments<'a> {
             strong: None,
             max_waiting: None,
             state: None,
+            target: Target::X86_64Linux,
+            cpu: None,
+            dynamic_linker: None,
+            crate_type: CrateType::Bin,
+            soname: None,
         };
 
         let mut allows_unproved = false;
@@ -524,8 +563,10 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `mir` takes `--danger-model`"));
         }
         arguments.check_image()?;
+        arguments.check_crate_type()?;
         arguments.check_processor()?;
         arguments.check_mir()?;
+        arguments.check_cpu()?;
         if arguments.is_trial && !matches!(arguments.step, Step::Theorem) {
             return Err(String::from("error: only the `theorem` step takes `--trial`"));
         }
@@ -543,7 +584,7 @@ impl<'a> Arguments<'a> {
         }
         if arguments.unwinds && arguments.step.writes_code() {
             return Err(String::from(
-                "error: only the LLVM back end runs `--panic unwind`; its MIR comes from `rattle mir`",
+                "error: native Rattle code generation does not support `--panic unwind`. Use the LLVM back end or interpret the MIR",
             ));
         }
         arguments.check_outputs()?;
@@ -625,7 +666,8 @@ impl<'a> Arguments<'a> {
     }
 
     fn check_processor(&self) -> Result<(), String> {
-        let is_used = matches!(self.step, Step::Theorem | Step::Verdict) && self.image.is_none();
+        let is_used =
+            matches!(self.step, Step::Theorem | Step::Verdict) && self.images.is_empty();
         if self.uses_avx512 && !is_used {
             return Err(String::from(
                 "error: only `theorem`, and `verdict` with no `--image`, take this `--processor`",
@@ -635,8 +677,28 @@ impl<'a> Arguments<'a> {
     }
 
     fn check_mir(&self) -> Result<(), String> {
-        if self.writes_mir && (self.image.is_some() || !matches!(self.step, Step::Verdict)) {
+        if self.writes_mir && (!self.images.is_empty() || !matches!(self.step, Step::Verdict)) {
             return Err(String::from("error: only a verdict with no `--image` takes `--mir`"));
+        }
+        Ok(())
+    }
+
+    fn check_cpu(&self) -> Result<(), String> {
+        if self.cpu.is_none() {
+            return Ok(());
+        }
+        if matches!(self.target, Target::X86_64Linux) {
+            return Err(String::from(
+                "error: `--cpu` is only supported on ARM64 targets (`arm64-macos` and `aarch64-linux`)",
+            ));
+        }
+        if !matches!(self.step, Step::Build | Step::Arm64Link | Step::Verdict) {
+            return Err(String::from(
+                "error: only `build`, `arm64-link` and `verdict` take `--cpu`",
+            ));
+        }
+        if self.writes_mir {
+            return Err(String::from("error: `--cpu` cannot be combined with `--mir`"));
         }
         Ok(())
     }
@@ -669,18 +731,104 @@ impl<'a> Arguments<'a> {
         Ok(())
     }
 
+    fn check_crate_type(&self) -> Result<(), String> {
+        if !matches!(self.crate_type, CrateType::Bin) {
+            if !matches!(self.step, Step::Build | Step::Arm64Link) {
+                return Err(String::from(
+                    "error: only `build` and `arm64-link` take `--crate-type`",
+                ));
+            }
+            if self.is_incremental {
+                return Err(String::from(
+                    "error: `--crate-type cdylib|staticlib` takes neither `--incremental` nor `--watch`",
+                ));
+            }
+            if self.writes_mir {
+                return Err(String::from(
+                    "error: `--crate-type cdylib|staticlib` cannot be combined with `--mir`",
+                ));
+            }
+            if matches!(self.target, Target::X86_64Linux) {
+                return Err(String::from(
+                    "error: `--crate-type cdylib|staticlib` is supported on `--target aarch64-linux` and `--target arm64-macos`",
+                ));
+            }
+            if matches!(self.crate_type, CrateType::Staticlib) {
+                if !matches!(self.target, Target::Arm64Linux) {
+                    return Err(String::from(
+                        "error: `--crate-type staticlib` is currently supported on `--target aarch64-linux` (use `--crate-type cdylib` for `arm64-macos` `.dylib`)",
+                    ));
+                }
+                if self.dynamic_linker.is_some() {
+                    return Err(String::from(
+                        "error: `--dynamic-linker` cannot be combined with `--crate-type staticlib`",
+                    ));
+                }
+            }
+        }
+        if let Some(soname) = self.soname {
+            if !matches!(self.crate_type, CrateType::Cdylib) {
+                return Err(String::from(
+                    "error: `--soname` requires `--crate-type cdylib`",
+                ));
+            }
+            if soname.is_empty() {
+                return Err(String::from(
+                    "error: `--soname` requires a non-empty name",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn check_image(&self) -> Result<(), String> {
-        if self.image.is_some() && !matches!(self.step, Step::Link | Step::Verdict) {
-            return Err(String::from("error: only `link` and `verdict` take an `--image`"));
+        if !self.images.is_empty()
+            && !matches!(
+                self.step,
+                Step::Link | Step::Verdict | Step::Arm64Link | Step::Build
+            )
+        {
+            return Err(String::from(
+                "error: only `link`, `arm64-link`, `build` and `verdict` take an `--image`",
+            ));
+        }
+        if self.images.len() > 1
+            && (matches!(self.target, Target::X86_64Linux) || matches!(self.step, Step::Link))
+        {
+            return Err(String::from(
+                "error: multiple `--image` flags are only supported by `build`, `arm64-link` and `verdict` on ARM64 targets (`arm64-macos` and `aarch64-linux`)",
+            ));
         }
         if !self.axioms.is_empty()
-            && (self.image.is_none() || !matches!(self.step, Step::Verdict))
+            && (self.images.is_empty() || !matches!(self.step, Step::Verdict))
         {
             return Err(String::from(
                 "error: only a verdict with an `--image` takes an `--axiom` for foreign code",
             ));
         }
+        if let Some(interp) = self.dynamic_linker {
+            if !matches!(
+                self.step,
+                Step::Build | Step::Arm64Link | Step::Verdict
+            ) {
+                return Err(String::from(
+                    "error: only `build`, `arm64-link` and `verdict` take `--dynamic-linker`",
+                ));
+            }
+            if !matches!(self.target, Target::Arm64Linux) {
+                return Err(String::from(
+                    "error: `--dynamic-linker` is only supported with `--target aarch64-linux`",
+                ));
+            }
+            if interp.is_empty() {
+                return Err(String::from("error: `--dynamic-linker` requires a non-empty path"));
+            }
+        }
         Ok(())
+    }
+
+    pub fn single_image(&self) -> Option<&'a str> {
+        self.images.first().copied()
     }
 
     /// A step also reads source files that no argument names.
@@ -697,7 +845,7 @@ impl<'a> Arguments<'a> {
             || has_name(&self.contracts, path)
             || has_name(&self.records, path)
             || has_name(&self.bodies, path)
-            || matches!(self.image, Some(it) if it == path)
+            || has_name(&self.images, path)
             || matches!(self.logic_hashes, Some(it) if it == path)
             || matches!(self.profile, Some(it) if it == path)
     }
@@ -812,7 +960,10 @@ impl<'a> Arguments<'a> {
             "--codegen-output" if value.ends_with(".rtc") => self.codegen_output = Some(value),
             "--codegen-output" => return Err(format!("error: {value} doesn't end in `.rtc`")),
             "--if-io-tests" => self.if_io_tests.push(value),
-            "--image" => self.image = Some(value),
+            "--image" if value.is_empty() => {
+                return Err(String::from("error: `--image` requires a non-empty path"));
+            }
+            "--image" => self.images.push(value),
             "--axiom" if value.contains(".") => self.logic_axioms.push(value),
             "--axiom" => self.axioms.push(value),
             "--logic" => self.logic.push(value),
@@ -848,6 +999,11 @@ impl<'a> Arguments<'a> {
             "--strong" => self.strong = Some(value),
             "--waiting" => self.max_waiting = Some(parse_amount(value)?),
             "--state" => self.state = Some(value),
+            "--target" => self.target = parse_target(value)?,
+            "--cpu" => self.cpu = Some(parse_cpu(value)?),
+            "--dynamic-linker" => self.dynamic_linker = Some(value),
+            "--crate-type" => self.crate_type = parse_crate_type(value)?,
+            "--soname" => self.soname = Some(value),
             _ => set_effort(&mut self.effort, option, value)?,
         }
         Ok(())
@@ -891,7 +1047,7 @@ fn check_unproved(step: Step, is_allowed: bool) -> Result<(), String> {
 /// Whether the step writes an executable with no verdict.
 fn writes_unproved(step: Step) -> bool {
     match step {
-        Step::Build | Step::Link => true,
+        Step::Build | Step::Link | Step::Arm64Link => true,
         Step::Interface
         | Step::CodegenInterface
         | Step::Shims
@@ -934,6 +1090,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "export" => Ok(Step::Export),
         "imports" => Ok(Step::Imports),
         "link" => Ok(Step::Link),
+        "arm64-link" => Ok(Step::Arm64Link),
         "interpret" => Ok(Step::Interpret),
         "expand" => Ok(Step::Expand),
         "logic" => Ok(Step::Logic),
@@ -1102,6 +1259,58 @@ fn parse_processor(word: &str) -> Result<bool, String> {
         "x86-64-v3" => Ok(false),
         "x86-64-v4+vbmi2+vnni+vpopcntdq" => Ok(true),
         _ => Err(format!("error: unknown processor `{word}`")),
+    }
+}
+
+fn parse_target(word: &str) -> Result<Target, String> {
+    match word {
+        "arm64-macos" => Ok(Target::Arm64Macos),
+        "aarch64-linux" | "arm64-linux" => Ok(Target::Arm64Linux),
+        "x86_64-linux" => Ok(Target::X86_64Linux),
+        _ => Err(format!(
+            "error: unknown target `{word}` (expected `arm64-macos`, `aarch64-linux`, `arm64-linux`, or `x86_64-linux`)"
+        )),
+    }
+}
+
+fn parse_cpu(word: &str) -> Result<Arm64Cpu, String> {
+    match word {
+        "armv8.0-a" => Ok(Arm64Cpu::Armv80A),
+        "armv8.1-lse" => Ok(Arm64Cpu::Armv81Lse),
+        _ => Err(format!(
+            "error: unknown `--cpu` `{word}` (expected `armv8.0-a` or `armv8.1-lse`)"
+        )),
+    }
+}
+
+fn parse_crate_type(word: &str) -> Result<CrateType, String> {
+    match word {
+        "bin" => Ok(CrateType::Bin),
+        "cdylib" => Ok(CrateType::Cdylib),
+        "staticlib" => Ok(CrateType::Staticlib),
+        _ => Err(format!(
+            "error: unknown crate type `{word}` (expected `bin`, `cdylib`, or `staticlib`)"
+        )),
+    }
+}
+
+/// Effective soname (Linux `DT_SONAME` basename) or install name (macOS `LC_ID_DYLIB`) for `cdylib`.
+pub fn effective_soname<'a>(arguments: &'a Arguments<'a>) -> Option<&'a str> {
+    if !matches!(arguments.crate_type, CrateType::Cdylib) {
+        return None;
+    }
+    if let Some(name) = arguments.soname {
+        return Some(name);
+    }
+    match arguments.target {
+        Target::Arm64Linux => Some(
+            arguments
+                .output
+                .rsplit_once('/')
+                .map_or(arguments.output, |(_, base)| base),
+        ),
+        Target::Arm64Macos => Some(arguments.output),
+        Target::X86_64Linux => None,
     }
 }
 

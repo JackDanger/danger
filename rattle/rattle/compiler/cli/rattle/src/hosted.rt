@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Makes the executable of a conditional verdict. The proved backend builds and checks it, with the adapters
 //! and the image's stubs as code that has no MIR. No theorem covers those, or the second link, which gives
@@ -8,7 +9,7 @@
 use crate::ids::Ids;
 use crate::{axioms, bodies, config, proved};
 use backend::Program;
-use cli::arguments::Arguments;
+use cli::arguments::{Arguments, Target};
 use cli::steps::{image_error, link_error};
 use cli::{disk, messages};
 use codegen::Unlinked;
@@ -27,12 +28,52 @@ pub fn write_executable(
     logic_axioms: &[String],
     pool: &Pool,
 ) -> Result<(), String> {
+    let arm64_os = match arguments.target {
+        Target::Arm64Macos => Some(arm64_macos::Arm64Os::Macos),
+        Target::Arm64Linux => Some(arm64_macos::Arm64Os::Linux),
+        Target::X86_64Linux => None,
+    };
+    if let Some(os) = arm64_os {
+        axioms::check(&arguments.axioms, verdict.imports())?;
+        let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+        let program = Program {
+            crates: verdict.crates(),
+            hints: &hints,
+            assembly: &[],
+            main: verdict.main(),
+            limits: verdict.limits(),
+            runtime: arguments.runtime(),
+        };
+        let mut crossings = Vec::new();
+        for import in verdict.imports() {
+            crossings.push(import.crossing());
+        }
+        let image = proved::arm64_image_with_crossings(
+            os,
+            arguments,
+            program,
+            &crossings,
+            &arguments.images,
+            pool,
+        )?;
+        ids.with_own()?;
+
+        let list = axioms::list(verdict.imports(), logic_axioms, &arguments.images);
+        disk::note(list.trim_end())?;
+        disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
+        let written = disk::write_executable_bytes(arguments.output, &image);
+        if let Err(message) = written {
+            disk::remove_old(&disk::axioms_beside(arguments.output))?;
+            return Err(message);
+        }
+        return Ok(());
+    }
     axioms::check(&arguments.axioms, verdict.imports())?;
     let bytes = executable(arguments, verdict, pool)?;
     ids.with_own()?;
 
     // No executable is left without its list.
-    let list = axioms::list(verdict.imports(), logic_axioms);
+    let list = axioms::list(verdict.imports(), logic_axioms, &arguments.images);
     disk::note(list.trim_end())?;
     disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
     if let Err(message) = disk::write_executable(arguments.output, &bytes) {
@@ -49,7 +90,7 @@ fn executable(
     verdict: &ConditionalVerdict,
     pool: &Pool,
 ) -> Result<Rope, String> {
-    let Some(path) = arguments.image else {
+    let Some(path) = arguments.single_image() else {
         return Err(String::from("error: expected an `--image`"));
     };
     let mut image = Image::new(disk::read(path)?).map_err(|error| image_error(path, &error))?;
