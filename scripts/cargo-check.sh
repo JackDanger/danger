@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: cargo-check.sh [--fine] DIR [-- explorer options...]
+usage="usage: cargo-check.sh [--rust] [--fine] DIR [-- explorer options...]
 
 Model-checks a Danger module inside a Cargo package that \`danger check\` prepared, with the
 Rattle fork's MIR explorer, on the build host.
@@ -13,9 +13,10 @@ DIR holds:
   units/       the crates' sources, their procedural macros expanded
   RATTLE, RATTLE_SOURCES, RATTLE_LIBRARY, MIR_LLVM and MIR_CACHE as in cargo-build.sh"
 
-fine= dir= extra=()
+fine= dir= extra=() model=(--danger-model)
 while [ $# -gt 0 ]; do
   case $1 in
+    --rust) model=(); shift ;;
     --fine) fine=1; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     --) shift; extra+=("$@"); break ;;
@@ -93,7 +94,7 @@ for i in "${!names[@]}"; do
   fi
   common=(--crate-name "$name" --library-crates "$crate_list" "${options[@]}" "${interfaces[@]}")
   if [ "$i" -eq "$last" ]; then
-    "$rattle" mir --danger-model "${common[@]}" --output "$out/$name.rtm" "$root"
+    "$rattle" mir "${model[@]}" "${common[@]}" --output "$out/$name.rtm" "$root"
   else
     "$rattle" interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root"
     "$rattle" mir "${common[@]}" --output "$out/$name.rtm" "$root"
@@ -101,18 +102,34 @@ for i in "${!names[@]}"; do
   mirs+=("$out/$name.rtm")
 done
 
-"$rattle" interpret --explore --max-states 1 --model-heap --crate-name "$program" --output "$out/$program.start" \
-  "${library_mir[@]}" "${mirs[@]}" > "$out/$program.run" 2> "$out/$program.err" < /dev/null || true
-explore_opts=$(sed -n 's/^danger: explore //p' "$out/$program.run" "$out/$program.err" | head -1)
-read -r -a parsed_opts <<< "$explore_opts"
-
-has_max_states=
-for arg in "${extra[@]}"; do
-  [ "$arg" = --max-states ] && has_max_states=1
-done
+parsed_opts=()
 defaults=()
+has_max_states= no_liveness= no_heap=
+forward=()
+for arg in "${extra[@]}"; do
+  case $arg in
+    --no-liveness) no_liveness=1; continue ;;
+    --max-states|--max-states=*) has_max_states=1 ;;
+    --no-model-heap) no_heap=1 ;;
+    --fine) fine= ;;
+  esac
+  forward+=("$arg")
+done
+if [ "${#model[@]}" -gt 0 ]; then
+  "$rattle" interpret --explore --depth-first --max-states 64 --model-heap --crate-name "$program" --output "$out/$program.start" \
+    "${library_mir[@]}" "${mirs[@]}" > "$out/$program.run" 2> "$out/$program.err" < /dev/null || true
+  explore_opts=$(sed -n 's/^danger: explore //p' "$out/$program.run" "$out/$program.err" | head -1)
+  if ! "$rattle" --help 2>&1 | grep -q -- --daemon; then
+    explore_opts=$(printf '%s\\n' "$explore_opts" | sed -E 's/--daemon [^ ]+//g')
+  fi
+  if [ -n "$no_liveness" ]; then
+    explore_opts=$(printf '%s\\n' "$explore_opts" | sed -E 's/--leads-to [^ ]+//g; s/--eventually-always [^ ]+//g')
+  fi
+  read -r -a parsed_opts <<< "$explore_opts"
+fi
+[ -n "$no_heap" ] || defaults+=(--model-heap)
 [ -n "$has_max_states" ] || defaults+=(--max-states 200000)
 [ -z "$fine" ] || defaults+=(--fine)
 
-exec "$rattle" interpret --explore --model-heap "${defaults[@]}" "${parsed_opts[@]}" "${extra[@]}" \
+exec "$rattle" interpret --explore "${defaults[@]}" "${parsed_opts[@]}" "${forward[@]}" \
   --crate-name "$program" --output "$out/$program.end" "${library_mir[@]}" "${mirs[@]}" < /dev/null

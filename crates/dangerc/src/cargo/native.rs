@@ -1,65 +1,67 @@
-//! Preserve Cargo's own argument parser, workspace discovery, configuration,
-//! diagnostics, signals and artifact paths for ordinary host builds.
+//! Keep ordinary Cargo invocations byte-for-byte intact. Only normalize
+//! options when a source file, model or non-Cargo backend needs our parser.
+use crate::backend::Backend;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const BUILD_HELP: &str = "Build a Cargo project or compile a single source file.
+fn looks_like_input(path: &Path) -> bool {
+    path.file_name().is_some_and(|v| v == "Cargo.toml")
+        || matches!(
+            path.extension().and_then(|v| v.to_str()),
+            Some("rs" | "rt" | "dg")
+        )
+        || path.join("Cargo.toml").is_file()
+        || path.join("src/main.rt").is_file()
+}
 
-Usage: danger build [PATH] [OPTIONS]
+fn takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--manifest-path"
+            | "--bin"
+            | "--example"
+            | "--test"
+            | "--bench"
+            | "--package"
+            | "-p"
+            | "--exclude"
+            | "--features"
+            | "-F"
+            | "--target"
+            | "--target-dir"
+            | "--artifact-dir"
+            | "--out-dir"
+            | "--jobs"
+            | "-j"
+            | "--profile"
+            | "--config"
+            | "--color"
+            | "--message-format"
+            | "-Z"
+            | "--lockfile-path"
+            | "--crate-type"
+            | "--unit-graph-format"
+            | "--future-incompat-report-format"
+    )
+}
 
-  PATH    Cargo package, Cargo.toml, or a .dg, .rs or .rt file
-          Defaults to the current Cargo project.
-
-Backends  --backend NAME
-  rustc       Cargo and the installed Rust compiler (default for Cargo)
-  rattle      Rattle native code for x86-64 Linux
-  rattle-o3   Optimized Rattle native code for x86-64 Linux
-  llvm        Rattle MIR through LLVM for x86-64 or ARM64 Linux
-
-Common options
-  -r, --release             Use the release profile
-      --bin NAME            Build one executable
-      --lib                 Compile the library
-  -F, --features LIST       Enable package features
-      --no-default-features Disable default features
-      --manifest-path PATH  Select a Cargo.toml
-
-Cargo and rustc
-  All cargo build flags work in Cargo mode, including --workspace,
-  -p PACKAGE, --locked, --offline, --target TRIPLE and --target-dir DIR.
-  Run cargo build --help for the complete list.
-
-Rattle and LLVM
-      --target ARCH         x86_64 (default) or aarch64 (LLVM only)
-      --target-cpu CPU      Select the LLVM target CPU
-      --output PATH         Write the executable to PATH
-      --verdict             Require a proof before linking
-      --trust-deps          With --verdict, trust third-party dependencies
-      --unproved            Skip proofs explicitly
-  Requires a Danger toolchain or DANGER_BUILD_HOST. Cargo-only flags
-  such as --workspace are unavailable with these backends.
-
-Examples
-  danger build
-  danger build --release --locked -p server
-  danger build --backend rattle --bin server
-  danger build --backend llvm --target aarch64 --release
-  danger build counter.dg --release";
-
-fn danger_options(args: &mut Vec<OsString>) -> Result<(), String> {
+fn danger_options(args: &mut Vec<OsString>, project: Option<PathBuf>) -> Result<(), String> {
+    let cmd = args[0].to_string_lossy().into_owned();
     let mut input = None;
+    let mut package = None;
     let mut options = Vec::new();
+    let mut extra = Vec::new();
     let mut iter = args.split_off(1).into_iter();
+    let mut seen = std::collections::HashSet::new();
     while let Some(arg) = iter.next() {
         if arg == "--" {
-            options.push(arg);
-            options.extend(iter);
+            extra.extend(iter);
             break;
         }
         if !arg.as_encoded_bytes().starts_with(b"-") {
             if input.replace(arg).is_some() {
-                return Err("choose one input path or --manifest-path".into());
+                return Err(format!("choose one input path or --manifest-path. Pass program arguments after `danger {cmd} PATH --`."));
             }
             continue;
         }
@@ -70,117 +72,215 @@ fn danger_options(args: &mut Vec<OsString>) -> Result<(), String> {
         let flag = match flag {
             "-r" => "--release",
             "-F" => "--features",
+            "-p" => "--package",
             "-o" => "--output",
             other => other,
         };
+        if !matches!(flag, "--features" | "--variant") && !seen.insert(flag.to_owned()) {
+            return Err(format!("pass {flag} only once"));
+        }
         match flag {
-            "--manifest-path" | "--backend" | "--bin" | "--target" | "--target-cpu" | "--output" | "--features" | "--variant" | "--model" => {
-                let value = inline.map(OsString::from).or_else(|| iter.next())
+            "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
+            | "--target-cpu" | "--output" | "--features" | "--variant" | "--model" | "--module"
+            | "--spec" | "--explorer" | "--max-states" | "--edition" => {
+                let value = inline
+                    .map(OsString::from)
+                    .or_else(|| iter.next())
                     .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"--"))
-                    .ok_or_else(|| format!("{flag} needs a value. See danger build --help"))?;
-                if flag == "--manifest-path" {
-                    if input.replace(value).is_some() {
-                        return Err("choose one input path or --manifest-path".into());
+                    .ok_or_else(|| format!("{flag} needs a value. See `danger {cmd} --help`."))?;
+                match flag {
+                    "--manifest-path" => {
+                        if input.replace(value).is_some() {
+                            return Err("choose one input path or --manifest-path".into());
+                        }
                     }
-                } else {
-                    options.push(flag.into());
-                    options.push(value);
+                    "--package" => package = Some(value),
+                    "--max-states" => {
+                        if !value
+                            .to_str()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .is_some_and(|n| n > 0)
+                        {
+                            return Err("--max-states needs a positive integer".into());
+                        }
+                        extra.push(flag.into());
+                        extra.push(value);
+                    }
+                    _ => {
+                        options.push(flag.into());
+                        options.push(value);
+                    }
                 }
             }
-            "--release" | "--lib" | "--verdict" | "--unproved" | "--trust-deps" | "--no-default-features" if inline.is_none() => options.push(flag.into()),
-            _ => return Err(format!("unsupported option `{text}` for this backend. Use --backend rustc for Cargo flags or see danger build --help")),
+            "--no-liveness" if inline.is_none() => extra.push(flag.into()),
+            "--release"
+            | "--lib"
+            | "--verdict"
+            | "--unproved"
+            | "--trust-deps"
+            | "--no-default-features"
+            | "--quick"
+            | "--fine"
+                if inline.is_none() =>
+            {
+                options.push(flag.into())
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported option `{text}` for this input. See `danger {cmd} --help`."
+                ))
+            }
         }
     }
-    let input = match input {
-        Some(input) => input,
-        None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-            cwd.ancestors().find_map(super::manifest_of)
-                .ok_or("no Cargo.toml in this directory or its parents. Pass a source file or --manifest-path PATH")?
-                .into_os_string()
-        }
-    };
-    args.push(input);
+    if seen.contains("--unproved") && seen.contains("--verdict") {
+        return Err("choose either --verdict or --unproved".into());
+    }
+    if (seen.contains("--max-states") || seen.contains("--no-liveness"))
+        && !matches!(cmd.as_str(), "check" | "test")
+    {
+        return Err("--max-states and --no-liveness apply to model checking only".into());
+    }
+    let mut file = input.map(PathBuf::from).or(project).ok_or_else(|| format!(
+        "no Cargo.toml or src/main.rt found. Pass a file or a project directory. See `danger {cmd} --help`."))?;
+    if let Some(name) = package {
+        let manifest = super::manifest_of(&file).ok_or("--package needs a Cargo project")?;
+        file = super::metadata::member_manifest(
+            &manifest,
+            name.to_str().ok_or("expected a UTF-8 package name")?,
+        )?;
+    }
+    args.push(file.into_os_string());
     args.extend(options);
+    if !extra.is_empty() {
+        args.push("--".into());
+        args.extend(extra);
+    }
     Ok(())
 }
 
-pub fn host_build(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
-    let Some((command, rest)) = args.split_first() else {
-        return Ok(None);
-    };
-    if command != "build" && command != "run" {
-        return Ok(None);
-    }
-    let before = &rest[..rest.iter().position(|s| s == "--").unwrap_or(rest.len())];
-    if command == "build" && before.iter().any(|s| s == "--help" || s == "-h") {
-        println!("{BUILD_HELP}");
-        return Ok(Some(ExitCode::SUCCESS));
-    }
-    let mut backend = None;
-    let mut special = false;
-    for (i, arg) in before.iter().enumerate() {
-        let Some(s) = arg.to_str() else { continue };
-        let (name, value) = s.split_once('=').map_or((s, None), |(k, v)| (k, Some(v)));
-        match name {
+/// Return early via exec on Unix, or with Cargo's status on Windows.
+/// For Danger inputs the caller continues with the normalized arguments.
+pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
+    let command = args[0].clone();
+    let cmd = command.to_str().ok_or("expected a UTF-8 command name")?;
+    let checking = matches!(cmd, "check" | "test");
+    let mut danger = cmd == "emit";
+    let mut force_cargo = false;
+    let mut backend = false;
+    let mut explicit_manifest = None;
+    let mut positional = None;
+    let mut forwarded = Vec::new();
+    let mut iter = args[1..].iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            forwarded.push(arg.clone());
+            forwarded.extend(iter.cloned());
+            break;
+        }
+        let text = arg.to_str().unwrap_or("");
+        let (flag, inline) = text
+            .split_once('=')
+            .map_or((text, None), |(k, v)| (k, Some(v)));
+        match flag {
             "--backend" => {
-                if backend.is_some() {
+                if backend {
                     return Err("choose only one --backend".into());
                 }
-                let choice = value
-                    .or_else(|| before.get(i + 1)?.to_str())
+                backend = true;
+                let value = inline
+                    .or_else(|| iter.next()?.to_str())
                     .ok_or("--backend needs rustc, rattle, rattle-o3 or llvm")?;
-                special |=
-                    crate::backend::Backend::parse(choice)? != crate::backend::Backend::Rustc;
-                backend = Some(i..i + if value.is_some() { 1 } else { 2 });
+                danger |= Backend::parse(value)? != Backend::Rustc;
+                continue;
+            }
+            "--cargo" if inline.is_none() => {
+                force_cargo = true;
+                continue;
             }
             "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
-            | "--model" | "-o" | "--output" => special = true,
+            | "--model" | "-o" | "--output" | "--module" | "--explorer" | "--spec" | "--fine"
+            | "--quick" | "--max-states" | "--no-liveness" | "--edition" => {
+                danger = true;
+                // Our parser will handle all remaining options and their values.
+                break;
+            }
+            _ if takes_value(flag) => {
+                forwarded.push(arg.clone());
+                let value = inline.map(OsString::from).or_else(|| {
+                    let value = iter.next()?;
+                    forwarded.push(value.clone());
+                    Some(value.clone())
+                });
+                if flag == "--manifest-path" {
+                    explicit_manifest = value.map(PathBuf::from);
+                }
+                continue;
+            }
+            _ if !arg.as_encoded_bytes().starts_with(b"-")
+                && (cmd != "test" || looks_like_input(Path::new(arg))) =>
+            {
+                let Some(manifest) = super::manifest_of(Path::new(arg)) else {
+                    danger = true;
+                    break;
+                };
+                positional = Some(manifest.clone());
+                forwarded.push("--manifest-path".into());
+                forwarded.push(manifest.into_os_string());
+                continue;
+            }
             _ => {}
         }
+        forwarded.push(arg.clone());
     }
-    if special {
-        danger_options(args)?;
+    if force_cargo && danger {
+        return Err(
+            "--cargo cannot be combined with a source file or model and backend options".into(),
+        );
+    }
+    let explicit = positional.as_ref().or(explicit_manifest.as_ref());
+    let project = if explicit.is_none() {
+        crate::cli::project()?
+    } else {
+        None
+    };
+    let selected = explicit.or(project.as_ref());
+    if !force_cargo && !danger {
+        if let Some(path) = selected {
+            if path.is_dir() && path.join("src/main.rt").is_file() {
+                danger = true;
+            } else if let Some(dir) = path.parent() {
+                if checking {
+                    danger = !super::model_modules(dir)?.is_empty();
+                } else if positional.is_some() && !super::dg_modules(dir)?.is_empty() {
+                    // An explicit mixed package must not silently drop its .dg modules.
+                    super::metadata::ensure_shared_roots(path)?;
+                }
+            }
+        } else if args.len() == 1 {
+            return Err(format!("no Cargo.toml or src/main.rt found. Pass a file or project directory. See `danger {cmd} --help`."));
+        }
+    }
+    if danger {
+        danger_options(args, project)?;
         return Ok(None);
     }
-    let mut forwarded = rest.to_vec();
-    if let Some(range) = backend {
-        forwarded.drain(range);
-    }
-    let rest = forwarded.as_slice();
     let mut cargo = Command::new("cargo");
-    cargo.arg(command);
-    if let Some(input) = rest
-        .first()
-        .filter(|s| !s.as_encoded_bytes().starts_with(b"-"))
-    {
-        // Danger's positional form also accepts source files and mixed packages.
-        let Some(manifest) = super::manifest_of(Path::new(input)) else {
-            danger_options(args)?;
-            return Ok(None);
-        };
-        if !super::dg_modules(manifest.parent().unwrap_or(Path::new(".")))?.is_empty() {
-            danger_options(args)?;
-            return Ok(None);
-        }
-        cargo.arg("--manifest-path").arg(manifest).args(&rest[1..]);
-    } else {
-        cargo.args(rest);
-    }
+    cargo.arg(command).args(&forwarded);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         Err(format!(
-            "cannot run cargo {}: {}",
-            command.to_string_lossy(),
+            "cannot run cargo: {}. Install Rust from https://rustup.rs and put cargo on PATH.",
             cargo.exec()
         ))
     }
     #[cfg(not(unix))]
     {
-        let status = cargo
-            .status()
-            .map_err(|e| format!("cannot run cargo: {e}"))?;
+        let status = cargo.status().map_err(|e| {
+            format!(
+                "cannot run cargo: {e}. Install Rust from https://rustup.rs and put cargo on PATH."
+            )
+        })?;
         Ok(Some(ExitCode::from(status.code().unwrap_or(1) as u8)))
     }
 }

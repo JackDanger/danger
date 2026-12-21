@@ -1,0 +1,98 @@
+use crate::home::Home;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+fn bundled() -> Result<Vec<PathBuf>, String> {
+    let root = Home::find()?.root;
+    let folder = root.join("examples");
+    let mut files = Vec::new();
+    if folder.is_dir() {
+        for entry in
+            fs::read_dir(&folder).map_err(|e| format!("cannot read {}: {e}", folder.display()))?
+        {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().is_some_and(|ext| ext == "dg") && path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    let counter = root.join("bench/agent/counter/counter.dg");
+    if !folder.join("counter.dg").is_file() && counter.is_file() {
+        files.push(counter);
+    }
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    if files.is_empty() {
+        return Err(format!(
+            "no examples in {}. Check DANGER_HOME with `danger doctor`.",
+            folder.display()
+        ));
+    }
+    Ok(files)
+}
+
+pub(crate) fn find(name: &str) -> Result<PathBuf, String> {
+    let name = name.strip_suffix(".dg").unwrap_or(name);
+    bundled()?
+        .into_iter()
+        .find(|p| p.file_stem().is_some_and(|s| s == name))
+        .ok_or_else(|| {
+            format!("unknown example `{name}`. Run `danger example` to list available models.")
+        })
+}
+
+pub(super) fn run(args: &[OsString]) -> Result<(), String> {
+    let Some((name, options)) = args.split_first() else {
+        println!("Bundled models\n");
+        for file in bundled()? {
+            let name = file.file_stem().unwrap_or_default().to_string_lossy();
+            let description = match name.as_ref() {
+                "counter" => "Atomic increments and a lost update",
+                "peterson" => "Mutual exclusion and starvation",
+                "alternating_bit" => "Reliable delivery over a lossy channel",
+                "epoch_reclamation" => "Concurrent memory reclamation",
+                "gzippy_ring" => "A bounded ring for parallel compression",
+                "mpmc_queue" => "A queue with multiple producers and consumers",
+                "paxos" => "Agreement in single-decree Paxos",
+                "termination" => "Distributed termination detection",
+                "unwind_linear" => "Linear resources during unwinding (MIR)",
+                "unwind_worker" => "Worker panics and unwinding (MIR)",
+                _ => "",
+            };
+            println!("  {name:<20} {description}");
+        }
+        println!("\nSave and test a model\n  danger example counter -o counter.dg\n  danger test counter.dg");
+        return Ok(());
+    };
+    let file = find(&name.to_string_lossy())?;
+    if matches!(options,[flag] if flag=="--path") {
+        println!("{}", file.display());
+        return Ok(());
+    }
+    let bytes = fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    match options {
+        [] => match io::stdout().write_all(&bytes) {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(e.to_string()),
+            _ => {}
+        },
+        [flag, path] if flag == "--output" || flag == "-o" => {
+            let path = Path::new(path);
+            let mut out = fs::File::create_new(path).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    format!(
+                        "{} already exists. Choose a new file with -o.",
+                        path.display()
+                    )
+                } else {
+                    format!("cannot create {}: {e}", path.display())
+                }
+            })?;
+            out.write_all(&bytes)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            eprintln!("Created {}", path.display());
+        }
+        _ => return Err("usage: danger example [NAME] [--path | -o FILE]".into()),
+    }
+    Ok(())
+}

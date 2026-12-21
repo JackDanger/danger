@@ -110,6 +110,10 @@ pub fn verdict_by_default(backend: Backend, target: Target, release: bool) -> bo
 
 impl Build<'_> {
     pub fn run(&self) -> Result<(), String> {
+        self.compile("2021", &[])
+    }
+
+    pub fn compile(&self, edition: &str, rust_options: &[&str]) -> Result<(), String> {
         if self.target == Target::Aarch64 && matches!(self.backend, Backend::Rattle | Backend::RattleO3) {
             return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", self.backend.name()));
         }
@@ -131,7 +135,7 @@ impl Build<'_> {
         }
         let started = Instant::now();
         match self.backend {
-            Backend::Rustc => self.rustc()?,
+            Backend::Rustc => self.rustc(edition, rust_options)?,
             _ => self.on_build_host()?,
         }
         eprintln!("danger: {} back end {:.2} s", self.describe(), started.elapsed().as_secs_f64());
@@ -147,10 +151,14 @@ impl Build<'_> {
         format!("{}{target}{proof}", self.backend.name())
     }
 
-    fn rustc(&self) -> Result<(), String> {
+    fn rustc(&self, edition: &str, options: &[&str]) -> Result<(), String> {
         let mut rustc = Command::new("rustc");
         let checks = if self.release { "off" } else { "on" };
-        rustc.args(["--edition", "2021", "-O", "-C", "strip=debuginfo", "--crate-name", self.crate_name]);
+        rustc.args(["--edition", edition, "-C", "strip=debuginfo", "--crate-name", self.crate_name]);
+        if self.release || options.is_empty() {
+            rustc.arg("-O");
+        }
+        rustc.args(options);
         rustc.arg("-C").arg(format!("overflow-checks={checks}")).arg("-C").arg(format!("debug-assertions={checks}"));
         if let Some(cpu) = self.target_cpu {
             rustc.arg("-C").arg(format!("target-cpu={cpu}"));
@@ -160,9 +168,9 @@ impl Build<'_> {
         for v in self.variants {
             rustc.arg("--cfg").arg(format!("feature=\"{v}\""));
         }
-        let status = rustc.status().map_err(|e| format!("cannot run rustc: {e}"))?;
+        let status = rustc.status().map_err(|e| format!("cannot run rustc: {e}. Install Rust from https://rustup.rs and put rustc on PATH."))?;
         if !status.success() {
-            return Err(format!("rustc rejected the generated program {}", self.source.display()));
+            return Err(format!("rustc rejected {}", self.source.display()));
         }
         Ok(())
     }
@@ -213,14 +221,41 @@ impl Build<'_> {
     }
 }
 
-pub fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Stage files beside their final destination and replace atomically. Never
+/// follow an existing symlink or truncate a concurrent build's partial file.
+fn stage_executable(dest: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<(), String> {
+    use std::fs::{self, File};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    let partial = PathBuf::from(format!("{}.partial", path.display()));
-    std::fs::write(&partial, bytes).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    std::fs::rename(&partial, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    let mut name = dest.as_os_str().to_owned();
+    name.push(format!(".{}.partial", std::process::id()));
+    let partial = PathBuf::from(name);
+    let create = || -> std::io::Result<()> {
+        let mut file = File::create_new(&partial)?;
+        let commit = || -> std::io::Result<()> {
+            write(&mut file)?;
+            #[cfg(unix)]
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
+            drop(file);
+            fs::rename(&partial, dest)
+        };
+        let result = commit();
+        if result.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        result
+    };
+    create().map_err(|e| format!("cannot write {}: {e}", dest.display()))
+}
+
+pub fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    stage_executable(path, |file| file.write_all(bytes))
+}
+
+pub fn copy_executable(source: &Path, dest: &Path) -> Result<(), String> {
+    let mut input = std::fs::File::open(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+    stage_executable(dest, |file| std::io::copy(&mut input, file).map(|_| ()))
 }
 
 /// Packs `.rt`, `.rs`, `.dg`, and `.antt` files from a Rattle crate directory into a base64-encoded
@@ -384,6 +419,8 @@ impl Explore<'_> {
         let mut mir_flags = Vec::new();
         if self.danger_model {
             mir_flags.push("--danger-model".to_string());
+        }
+        if self.danger_model || self.source.extension().is_some_and(|ext| ext == "rs") {
             mir_flags.push("--edition".to_string());
             mir_flags.push(format!("{name}/2021"));
         }
@@ -510,4 +547,31 @@ impl Explore<'_> {
         );
         Ok(script)
     }
+}
+
+/// Run a native program by absolute path (even when the user wrote -o tool).
+/// A Rattle artifact targets Linux regardless of where this CLI is running.
+pub fn run_program(path: &Path, backend: Backend, target: Target, args: &[String]) -> Result<std::process::ExitCode, String> {
+    let binary = path.canonicalize().map_err(|e| format!("cannot find {}: {e}", path.display()))?;
+    let mut cmd = if backend == Backend::Rustc {
+        Command::new(&binary)
+    } else if let Some(wrapper) = std::env::var_os("DANGER_RUNNER").filter(|v| !v.is_empty()) {
+        let mut cmd = Command::new(wrapper);
+        cmd.arg(&binary);
+        cmd
+    } else if !cfg!(target_os = "linux") {
+        return Err(format!("built {} for {} Linux. Run it on Linux or set DANGER_RUNNER to an executable that accepts the binary path and arguments.", path.display(), target.name()));
+    } else if target != Target::host() {
+        let mut cmd = Command::new(format!("qemu-{}", target.name()));
+        cmd.arg(&binary);
+        cmd
+    } else {
+        Command::new(&binary)
+    };
+    let status = cmd.args(args).status().map_err(|e| {
+        let runner = cmd.get_program().to_string_lossy();
+        let hint = if runner.starts_with("qemu-") { ". Install qemu-user or set DANGER_RUNNER." } else { "" };
+        format!("cannot run {runner}: {e}{hint}")
+    })?;
+    Ok(std::process::ExitCode::from(status.code().unwrap_or(1) as u8))
 }

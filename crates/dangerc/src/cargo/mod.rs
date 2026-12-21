@@ -7,7 +7,7 @@ mod host;
 mod json;
 mod metadata;
 mod native;
-pub use native::host_build;
+pub use native::dispatch;
 mod rewrite;
 mod scripts;
 mod tokens;
@@ -52,6 +52,8 @@ pub struct Request {
 pub struct CheckRequest {
     pub manifest: PathBuf,
     pub module: Option<String>,
+    pub model: Option<String>,
+    pub explore_rust: bool,
     pub spec: Option<String>,
     pub variants: Vec<String>,
     pub fine: bool,
@@ -113,6 +115,32 @@ pub fn dg_modules(package_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> 
     walk(&src, &src, &mut found)?;
     found.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
+}
+
+/// A .dg file can also be plain Rust (e.g. a port with shared sources).
+/// Only top-level Danger declarations switch check/test into model mode.
+pub fn model_modules(package_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut models = Vec::new();
+    for (name, path) in dg_modules(package_dir)? {
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let tokens = tokens::Tokens::lex(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut i = 0;
+        while i < tokens.len() {
+            if matches!(tokens.kind(i), Some(tokens::Kind::Open(_))) {
+                i = tokens.partner[i] + 1;
+                continue;
+            }
+            if matches!(tokens.spelling(i), "proc" | "process" | "model" | "expect" | "invariant" | "property" | "spec" | "monitor")
+                && matches!(tokens.kind(i + 1), Some(tokens::Kind::Ident | tokens::Kind::Open(b'{') | tokens::Kind::Punct(b'+')))
+                && (i == 0 || !matches!(tokens.spelling(i - 1), "fn" | "mod" | "struct" | "enum" | "union" | "type" | "trait" | "impl" | "use"))
+            {
+                models.push((name, path));
+                break;
+            }
+            i += 1;
+        }
+    }
+    Ok(models)
 }
 
 /// Rewrites a crate root so `main()` calls `crate::<module>::__dg_model_main()` instead of its
@@ -592,15 +620,17 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
 }
 
 /// `cargo build`, for the rustc back end: the baseline the others are compared with.
-fn with_cargo(graph: &Graph, request: &Request, work: &Path) -> Result<PathBuf, String> {
+/// The small subset of rustc-backed builds that request a specific output
+/// file or target CPU. Keep Cargo's artifact location and configuration.
+fn with_cargo(request: &Request) -> Result<Option<PathBuf>, String> {
+    let package_dir = request.manifest.parent().unwrap_or(Path::new("."));
+    if !dg_modules(package_dir)?.is_empty() {
+        metadata::ensure_shared_roots(&request.manifest)?;
+    }
     let mut command = Command::new("cargo");
-    command
-        .args(["build", "--message-format=json-render-diagnostics", "--offline", "--locked", "--manifest-path"])
-        .arg(&graph.manifest)
-        .arg("--config")
-        .arg(&graph.config)
-        .arg("--target-dir")
-        .arg(work.join("rustc"))
+    command.arg(if request.target_cpu.is_some() { "rustc" } else { "build" })
+        .args(["--message-format=json-render-diagnostics", "--manifest-path"])
+        .arg(&request.manifest)
         .args(request.selection.arguments())
         .stdout(Stdio::piped());
     if request.release {
@@ -612,33 +642,50 @@ fn with_cargo(graph: &Graph, request: &Request, work: &Path) -> Result<PathBuf, 
     if request.lib {
         command.arg("--lib");
     }
-    let mut child = command.spawn().map_err(|e| format!("cannot run cargo build: {e}"))?;
-    let stdout = child.stdout.take().ok_or("cargo build has no standard output")?;
-    let mut executable = None;
+    if let Some(cpu) = &request.target_cpu {
+        command.args(["--", "-C"]).arg(format!("target-cpu={cpu}"));
+    }
+    let mut child = command.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
+    let stdout = child.stdout.take().ok_or("cargo has no standard output")?;
+    let mut binaries = Vec::new();
     for line in BufReader::new(stdout).lines() {
-        let line = line.map_err(|e| format!("cannot read cargo build's output: {e}"))?;
+        let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
         if let Ok(message) = json::Json::parse(&line) {
-            if message.get("reason").str() == Some("compiler-artifact") && message.get("package_id").str() == Some(graph.root.as_str()) {
+            if message.get("reason").str() == Some("compiler-artifact") && message.get("target").get("kind").strings().iter().any(|kind| kind == "bin") {
                 if let Some(path) = message.get("executable").str() {
-                    executable = Some(PathBuf::from(path));
+                    binaries.push(PathBuf::from(path));
                 }
             }
         }
     }
-    let status = child.wait().map_err(|e| format!("cargo build failed: {e}"))?;
+    let status = child.wait().map_err(|e| format!("cargo failed: {e}"))?;
     if !status.success() {
-        return Err("cargo build failed".to_string());
+        return Err("Cargo could not compile the project. See the compiler diagnostics above.".into());
     }
     if request.lib {
-        return Ok(work.join("rustc"));
+        return Ok(None);
     }
-    executable.ok_or_else(|| "cargo build wrote no executable".to_string())
+    if binaries.len() > 1 {
+        return Err("Cargo produced multiple executables. Select one with --bin NAME.".into());
+    }
+    let binary = binaries.pop().ok_or("Cargo produced no executable. Select a binary with --bin NAME or build the library with --lib.")?;
+    let Some(output) = &request.output else { return Ok(Some(binary)); };
+    if let Some(dir) = output.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    if binary.canonicalize().ok() != output.canonicalize().ok() {
+        backend::copy_executable(&binary, output)?;
+    }
+    Ok(Some(output.clone()))
 }
 
 /// Builds the package, and returns the executable's path, or for `--lib`, `None`.
 pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
     // Fail before vendoring a workspace or running any build scripts.
-    let host = (request.backend != Backend::Rustc).then(backend::BuildHost::choose).transpose()?;
+    if request.backend == Backend::Rustc {
+        return with_cargo(request);
+    }
+    let host = backend::BuildHost::choose()?;
     let started = Instant::now();
     let package_dir = request.manifest.parent().map(Path::to_path_buf).unwrap_or_default();
     let work = package_dir.join("target").join("danger-cargo");
@@ -646,25 +693,6 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
     let root_pkg = graph.package(&graph.root)?;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
     eprintln!("danger: cargo vendor and metadata {:.1} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len());
-    let Some(host) = host else {
-        // Cargo passes explicit target paths straight to rustc. A package can
-        // opt into shared syntax with .dg roots and #[path] for its children.
-        // Keep guarding .rs roots against silently ignoring Danger modules.
-        let selected_bins = root_pkg.bins.iter().filter(|bin| {
-            !request.lib && request.bin.as_ref().is_none_or(|name| name == &bin.name)
-        });
-        let shared_roots = root_pkg.lib.iter().chain(selected_bins)
-            .all(|target| target.root.extension().is_some_and(|ext| ext == "dg"));
-        if has_dg && !shared_roots {
-            return Err(
-                "this Cargo package mixes Rust roots with Danger (.dg) modules; \
-                 build it with --backend llvm, --backend rattle-o3, or --backend rattle"
-                    .to_string(),
-            );
-        }
-        let built = with_cargo(&graph, request, &work)?;
-        return Ok((!request.lib).then_some(built));
-    };
     let (units, macros) = units(&graph, request)?;
     let started = Instant::now();
     let bin_name = if request.lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
@@ -706,19 +734,20 @@ fn shell_quote(word: &str) -> String {
 
 /// Model-checks one `.dg` module inside a Cargo package on the build host.
 pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
-    let host = backend::BuildHost::choose()?;
     let started = Instant::now();
     let package_dir = request.manifest.parent().map(Path::to_path_buf).unwrap_or_default();
-    let work = package_dir.join("target").join("danger-cargo");
-    let graph = Graph::load(&request.manifest, &work, &request.selection)?;
-    let root_pkg = graph.package(&graph.root)?;
-    let modules = dg_modules(&root_pkg.dir)?;
-    if modules.is_empty() {
-        return Err(format!(
-            "{} has no .dg modules under src/. Port a module to .dg (e.g., src/scheduler.dg) and declare `mod scheduler;` in your Rust crate to check it.",
-            root_pkg.name
-        ));
+    let modules = model_modules(&package_dir)?;
+    let rust = modules.is_empty();
+    if rust && (request.module.is_some() || request.model.is_some() || request.spec.is_some() || !request.variants.is_empty()) {
+        return Err(format!("{} contains no .dg models under src/. Pass a .dg file or select a package with -p NAME.", request.manifest.display()));
     }
+    if rust && !request.explore_rust {
+        return Err("no .dg models found. Add --explorer mir to explore a Rust binary, or --cargo for a Rust type check.".into());
+    }
+    if rust && request.lib {
+        return Err("the MIR explorer needs an entry point. Select an executable with --bin NAME.".into());
+    }
+    let root_name = request.manifest.display();
     let chosen_module = match &request.module {
         Some(wanted) => {
             let normalized = wanted.trim().trim_start_matches("crate::").trim_end_matches(".dg").replace('/', "::");
@@ -728,23 +757,45 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
                 let listed: Vec<&str> = modules.iter().map(|(n, _)| if n.is_empty() { "<root>" } else { n.as_str() }).collect();
                 return Err(format!(
                     "{} has no .dg module `{wanted}`; found: {}",
-                    root_pkg.name,
+                    root_name,
                     listed.join(", ")
                 ));
             }
         }
+        None if rust => String::new(),
         None if modules.len() == 1 => modules[0].0.clone(),
         None => {
             let listed: Vec<&str> = modules.iter().map(|(n, _)| if n.is_empty() { "<root>" } else { n.as_str() }).collect();
             return Err(format!(
                 "{} has several .dg modules ({}); pick one with `--module NAME`, or run `danger test {}` to check all of them",
-                root_pkg.name,
+                root_name,
                 listed.join(", "),
                 request.manifest.display()
             ));
         }
     };
 
+    let mut variants = request.variants.clone();
+    if !rust && (!variants.is_empty() || request.model.is_some() || request.spec.is_some()) {
+        let (_, path) = modules.iter().find(|(name, _)| name == &chosen_module).ok_or("missing model file")?;
+        let source = crate::Source::load(path)?;
+        source.known_variants(&variants)?;
+        if let Some(model) = &request.model {
+            if !source.program.models.iter().any(|m| m.name.as_ref() == Some(model)) {
+                return Err(format!("{}: no `model {model}`", path.display()));
+            }
+            variants.push(model.clone());
+        }
+        if let Some(spec) = &request.spec {
+            if !source.program.specs.iter().any(|s| s.name == *spec) {
+                return Err(format!("{}: no `spec {spec}`", path.display()));
+            }
+        }
+    }
+    let host = backend::BuildHost::choose()?;
+    let work = package_dir.join("target").join("danger-cargo");
+    let graph = Graph::load(&request.manifest, &work, &request.selection)?;
+    let root_pkg = graph.package(&graph.root)?;
     // Pick which target owns the module: explicit --lib/--bin, or prefer the target whose root
     // mentions the top-level module segment, falling back to lib if present else the sole bin.
     let top_segment = chosen_module.split("::").next().unwrap_or("");
@@ -756,7 +807,9 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
             .ok()
             .is_some_and(|text| text.contains(&format!("mod {top_segment};")) || text.contains(&format!("mod {top_segment} ")))
     };
-    let (use_lib, use_bin) = if request.lib {
+    let (use_lib, use_bin) = if rust {
+        (false, request.bin.clone())
+    } else if request.lib {
         (true, None)
     } else if let Some(bin) = &request.bin {
         (false, Some(bin.clone()))
@@ -790,7 +843,7 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
     };
     let (units, macros) = units(&graph, &dummy_build)?;
     let bin_name = if use_lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
-    let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), false, true)?;
+    let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), false, !rust)?;
     let crates = host::build(&graph, &outputs, &work, &macros)?;
     let prepared = prepare(
         &graph,
@@ -799,7 +852,7 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
         &units,
         &outputs,
         &crates,
-        Some((chosen_module.as_str(), &request.variants, request.spec.as_deref())),
+        (!rust).then_some((chosen_module.as_str(), variants.as_slice(), request.spec.as_deref())),
     )?;
     if request.stream {
         let label = if chosen_module.is_empty() { root_pkg.name.as_str() } else { chosen_module.as_str() };
@@ -823,6 +876,7 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
         return Err(format!("tar could not pack {}", prepared.dir.display()));
     }
     let bytes = std::fs::read(&archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
+    let rust_flag = if rust { " --rust" } else { "" };
     let fine_flag = if request.fine { " --fine" } else { "" };
     let extra_args: String = request.passthrough.iter().map(|a| format!(" {}", shell_quote(a))).collect();
     let program = &prepared.program;
@@ -832,7 +886,7 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
          base64 -d > \"$dir/crates.tar.gz\" <<'{END_OF_TEXT}'\n{}{END_OF_TEXT}\n\
          tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
          cat > \"$dir/cargo-check.sh\" <<'{END_OF_TEXT}'\n{CHECK_SCRIPT}{END_OF_TEXT}\n\
-         bash \"$dir/cargo-check.sh\"{fine_flag} \"$dir\" --{extra_args}\n",
+         bash \"$dir/cargo-check.sh\"{rust_flag}{fine_flag} \"$dir\" --{extra_args}\n",
         base64(&bytes)
     );
     let output = host.run(script, if request.stream { backend::Capture::Stream } else { backend::Capture::Both })?;

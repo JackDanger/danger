@@ -1,0 +1,107 @@
+//! User-facing commands that do not need to compile an input project.
+mod doctor;
+pub(crate) mod examples;
+mod help;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+pub(crate) fn project() -> Result<Option<PathBuf>, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read current directory: {e}"))?;
+    for folder in cwd.ancestors() {
+        if let Some(manifest) = crate::cargo::manifest_of(folder) {
+            return Ok(Some(manifest));
+        }
+        if folder.join("src/main.rt").is_file() {
+            return Ok(Some(folder.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn unknown(name: &str) -> String {
+    let mut suggestion = None;
+    for candidate in [
+        "build", "run", "test", "check", "demo", "emit", "doctor", "example", "help", "version",
+        "backends",
+    ] {
+        // Accept a single missing, added or changed character or a transposition.
+        if !name.is_ascii() || name.len().abs_diff(candidate.len()) > 1 {
+            continue;
+        }
+        let common = name
+            .bytes()
+            .zip(candidate.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let a = &name[common..];
+        let b = &candidate[common..];
+        let tail = |s: &str| s.get(1..).unwrap_or("").to_owned();
+        if tail(a) == b
+            || tail(b) == a
+            || tail(a) == tail(b)
+            || (a.len() >= 2
+                && b.len() >= 2
+                && a.as_bytes()[0] == b.as_bytes()[1]
+                && a.as_bytes()[1] == b.as_bytes()[0]
+                && a[2..] == b[2..])
+        {
+            suggestion = Some(candidate);
+            break;
+        }
+    }
+    match suggestion {
+        Some("backends") => format!("unknown command `{name}`. Try `danger help backends`."),
+        Some(cmd) => format!("unknown command `{name}`. Did you mean `danger {cmd}`?"),
+        None => format!("unknown command `{name}`. Run `danger --help` to list commands."),
+    }
+}
+
+pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
+    let Some((command, options)) = args.split_first() else {
+        println!("{}\n\n  danger demo      See a lost update and its failing schedule\n  danger doctor    Inspect your toolchain\n  danger --help    List commands",crate::version());
+        return Ok(Some(ExitCode::SUCCESS));
+    };
+    let command = command.to_str().ok_or("expected a UTF-8 command name")?;
+    let page = if command == "help" {
+        if options.len() > 1 {
+            return Err("usage: danger help [COMMAND]".into());
+        }
+        Some(options.first().and_then(|v| v.to_str()).unwrap_or(""))
+    } else if matches!(command, "-h" | "--help") {
+        Some("")
+    } else if options
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "-h" || a == "--help")
+    {
+        Some(command)
+    } else {
+        None
+    };
+    if let Some(name) = page {
+        let text = help::page(name).ok_or_else(|| unknown(name))?;
+        if name.is_empty() {
+            println!("{}\n", crate::version())
+        }
+        println!("{text}");
+        return Ok(Some(ExitCode::SUCCESS));
+    }
+    match command {
+        "-V" | "--version" | "version" => println!("{}", crate::version()),
+        "doctor" => return doctor::run(options).map(Some),
+        "example" => examples::run(options)?,
+        "demo" => match options {
+            [] => return crate::demo::run(false).map(Some),
+            [option] if option == "--trace" => return crate::demo::run(true).map(Some),
+            [option] if option == "--source" => examples::run(&["counter".into()])?,
+            _ => return Err("usage: danger demo [--trace | --source]".into()),
+        },
+        "check" | "test" | "build" | "run" | "emit" => return Ok(None),
+        _ => return Err(unknown(command)),
+    }
+    Ok(Some(ExitCode::SUCCESS))
+}
+
+mod validate;
+pub(crate) use validate::options;

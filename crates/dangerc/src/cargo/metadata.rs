@@ -91,6 +91,50 @@ fn run(command: &mut Command, what: &str) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|_| format!("{what} printed text that is not UTF-8"))
 }
 
+/// Read workspace paths without resolving the graph or vendoring dependencies.
+fn workspace(manifest: &Path) -> Result<Json, String> {
+    let text = run(
+        Command::new("cargo")
+            .args(["metadata", "--format-version=1", "--no-deps", "--manifest-path"])
+            .arg(manifest),
+        "cargo metadata",
+    )?;
+    Json::parse(&text)
+}
+
+pub(super) fn member_manifest(manifest: &Path, name: &str) -> Result<PathBuf, String> {
+    let metadata = workspace(manifest)?;
+    let mut members = Vec::new();
+    for package in metadata.get("packages").array() {
+        let member = package.get("name").text();
+        if member == name {
+            return Ok(PathBuf::from(package.get("manifest_path").text()));
+        }
+        members.push(member);
+    }
+    members.sort_unstable();
+    Err(format!("no workspace package named `{name}`. Available packages: {}", members.join(", ")))
+}
+
+/// Cargo accepts Rust-compatible .dg roots when they are explicit in
+/// Cargo.toml. A Rust root could silently ignore a sibling Danger module.
+pub(super) fn ensure_shared_roots(manifest: &Path) -> Result<(), String> {
+    let path = manifest.canonicalize().map_err(|e| format!("cannot find {}: {e}", manifest.display()))?;
+    let metadata = workspace(&path)?;
+    for package in metadata.get("packages").array() {
+        if Path::new(package.get("manifest_path").text()) != path { continue; }
+        for target in package.get("targets").array() {
+            let kinds = target.get("kind").strings();
+            if kinds.iter().any(|k| matches!(k.as_str(), "lib" | "bin" | "rlib" | "cdylib" | "staticlib" | "dylib" | "proc-macro"))
+                && !target.get("src_path").text().ends_with(".dg")
+            {
+                return Err("this package mixes Rust roots with Danger (.dg) modules. Use --backend llvm, --backend rattle-o3 or --backend rattle. Use --cargo to build only what Cargo sees.".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Graph {
     /// Vendors the manifest's dependencies into `work/vendor` and reads the graph. With no
     /// `Cargo.lock`, Cargo resolves one first, as `cargo build` would.

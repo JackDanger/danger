@@ -1,6 +1,6 @@
 //! A guided view of the bundled counter. Only the presentation is specific
 //! to this example. Both verdicts come from the regular model checker.
-use super::{verdict_of, Command, ExitCode, Home, Source, Verdict};
+use super::{verdict_of, Command, ExitCode, Source, Verdict};
 use crate::ast::{Stmt, StmtKind};
 use std::io::IsTerminal;
 
@@ -38,11 +38,7 @@ fn excerpt(text: &str, stmts: &[Stmt], accent: &str, reset: &str) {
 }
 
 pub fn run(full: bool) -> Result<ExitCode, String> {
-    let root = Home::find()?.root;
-    let mut file = root.join("examples/counter.dg");
-    if !file.is_file() {
-        file = root.join("bench/agent/counter/counter.dg");
-    }
+    let file = crate::cli::examples::find("counter")?;
     let mut source = Source::load(&file)?;
     source.show_timings = false;
     let color = std::io::stdout().is_terminal()

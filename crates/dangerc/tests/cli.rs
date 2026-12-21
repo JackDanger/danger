@@ -1,0 +1,356 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn cli() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_danger"));
+    for k in [
+        "DANGER_HOME",
+        "DANGER_TOOLCHAIN",
+        "DANGER_BUILD_HOST",
+        "RATTLE",
+        "RATTLE_SOURCES",
+        "DANGER_FORK_ROOT",
+    ] {
+        c.env_remove(k);
+    }
+    c
+}
+struct Project(PathBuf);
+impl Project {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("danger-cli-{label}-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn file(&self, name: &str, contents: &str) {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    fn cmd(&self) -> Command {
+        let mut c = cli();
+        c.current_dir(&self.0)
+            .env("CARGO_TARGET_DIR", self.0.join("target"))
+            .env("DANGER_TARGET_DIR", self.0.join("cache"))
+            .env("CARGO_NET_OFFLINE", "true");
+        c
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd().args(args).output().unwrap()
+    }
+}
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn stdout(out: Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+fn error(out: Output) -> String {
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    String::from_utf8(out.stderr).unwrap()
+}
+#[test]
+fn every_help_page_works_without_a_project_or_toolchain() {
+    let p = Project::new("help");
+    for command in [
+        "run", "check", "test", "emit", "build", "demo", "example", "doctor",
+    ] {
+        let help = stdout(
+            p.cmd()
+                .env("PATH", "")
+                .env("DANGER_HOME", "missing")
+                .args(["help", command])
+                .output()
+                .unwrap(),
+        );
+        assert!(help.contains(&format!("Usage: danger {command}")), "{help}");
+        assert_eq!(help, stdout(p.run(&[command, "-h"])));
+        assert_eq!(help, stdout(p.run(&[command, "--help"])));
+    }
+    let msg = error(p.run(&["buidl"]));
+    assert!(msg.contains("danger build") && msg.lines().count() < 3);
+    assert!(stdout(p.run(&["help", "backends"])).contains("RATTLE_SOURCES"));
+    assert!(!p.0.join("target").exists());
+}
+
+#[test]
+fn doctor_explains_optional_tools_and_does_not_connect_or_echo_commands() {
+    let p = Project::new("doctor");
+    let out = stdout(
+        p.cmd()
+            .env("DANGER_BUILD_HOST", "echo private-token; exit 1")
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        out.contains("\"ok\":true")
+            && out.contains("DANGER_BUILD_HOST")
+            && !out.contains("private-token"),
+        "{out}"
+    );
+    let out = p
+        .cmd()
+        .env("DANGER_TOOLCHAIN", "missing")
+        .args(["doctor", "--backend", "llvm", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("\"ok\":false"));
+    let out = p.cmd().env("PATH", "").arg("doctor").output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("rustup.rs"));
+    assert!(!p.0.join("cache").exists());
+}
+
+#[test]
+fn examples_are_the_actual_demo_source_and_never_clobber_files() {
+    let p = Project::new("example");
+    let listing = stdout(p.run(&["example"]));
+    assert!(listing.contains("peterson") && listing.contains("counter"));
+    let source = stdout(p.run(&["demo", "--source"]));
+    assert_eq!(
+        source,
+        include_str!("../../../bench/agent/counter/counter.dg")
+    );
+    assert_eq!(source, stdout(p.run(&["example", "counter.dg"])));
+    let path = stdout(p.run(&["example", "counter", "--path"]));
+    assert_eq!(fs::read_to_string(Path::new(path.trim())).unwrap(), source);
+    let save = ["example", "counter", "-o", "my model.dg"];
+    stdout(p.run(&save));
+    assert_eq!(fs::read_to_string(p.0.join("my model.dg")).unwrap(), source);
+    p.file("my model.dg", "keep");
+    assert!(error(p.run(&save)).contains("already exists"));
+    assert_eq!(fs::read_to_string(p.0.join("my model.dg")).unwrap(), "keep");
+    assert!(error(p.run(&["example", "../Cargo.toml"])).contains("unknown example"));
+}
+
+const APP: &str = "[package]\nname='tiny-app'\nversion='0.1.0'\nedition='2021'\n";
+const RUST: &str = r#"
+fn main() { println!("{}", std::env::args().skip(1).collect::<Vec<_>>().join("|")); }
+#[test] fn small_test() { assert_eq!(1+1,2); }
+#[test] fn other_case() {}
+"#;
+
+#[test]
+fn rust_commands_preserve_cargo_flags_filters_arguments_and_paths() {
+    let p = Project::new("cargo");
+    p.file("Cargo.toml", "[workspace]\nmembers=['app']\nresolver='2'\n");
+    p.file("app/Cargo.toml", APP);
+    p.file("app/src/main.rs", RUST);
+    stdout(p.run(&["check", "--workspace", "--offline", "--all-targets"]));
+    let run = stdout(p.run(&[
+        "run",
+        "--backend=rustc",
+        "-q",
+        "-p",
+        "tiny-app",
+        "--",
+        "--help",
+        "--backend",
+        "rattle",
+    ]));
+    assert_eq!(run.trim(), "--help|--backend|rattle");
+    let test = stdout(p.run(&[
+        "test",
+        "--manifest-path",
+        "app/Cargo.toml",
+        "small_test",
+        "--",
+        "--nocapture",
+    ]));
+    assert!(
+        test.contains("small_test") && !test.contains("other_case"),
+        "{test}"
+    );
+    let test = stdout(p.run(&["test", "--quiet", "app", "--", "--list"]));
+    assert!(
+        test.contains("small_test") && test.contains("other_case"),
+        "{test}"
+    );
+    let tool = format!("bin/renamed{}", std::env::consts::EXE_SUFFIX);
+    let file = stdout(p.run(&["build", "--package=tiny-app", "--output", &tool]));
+    assert!(p.0.join(file.trim()).is_file());
+    assert!(p.0.join(&tool).is_file());
+    let missing = error(p.run(&["build", "--backend=llvm", "-p", "tiny-a"]));
+    assert!(missing.contains("tiny-app"), "{missing}");
+    let direct = stdout(p.run(&["run", "app", "--target-cpu=native", "--", "--help"]));
+    assert_eq!(direct.trim(), "--help");
+    assert!(!p.0.join("app/target/danger-cargo").exists());
+    assert!(!p.0.join("cache").exists());
+}
+
+#[test]
+fn rust_files_work_standalone_and_diagnostics_keep_the_source_name() {
+    let p = Project::new("standalone");
+    p.file("1 small.rs", RUST);
+    let checked = p.run(&["check", "--edition=2024", "1 small.rs"]);
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("Type check passed"));
+    stdout(checked);
+    let name = format!("my-app{}", std::env::consts::EXE_SUFFIX);
+    let run = stdout(p.run(&[
+        "run",
+        "--edition",
+        "2021",
+        "-o",
+        &name,
+        "1 small.rs",
+        "--",
+        "--help",
+        "two words",
+    ]));
+    assert_eq!(run.trim(), "--help|two words");
+    let tests = stdout(p.run(&["test", "1 small.rs", "--", "small_test", "--exact"]));
+    assert!(
+        tests.contains("1 passed") && tests.contains("1 filtered out"),
+        "{tests}"
+    );
+    p.file("lib.rs", "pub fn f() -> u32 { 12 }");
+    stdout(p.run(&["check", "--lib", "lib.rs"]));
+    p.file("broken.rs", "fn main() { let n: usize = true; }");
+    let err = error(p.run(&["check", "broken.rs"]));
+    assert!(
+        err.contains("broken.rs") && err.contains("mismatched types"),
+        "{err}"
+    );
+    let usage = error(p.run(&["check", "1 small.rs", "--fine"]));
+    assert!(usage.contains("--explorer mir"), "{usage}");
+    let raw = error(p.run(&["check", "--explorer=mir", "1 small.rs"]));
+    assert!(raw.contains("Rattle") && raw.contains("doctor"), "{raw}");
+    assert!(!p.0.join("Cargo.toml").exists());
+}
+
+#[test]
+fn discovers_the_nearest_rattle_project_even_inside_a_rust_workspace() {
+    let p = Project::new("rattle");
+    p.file("Cargo.toml", "[workspace]\nmembers=[]\n");
+    p.file("rattle/src/main.rt", "fn main() {}");
+    for cmd in ["build", "run", "check"] {
+        let err = error(
+            p.cmd()
+                .current_dir(p.0.join("rattle/src"))
+                .arg(cmd)
+                .output()
+                .unwrap(),
+        );
+        assert!(err.contains("Rattle") && err.contains("doctor"), "{err}");
+    }
+    assert!(error(p.run(&["test", "rattle"])).contains("danger check"));
+    assert!(!p.0.join("Cargo.lock").exists());
+}
+
+#[test]
+fn distinguishes_models_from_rust_compatible_dg_and_handles_missing_modules() {
+    let p = Project::new("mixed");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file(
+        "src/data.dg",
+        r#"// expect [racy] => pass;
+pub fn model() { let _ = "proc worker {"; }
+struct Foo { spec: bool }
+"#,
+    );
+    stdout(p.run(&["check"]));
+    stdout(p.run(&["test", "small_test"]));
+    p.file(
+        "src/model.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    let err = error(p.run(&["check", "--variant", "typo"]));
+    assert!(err.contains("typo") && err.contains("racy"), "{err}");
+    let err = error(p.run(&["test", "--module=absent"]));
+    assert!(err.contains("model") && !err.contains("data"), "{err}");
+    let err = error(p.run(&["check", "--module", "model"]));
+    assert!(err.contains("Rattle") && err.contains("doctor"), "{err}");
+    stdout(p.run(&["check", "--cargo"]));
+    stdout(p.run(&["test", "--cargo", "--", "--list"]));
+    assert!(!p.0.join("target/danger-cargo").exists());
+}
+
+#[test]
+fn reject_contradictory_or_ignored_options_before_compiling() {
+    let p = Project::new("errors");
+    p.file(
+        "input.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    for (args, hint) in [
+        (
+            vec!["build", "input.dg", "--output", "input.dg"],
+            "overwrite",
+        ),
+        (
+            vec!["build", "input.dg", "--unproved", "--verdict"],
+            "either",
+        ),
+        (vec!["test", "input.dg", "--variant=racy"], "danger check"),
+        (vec!["check", "input.dg", "--backend", "llvm"], "--explorer"),
+        (vec!["check", "input.dg", "--max-states=0"], "positive"),
+        (vec!["check", "input.dg", "--max-states", "-5"], "positive"),
+        (vec!["check", "input.dg", "--module=x"], "Cargo.toml"),
+        (vec!["build", "input.dg", "--quick"], "danger test"),
+        (
+            vec![
+                "build",
+                "input.dg",
+                "--backend",
+                "llvm",
+                "--backend",
+                "rattle",
+            ],
+            "once",
+        ),
+        (vec!["build", "input.dg", "--bin", "oops"], "Cargo.toml"),
+        (vec!["build", "input.dg", "--no-liveness"], "model checking"),
+    ] {
+        let err = error(p.run(&args));
+        assert!(err.contains(hint), "{args:?}: {err}");
+    }
+    assert_eq!(
+        fs::read_to_string(p.0.join("input.dg")).unwrap(),
+        include_str!("../../../bench/agent/counter/counter.dg")
+    );
+    assert!(!p.0.join("cache").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_cargo_preserves_non_utf8_and_the_double_dash_boundary() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("bytes");
+    p.file("Cargo.toml", APP);
+    p.file("cargo", "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 19\n");
+    fs::set_permissions(p.0.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let bytes = std::ffi::OsStr::from_bytes(b"a\xffb");
+    let result = p
+        .cmd()
+        .env("PATH", &p.0)
+        .args(["run", "--backend=rustc", "--target-dir"])
+        .arg(bytes)
+        .args(["--", "--backend", "llvm", "--help"])
+        .arg(bytes)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(19));
+    assert_eq!(
+        result.stdout,
+        b"run\n--target-dir\na\xffb\n--\n--backend\nllvm\n--help\na\xffb\n"
+    );
+}

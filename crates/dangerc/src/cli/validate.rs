@@ -1,0 +1,96 @@
+use crate::{Backend, Explorer, Invocation};
+
+/// Validate all Danger-only options before generating files or connecting to
+/// a compiler. An ignored proof or exploration option could mislead a caller.
+pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), String> {
+    let cmd = inv.command.as_str();
+    let compile = matches!(cmd, "build" | "run");
+    let checking = matches!(cmd, "check" | "test");
+    let local_rust =
+        rust && inv.explorer.is_none() && inv.backend.unwrap_or(Backend::Rustc) == Backend::Rustc;
+    if inv.explorer.is_some() && !checking {
+        return Err("--explorer applies only to `danger check` and `danger test`".into());
+    }
+    if inv.backend.is_some() && !compile {
+        return Err("--backend selects a compiler for build or run. Use --explorer mir to explore schedules.".into());
+    }
+    if inv.quick && cmd != "test" {
+        return Err("--quick skips slow expectations in `danger test`".into());
+    }
+    if inv.fine && !checking {
+        return Err("--fine applies only to check and test".into());
+    }
+    if inv.edition.is_some() && !local_rust {
+        return Err("--edition is for standalone .rs files with rustc. Cargo uses the edition in Cargo.toml.".into());
+    }
+    if inv.output.is_some() && !compile {
+        return Err("--output applies only to build and run".into());
+    }
+    if (inv.target.is_some() || inv.verdict.is_some() || inv.trust_deps || inv.target_cpu.is_some())
+        && !compile
+    {
+        return Err("target and proof options apply only to build and run".into());
+    }
+    if inv.release && !(compile || local_rust) {
+        return Err("--release applies to builds and Rust tests or type checks".into());
+    }
+    if inv.trust_deps && !cargo {
+        return Err("--trust-deps applies only to Cargo packages".into());
+    }
+    if inv.lib && (inv.bin.is_some() || cmd == "run" || inv.output.is_some()) {
+        return Err("--lib cannot be combined with --bin, run or --output".into());
+    }
+    if inv.lib && !(cargo || (local_rust && cmd == "check")) {
+        return Err("--lib applies to Cargo projects and standalone Rust type checks".into());
+    }
+    if !cargo
+        && (inv.bin.is_some()
+            || inv.module.is_some()
+            || !inv.selection.features.is_empty()
+            || inv.selection.no_default_features)
+    {
+        return Err("--bin, --module and Cargo feature options need a Cargo.toml".into());
+    }
+    if inv.module.is_some() && !checking {
+        return Err("--module selects a model for check or test".into());
+    }
+    if inv.spec.is_some() && cmd != "check" {
+        return Err("--spec selects a specification for `danger check`".into());
+    }
+    if inv.model.is_some() && !matches!(cmd, "check" | "emit") {
+        return Err("--model selects model parameters for check or emit".into());
+    }
+    if !inv.variants.is_empty() && matches!(cmd, "test" | "emit") {
+        return Err("use `danger check --variant NAME` for one variant. `danger test` reads variants from expect lines.".into());
+    }
+    if matches!(cmd, "build" | "emit") && !inv.passthrough.is_empty() {
+        return Err("arguments after -- are for run, test or check".into());
+    }
+    if rust && cmd == "test" && (inv.explorer.is_some() || inv.quick || inv.fine) {
+        return Err("standalone .rs tests use rustc --test. Use `danger check FILE.rs --explorer mir` for schedules.".into());
+    }
+    if local_rust && cmd == "check" && (inv.fine || !inv.passthrough.is_empty()) {
+        return Err("a Rust type check does not explore schedules. Add --explorer mir to explore this program.".into());
+    }
+    if inv.target_cpu.is_some() && matches!(inv.backend, Some(Backend::Rattle | Backend::RattleO3))
+    {
+        return Err("--target-cpu requires --backend rustc or --backend llvm".into());
+    }
+    if inv.verdict == Some(false)
+        && (inv.backend == Some(Backend::Rustc)
+            || (inv.backend.is_none()
+                && (rust || cargo || inv.file.extension().is_some_and(|e| e == "dg"))))
+    {
+        return Err(
+            "rustc builds do not request proofs. Omit --unproved or choose a Rattle backend."
+                .into(),
+        );
+    }
+    if inv.explorer == Some(Explorer::Prototype) && cmd == "test" && inv.fine {
+        return Err(
+            "local tests already run both atomicity modes. Omit --fine or use --explorer mir."
+                .into(),
+        );
+    }
+    Ok(())
+}

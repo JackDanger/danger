@@ -45,6 +45,37 @@ pub(crate) fn executable(file: &Path) -> bool {
 }
 
 impl BuildHost {
+    pub(crate) fn description(&self, backend: Option<super::Backend>) -> Result<String, String> {
+        let lookup = |key: &str| {
+            self.environment
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, path)| path.clone())
+                .or_else(|| configured(key))
+        };
+        let Some(path) = self
+            .environment
+            .iter()
+            .find(|(key, _)| *key == "RATTLE")
+            .map(|(_, path)| path)
+        else {
+            return Ok("DANGER_BUILD_HOST is set (remote tools not probed).".into());
+        };
+        if backend == Some(super::Backend::Llvm) {
+            let ml = lookup("MIR_LLVM")
+                .or_else(|| configured("DANGER_FORK_ROOT").map(|p| p.join("mir-llvm")));
+            if !ml.is_some_and(|p| {
+                executable(&p.join("target/release/mir-llvm")) && executable(&p.join("compile.sh"))
+            }) {
+                return Err(
+                    "LLVM needs a built mir-llvm. Set MIR_LLVM to the tools/mir-llvm directory."
+                        .into(),
+                );
+            }
+        }
+        Ok(path.display().to_string())
+    }
+
     pub(crate) fn choose() -> Result<Self, String> {
         if let Ok(shell) = env::var("DANGER_BUILD_HOST") {
             if !shell.trim().is_empty() {

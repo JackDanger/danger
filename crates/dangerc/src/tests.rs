@@ -825,11 +825,10 @@ fn check_accepts_rattle_files_and_crate_dirs_and_validates_options() {
     let err = crate::drive_direct_source(&inv_rt_model, direct_rt).unwrap_err();
     assert!(err.contains("--model and --spec apply only to .dg files"), "got: {err}");
 
-    // Standalone .rs file is rejected by `danger check`.
-    let err_rs = crate::parse_args_from(["check", &standalone_rs.display().to_string()].into_iter().map(String::from))
-        .err()
-        .unwrap();
-    assert!(err_rs.contains("a .rt file"), "got: {err_rs}");
+    // Standalone files type-check with rustc unless explicitly explored.
+    let inv = crate::parse_args_from(["check", &standalone_rs.display().to_string()].into_iter().map(String::from)).unwrap();
+    assert_eq!(inv.explorer, None);
+    assert!(!crate::direct_source_of(&inv.file).unwrap().is_rattle);
 
     // .rt file is rejected by `danger test`.
     let err_test_rt = crate::parse_args_from(["test", &main_rt.display().to_string()].into_iter().map(String::from))
