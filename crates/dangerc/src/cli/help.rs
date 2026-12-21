@@ -16,6 +16,7 @@ Work on a project
   check      Type-check Rust or explore a concurrent model
   test       Run Rust tests or compare model results with expect lines
   emit       Write the Rust generated from a .dg model
+  completions  Generate tab completion for your shell
 
 Try it
   danger demo
@@ -212,6 +213,18 @@ pub(super) fn page(name: &str) -> Option<&'static str> {
         "example" => "Browse bundled Danger models or save one to edit.\n\nUsage: danger example [NAME] [--path | -o FILE]\n\n  danger example                       List models\n  danger example counter               Print the source\n  danger example counter --path        Print the installed source path\n  danger example counter -o count.dg   Create a new file without overwriting\n  danger test count.dg                 Check all its expectations",
         "doctor" => "Inspect the current project and toolchain.\n\nUsage: danger doctor [--backend NAME] [--probe] [--json]\n\nChecks Rust tools and the checker runtime by default. Rattle is optional.\nUse --backend to require a specific backend. By default this checks\nlocal configuration only. Add --probe to contact the Rattle host and\ncheck the compiler, libraries and optional tools without sending source.",
         "emit" => "Write the native Rust program and its model checker.\n\nUsage: danger emit FILE.dg [--model NAME]\n\nPrints the generated crate directory. The native program is NAME.rs and\nthe checker is src/check.rs. DANGER_TARGET_DIR selects the cache root.\n\n  danger emit counter.dg",
+        "completions" => r#"Print a shell completion script. This command leaves your profile unchanged.
+
+Usage: danger completions <bash|zsh|fish|powershell>
+
+Enable for the current shell
+  Bash          source <(danger completions bash)
+  Zsh           autoload -Uz compinit && compinit
+                source <(danger completions zsh)
+  Fish          danger completions fish | source
+  PowerShell    danger completions powershell | Out-String | Invoke-Expression
+
+Homebrew installs Bash, Zsh and Fish completions with the formula."#,
         "version" => "Usage: danger --version\n\nPrint the installed release and platform.",
         _ => return None,
     })

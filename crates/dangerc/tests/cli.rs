@@ -66,7 +66,15 @@ fn error(out: Output) -> String {
 fn every_help_page_works_without_a_project_or_toolchain() {
     let p = Project::new("help");
     for command in [
-        "run", "check", "test", "emit", "build", "demo", "example", "doctor",
+        "run",
+        "check",
+        "test",
+        "emit",
+        "build",
+        "demo",
+        "example",
+        "doctor",
+        "completions",
     ] {
         let help = stdout(
             p.cmd()
@@ -720,4 +728,35 @@ fn self_contained_cargo_models_can_be_checked_without_rattle_or_a_crate_build() 
         error(local(&["test", "--explorer=local", "--features=abc"])).contains("Cargo targets")
     );
     assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("cache/danger-cargo").exists());
+}
+
+#[test]
+fn completions_are_static_and_cover_each_backend_and_explorer() {
+    let p = Project::new("shell");
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let script = stdout(
+            p.cmd()
+                .env("PATH", "")
+                .args(["completions", shell])
+                .output()
+                .unwrap(),
+        );
+        for word in [
+            "doctor",
+            "example",
+            "counter",
+            "rattle-o3",
+            "llvm",
+            "local",
+            "mir",
+            "backend",
+            "max-states",
+        ] {
+            assert!(script.contains(word), "{shell} missing {word}");
+        }
+        for marker in ["@COMMANDS@", "@FLAGS@", "@VALUES@", "@ARGS@"] {
+            assert!(!script.contains(marker));
+        }
+    }
+    assert!(error(p.run(&["completions", "nope"])).contains("bash"));
 }

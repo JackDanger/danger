@@ -9,6 +9,17 @@ cd "$work"
 unset DANGER_HOME DANGER_BUILD_HOST RATTLE RATTLE_SOURCES DANGER_TOOLCHAIN
 export CARGO_NET_OFFLINE=true DANGER_TARGET_DIR="$work/cache" CARGO_TARGET_DIR="$work/target"
 "$cli" --version
+"$cli" completions bash > "$work/danger.bash"
+bash -n "$work/danger.bash"
+(
+    source "$work/danger.bash"
+    COMP_WORDS=(danger build --backend ra)
+    COMP_CWORD=3
+    _danger
+    [[ "${COMPREPLY[*]}" == 'rattle rattle-o3' ]]
+)
+if command -v zsh >/dev/null; then "$cli" completions zsh | zsh -n; fi
+if command -v fish >/dev/null; then "$cli" completions fish | fish --no-execute; fi
 "$cli" build --help | grep -F "Usage: danger build"
 "$cli" doctor --json | grep -F '"ok":true'
 "$cli" demo --source > counter-source

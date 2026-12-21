@@ -35,9 +35,13 @@ def formula(tag, manifest):
   def install
     bin.install "bin/danger"
     lib.install "lib/danger"
+    generate_completions_from_executable(bin/"danger", "completions")
   end
 
   test do
+    assert_path_exists bash_completion/"danger"
+    assert_path_exists zsh_completion/"_danger"
+    assert_path_exists fish_completion/"danger.fish"
     assert_match version.to_s, shell_output("#{bin}/danger --version")
     assert_match "Usage: danger build", shell_output("#{bin}/danger build --help")
     assert_match "nothing_lost", shell_output("#{bin}/danger demo --source")

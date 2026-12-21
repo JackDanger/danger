@@ -1,4 +1,5 @@
 //! User-facing commands that do not need to compile an input project.
+mod completions;
 mod doctor;
 pub(crate) mod examples;
 mod help;
@@ -21,10 +22,7 @@ pub(crate) fn project() -> Result<Option<PathBuf>, String> {
 
 pub(crate) fn unknown(name: &str) -> String {
     let mut suggestion = None;
-    for candidate in [
-        "build", "run", "test", "check", "demo", "emit", "doctor", "example", "help", "version",
-        "backends",
-    ] {
+    for candidate in completions::COMMANDS.iter().copied().chain(["backends"]) {
         // Accept a single missing, added or changed character or a transposition.
         if !name.is_ascii() || name.len().abs_diff(candidate.len()) > 1 {
             continue;
@@ -108,6 +106,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
     }
     match command {
         "-V" | "--version" | "version" => println!("{}", crate::version()),
+        "completions" => completions::run(options)?,
         "doctor" => return doctor::run(options).map(Some),
         "example" => examples::run(options)?,
         "demo" => match options {
