@@ -7,10 +7,19 @@ what a verdict from that section does and does not establish. Those statements f
 [power.md](power.md), which is the reference for what is proved, what is checked and what is
 trusted.
 
-It assumes you have installed Danger and run the first program in the
-[README](../README.md#getting-started). The commands use `danger`; in a checkout, use `./danger`.
-Every command here uses the prototype, `dangerc`, which lowers a `.dg` file to Rust. The last
-section shows what the fork path runs today.
+Start with the [one-line install](../README.md#getting-started) and `danger demo`.
+To follow along outside a checkout, run these commands in an empty directory.
+
+```sh
+mkdir examples
+for name in peterson alternating_bit mpmc_queue paxos termination; do
+  danger example "$name" -o "examples/$name.dg"
+done
+```
+
+In a checkout the files are already present. Use `./danger` in place of `danger`
+to build and run the CLI from source. The examples below use the local checker.
+The last section shows how to switch to the MIR explorer.
 
 ## How to read a verdict
 
@@ -371,24 +380,17 @@ power.md is the full account. In short:
   standard library. It says nothing about the properties above, and the program may still panic
   or loop.
 
-## The fork path
+## Explore MIR with the fork
 
-The prototype lowers Danger to Rust. Danger's final form is a fork of Rattle that reads `.dg`
-files itself ([rattle-fork.md](rattle-fork.md)): its parser takes all of grammar v3, its native
-lowering builds the examples, and its explorer runs the same MIR the native build runs. With the
-x86-64 toolchain from `install.sh`:
+The local checker lowers a standalone Danger model to Rust. The [Danger fork](rattle-fork.md)
+can explore the compiler's MIR, including modules attached to a Cargo crate. After
+[setting up a build host](backends.md), try this small failing case.
 
-```
-danger-fork check examples/peterson.dg --variant bug
-danger-fork check examples/peterson.dg
-danger-fork build examples/peterson.dg --backend rattle-o3
+```sh
+danger doctor --backend rattle --probe
+danger check examples/peterson.dg --explorer mir --variant bug --max-states 5000
 ```
 
-What differs today, from [explorer.md](explorer.md):
-- **The search is bounded by preemptions** (`--preemptions 2` by default): it explores only runs
-  that switch away from a thread that could have gone on at most that many times. A bug within the
-  bound is a `FAIL` with a trace; a correct program ends `INCOMPLETE`, never `PASS`.
-  `--unbounded` lifts the bound and can take far longer.
-- **Not ported yet:** refinement, `spec`, and strong fairness. Use `danger check` for those.
-- **States cost more.** The explorer interprets the native program, runtime included, so it is
-  tens of times slower per state than the prototype's checker.
+The bug violates mutual exclusion. The working variant has a much larger state space.
+If a run reaches its bound, `INCOMPLETE` gives no verdict. See the [MIR guide](explorer.md)
+for search options, assumptions and current limitations.

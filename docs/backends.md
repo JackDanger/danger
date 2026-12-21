@@ -1,33 +1,61 @@
-# Back ends
+# Backends
 
-The native program is one Rust file: the generated code, with `danger-rt`'s native runtime
-spliced in as a module. rustc and the [Rattle fork](rattle-fork.md) compile that same file,
-since Rattle reads `.rs` files as its Rust dialect:
+Run `danger help backends` for setup and `danger build --help` for compiler flags. The standard installation contains the CLI, local checker runtime, examples and compiled demo. Rust builds use the Cargo and rustc you have installed. A Rattle installation is optional.
 
-```
-./danger build examples/paxos.dg --backend rustc|rattle|rattle-o3|llvm [--target aarch64] [--variant NAME]...
-./danger run   examples/paxos.dg --backend rattle-o3
-scripts/backends.sh                   # every example on every back end, compared with rustc
-scripts/backends.sh --rounds 11 --variant crossbeam_fix examples/mpmc_queue.dg    # with timings
-```
-
-| Back end | What compiles the file | Where |
+| `--backend` | Compiler | Targets |
 |---|---|---|
-| `rustc` | `rustc -O`, edition 2021 | here |
-| `rattle` | `rattle build`, Rattle's own back end, unoptimized | the build host |
-| `rattle-o3` | `rattle build -O3` | the build host |
-| `llvm` | `rattle mir`, then the fork's `tools/mir-llvm`, `clang-19 -O3` and `lld`; x86-64 or AArch64 | the build host |
+| `rustc` | Cargo for packages, rustc for standalone Rust and Rust generated from `.dg` | Cargo targets, or the host platform for standalone files |
+| `rattle` | Rattle’s development compiler | x86-64 Linux |
+| `rattle-o3` | Rattle with `-O3` | x86-64 Linux |
+| `llvm` | Rattle MIR, `mir-llvm`, Clang and lld | x86-64 Linux or `--target aarch64` Linux |
 
-A `danger` installed from the x86-64 archive runs these back ends here, with the toolchain beside
-it, and sets the paths below to that toolchain's. Without one, the Rattle back ends run on a build
-host that has the fork's toolchain: `danger build` pipes a bash script to `DANGER_BUILD_HOST`, a
-shell command that runs its standard input there, such as `ssh HOST bash -s`, and reads the
-executable back from its standard output. On the host itself, set it to `bash -s`. The script runs
-[scripts/rattle-build.sh](../scripts/rattle-build.sh), whose `--help` lists the paths it reads on the
-host. Each defaults to a place under `DANGER_FORK_ROOT` (default `~/danger-fork`): a worktree of the
-fork at `rattle`, with its compiler in `rattle/rattle/build/rattle` and its library in
-`rattle/rattle/bazel-bin/library`, a copy of the fork's `tools/mir-llvm` at `mir-llvm`, and the
-library that `tools/mir-llvm/library.sh` keeps, in debug and release modes, under `mir`.
+For a standalone `.dg`, the CLI generates one native Rust file with its runtime embedded. Both local rustc and Rattle compile that file. A mixed Cargo package with `.dg` modules uses the fork's own lowering with a Rattle backend. A `.rt` file or project chooses `rattle` by default, `rattle-o3` for `--release` or `llvm` for `--target aarch64`. Choose `--explorer` separately when checking a model.
+
+## Use a Rattle checkout on Linux
+
+With a working [upstream Rattle](https://github.com/anthropics/rattle) build, point `RATTLE_SOURCES` at the directory containing `build/rattle` and `library/`. Danger also accepts the repository root containing `rattle/`. Set `RATTLE` explicitly if you built a different executable.
+
+```sh
+export RATTLE_SOURCES="$HOME/rattle/rattle"
+export RATTLE="$RATTLE_SOURCES/build/rattle"
+danger doctor --backend rattle --probe
+danger run "$RATTLE_SOURCES/tests/first_programs/bank"
+```
+
+Upstream revision `3237c1496` was tested with `.rt` and `.rs` files, Cargo binaries, and the MIR explorer. A direct development build needs no Bazel outputs or LLVM tools. The first MIR check can take longer while Danger prepares the standard library.
+
+For a prebuilt toolchain, set `DANGER_TOOLCHAIN` to the directory containing `bin/rattle`. For LLVM, set `MIR_LLVM` to a built `tools/mir-llvm` directory and make Clang 19 and lld available on the Linux host. To check `.dg` models through MIR or compile mixed crates, use the [Danger fork](rattle-fork.md). The probe lists supported features and detects an installed release proof kit.
+
+## Build from another machine
+
+Choose a trusted Linux host. `DANGER_BUILD_HOST` is a shell command that accepts a Bash script on standard input. It takes precedence over local toolchain settings. Set paths **on the remote machine**. For a checkout at `~/rattle` on a host named `builder`, use the following in your local shell.
+
+```sh
+export DANGER_BUILD_HOST='ssh builder "RATTLE_SOURCES=~/rattle/rattle RATTLE=~/rattle/rattle/build/rattle bash -s"'
+danger doctor --backend rattle --probe
+danger run hello.rs --backend rattle --on-host -- 'two words'
+danger build hello.rs --backend rattle -o hello-linux
+```
+
+Use `export DANGER_BUILD_HOST='ssh builder bash -s'` if the remote shell already sets the variables. With the conventional fork layout, the default compiler is `$DANGER_FORK_ROOT/rattle/rattle/build/rattle` and the default LLVM directory is `$DANGER_FORK_ROOT/mir-llvm`. `DANGER_FORK_ROOT` defaults to `~/danger-fork` on the host.
+
+- `danger doctor` inspects local tools and configuration. Only `--probe` contacts the build host. It sends no project source.
+- `build` downloads a Linux executable. Keep connection banners off standard output. `run --on-host` executes in the build's temporary directory with standard input closed. It forwards arguments, output and exit status. It does not stage additional runtime data files.
+- For a custom local launch, set `DANGER_RUNNER` to an executable that accepts the Linux binary path followed by its arguments. For a foreign Linux architecture the built-in runner uses `qemu-aarch64` or `qemu-x86_64`.
+- Remote builds send code to the selected host. Standalone inputs include referenced modules and literal include files. Rattle projects can include `.antt` proofs. Alternate Cargo builds run build scripts and macro expanders locally, then send prepared sources, dependencies and build-script outputs. Only build projects and use hosts you trust.
+- Rattle supports a subset of Rust. If a crate requires an unsupported compiler feature or native dependency, `danger build --cargo` uses your usual Cargo build for Rust sources.
+
+## Proof selection
+
+For standalone inputs targeting x86-64 Linux, `--release` on a Rattle or LLVM backend requests a proof before linking. If the matching proof kit is absent, the build fails. `--unproved` explicitly opts out. Cargo packages and development builds require `--verdict` to request a proof. `--trust-deps` with `--verdict` records unproved dependencies as trusted boundaries while still requiring a proof of the root crate. Neither a successful compile nor a memory-safety verdict establishes application invariants. See [what Danger checks](power.md).
+
+## Comparing native builds from a checkout
+
+```sh
+./danger build examples/paxos.dg --backend rustc
+./danger run examples/paxos.dg --backend rattle-o3 --on-host
+scripts/backends.sh --rounds 11 --variant crossbeam_fix examples/mpmc_queue.dg
+```
 
 `scripts/backends.sh` runs every build on the build host, AArch64 under `qemu-aarch64`, and
 compares each one's exit status and sorted standard output with the rustc build's. All six
@@ -55,8 +83,8 @@ acquire and release, and so does the LLVM back end, which reads Rattle's MIR.
 
 ### Verdicts
 
-A release build for x86-64 with `rattle`, `rattle-o3` or `llvm` carries a **verdict**: before it
-links, Rattle proves the emitted file, runtime included, safe against its proved standard library.
+A standalone x86-64 release build with `rattle`, `rattle-o3` or `llvm` requests a **verdict**
+by default. Rattle must prove the emitted file, runtime included, safe against its proved standard library.
 With Rattle's back ends the executable is the one the verdict compiles; with `llvm` it is compiled
 from the whole-program MIR the verdict wrote. A failed proof fails the build. An
 unproved Rattle build has known type-checker holes through which safe code can corrupt memory
@@ -110,7 +138,8 @@ out. It says only that the program is safe, not that it is right: it may still p
   and `product` step through Rust-dialect `+` and `*`, and 128-bit `*` wraps in place.
   `scripts/release-wrap.sh` overflows each at every width under Rattle O3 and LLVM verdict builds
   and checks that the output equals `rustc -O`'s.
-- **Not covered:** `rustc` and AArch64 builds, which get no verdict; `--unproved` builds.
+- **Limits**. The rustc path has no Rattle verdict. AArch64 builds and Cargo packages
+  do not request one by default. Use `--verdict` with a compatible toolchain to require one.
 
 ### Cargo verdicts (full & boundary) and Rattle (`.rt`) builds
 

@@ -7,9 +7,9 @@ checked differently and the limits. This page covers the commands, how each cons
 and what the checker reports.
 
 ```
-./danger test  examples/paxos.dg [--quick] [-- CHECKER OPTIONS]    # every `expect` in the file
+./danger test  examples/paxos.dg [--quick] [--list] [--json]    # every `expect` in the file
 ./danger check examples/paxos.dg [--variant NAME]... [--model NAME] [--spec NAME] [--fine]
-               [-- --max-states N --no-liveness]
+               [--max-states N] [--no-liveness] [--json]
 ./danger run   examples/paxos.dg [--variant NAME]... [--backend NAME] [--target aarch64]
 ./danger build examples/paxos.dg [--variant NAME]... [--backend NAME] [--target aarch64] [--output PATH]
 ./danger emit  examples/paxos.dg            # writes the generated Rust and prints the directory
@@ -17,14 +17,16 @@ scripts/verify.sh [--quick]                 # `danger test` on every example
 scripts/backends.sh [--rounds N]            # every example on every back end, compared with rustc
 ```
 
-The back ends are `rustc` (the default), `rattle`, `rattle-o3` and `llvm`. The README's
-[Back ends](README.md#back-ends) section says where each runs and how the build host is reached.
+The back ends are `rustc` (the default), `rattle`, `rattle-o3` and `llvm`. The
+[backend guide](docs/backends.md) shows how to choose a build host. See the [CLI guide](docs/cli.md)
+for Cargo, standalone Rust, and machine-readable test reports.
 
 A `.dg` file is Rust plus Danger's items and statements. `rustc` type-checks and borrow-checks the
 two Rust programs it becomes:
 
 * **native:** each process is a function on an OS thread, and `aux` code is erased. It is one
-  file, `target/danger/NAME/NAME.rs`, with `danger-rt`'s `native.rs` and `pid.rs` spliced in as
+  file, `NAME.rs` in the directory printed by `danger emit FILE.dg`, with `danger-rt`'s
+  `native.rs` and `pid.rs` spliced in as
   the module `danger_rt`, so it needs no crate. A `variant` is `cfg!(feature = ..)`, which rustc
   sets with `--cfg` and Rattle with `--feature`.
 * **model:** each process is a resumable state machine that the explorer in `danger-rt` steps.

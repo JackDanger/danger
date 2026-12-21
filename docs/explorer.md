@@ -412,8 +412,21 @@ Recent explorer work in the Rattle fork (`compiler/interpreter/src/{explore,mach
 
 ## Driving the explorer from `danger`
 
-The `danger` CLI drives the MIR explorer directly (either locally via `DANGER_TOOLCHAIN` or remotely
-via `DANGER_BUILD_HOST`) for both Danger (`.dg`) and native Rattle (`.rt`) programs:
+For [backend setup](backends.md), use a local Linux toolchain or set `DANGER_BUILD_HOST`
+to a remote Bash command. `danger doctor --probe` reports whether the compiler supports
+MIR exploration and Danger model lowering. Upstream Rattle can explore compatible Rust
+and Rattle binaries. Compiling `.dg` models to MIR needs the fork.
+
+```sh
+danger check path/to/main.rs --explorer mir --max-states 50000 --json
+danger check --explorer mir --bin worker
+danger test examples/mixed_cargo --list
+danger check examples/mixed_cargo --module work_queue --spec WorkAccounting
+```
+
+The CLI sets a default limit of 200,000 states. Use `--max-states N` to change
+it. Treat incomplete or refused runs as missing verdicts. On the MIR path the
+same nonzero status may indicate different outcomes, so inspect `--json` in scripts.
 
 ```sh
 # Explore a .dg file with the MIR explorer instead of the prototype interpreter

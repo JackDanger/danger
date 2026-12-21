@@ -1,29 +1,60 @@
-# Native installation
+# Install Danger
 
-The [Bash installer](../install.sh) downloads one checksummed archive from
-[GitHub Releases](https://github.com/JackDanger/danger/releases), checks it
-against the pinned manifest, runs the included native counter and prints a
-command you can use immediately. Use `danger --version` to confirm the
-release and architecture.
+## macOS and Linux
 
-Run `danger demo` to see two workers read the same count and overwrite each
-other’s update. The table highlights the four steps involved. Run
-`danger demo --trace` for the complete schedule. Both commands check the
-atomic and deliberately broken counters in both step modes. They succeed
-when the atomic version passes and the broken version loses an update.
-Redirecting output or setting `NO_COLOR=1` disables terminal colors.
+On Apple Silicon, Intel Macs, and x86-64 or ARM64 Linux with glibc, run
 
-On macOS and Linux, the default install links into an existing writable
-`~/.local/bin` on your PATH when the name is available. Otherwise it
-prints the exact command to update the current shell and records it in
-your Bash or Zsh profile. On Windows x64, run the installer in Git Bash.
+```sh
+curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh | bash
+```
 
-The CLI, checker runtime, examples, and compiled demo are included. Checking or
-building your own programs requires a native linker and Rust. If Rust is missing
-on macOS or Linux, the installer invokes rustup with its minimal stable profile.
-Set `DANGER_NO_RUSTUP=1` to opt out and `DANGER_NO_PATH=1` to skip profile
-edits. The CLI archives use the rustc backend. The separate Rattle and LLVM
-tools require their own [backend setup](backends.md).
+The [installer](../install.sh) downloads the matching archive from [GitHub Releases](https://github.com/JackDanger/danger/releases), verifies the archive against a pinned checksum manifest, runs a native counter and activates the version under `~/.danger`. Rerun the same command to update.
+
+If `~/.local/bin` is writable and already on your `PATH`, the installer can link Danger there. Otherwise it prints the command for this shell and updates your Bash, Zsh or Fish profile for future sessions. The installer also prints a directly runnable demo command.
+
+For custom programs you need Cargo, rustc and a native linker. If Rust is missing, the installer starts rustup with a minimal stable profile. Set `DANGER_NO_RUSTUP=1` to skip that step, `DANGER_NO_PATH=1` to skip profile and link changes, or `DANGER_PREFIX` to choose another directory. For example, to install only Danger under a temporary prefix, run
+
+```sh
+prefix=$(mktemp -d)
+curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh |
+  DANGER_PREFIX="$prefix" DANGER_NO_RUSTUP=1 DANGER_NO_PATH=1 bash
+"$prefix/bin/danger" demo
+```
+
+## Windows x64
+
+In PowerShell, use the [native installer](../install.ps1). It needs `tar.exe`. It uses your user directory and creates a `danger.cmd` launcher, so it needs no symlink privileges.
+
+```powershell
+Invoke-RestMethod https://raw.githubusercontent.com/JackDanger/danger/main/install.ps1 | Invoke-Expression
+danger demo
+```
+
+The installer adds the launcher to your user and current PowerShell `PATH`. To avoid those changes, set `$env:DANGER_NO_PATH = '1'` before installation. If you downloaded the script, you can also run `.\install.ps1 -Prefix 'C:\Tools\Danger' -NoPath`. Git Bash users can run the Bash installer. For custom builds install the MSVC Rust toolchain and C++ build tools described below.
+
+## Verify the install
+
+```sh
+danger --version
+danger demo
+danger doctor
+danger build --help
+```
+
+The demo runs two precompiled model checkers without Rust, a network connection or a writable compiler cache. It succeeds when the atomic counter passes and the deliberately broken one loses an update. `danger demo --trace` shows the complete schedule. `danger demo --source` prints the program used to build the checkers. Redirect output or set `NO_COLOR=1` to disable color.
+
+The standard archive includes the CLI, local checker runtime, examples and compiled demo. Rattle and LLVM have [separate setup](backends.md). `danger doctor` can report a missing optional Rattle setup on a working Rust installation.
+
+## Shell completion
+
+Homebrew installs Bash, Zsh and Fish completion files. For other installations, run the line for your shell or add it to the corresponding profile. The generated scripts complete commands, example names and flags without running your project or contacting a compiler host.
+
+| Shell | Enable for the current session |
+|---|---|
+| Bash | `source <(danger completions bash)` |
+| Zsh | Run `autoload -Uz compinit && compinit` first, then `source <(danger completions zsh)` |
+| Fish | `danger completions fish \| source` |
+| PowerShell | `danger completions powershell \| Out-String \| Invoke-Expression` |
 
 ## Homebrew
 
