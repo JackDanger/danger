@@ -14,6 +14,7 @@ mod rattle_graph;
 pub use native::dispatch;
 pub(crate) use native::protect_program_args;
 mod rewrite;
+pub(crate) use rewrite::unquote;
 mod scripts;
 mod stage;
 mod tokens;

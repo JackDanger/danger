@@ -421,3 +421,18 @@ on the release path. There are two ways to keep it:
 - **Scope:** the SIMD and `asm!` paths on x86-64, through #8, #9 and #10.
 - **Gate:** moves from M0's `rustc -O` build to gzippy's own release build.
 - **AArch64** follows once #12 gives it hardware to be gated on.
+
+### Sharing one decision with the local checker
+
+A model can call ordinary Rust from the same file that Cargo compiles. In
+both the model and the application, write `#[path = "priority.dg"] mod policy;`
+and call `policy::first()`. Use a relative path to a regular `.rs` or `.dg` file
+inside the model's directory. Keep this helper self-contained and put the
+shared operations in the model's `proc` blocks. The local checker treats a
+helper call as ordinary computation within a step.
+
+Danger embeds the helper in the native program and in the checker each time
+it generates them. Editing the helper changes the next check. A missing file
+is an error even if an older checker is cached. For code that needs Cargo
+dependencies or scheduling points inside functions, use the in-crate MIR
+explorer.

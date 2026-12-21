@@ -2092,3 +2092,88 @@ fn users_can_preview_a_mir_only_model_before_setting_up_the_host() {
     );
     assert!(!p.0.join("target").exists() && !p.0.join("cache").exists());
 }
+
+#[test]
+fn fresh_clone_explains_only_uninitialized_path_dependencies() {
+    let p = Project::new("submodules");
+    p.file(
+        "Cargo.toml",
+        r#"[package]
+name = "app"
+version = "1.0.0"
+edition = "2021"
+[dependencies]
+small = { path = "vendor/kit/small", optional = true }
+# extras = { path = "vendor/extras" }
+"#,
+    );
+    p.file("src/main.rs", "fn main() {}");
+    p.file(".git/HEAD", "ref: refs/heads/main");
+    p.file(".gitmodules", "[submodule \"small\"]\n path = vendor/kit\n[submodule \"extras\"]\n path = vendor/extras\n");
+    let hint = "git submodule update --init -- vendor/kit";
+    let welcome = stdout(p.cmd().env("PATH", "").output().unwrap());
+    let failure = error(p.run(&["check"]));
+    for text in [welcome, failure] {
+        assert!(
+            text.contains(hint) && !text.contains("vendor/extras"),
+            "{text}"
+        );
+    }
+    assert!(!p.0.join("vendor").exists());
+    let raw = error(p.run(&["check", "--cargo"]));
+    assert!(!raw.contains(hint));
+    p.file("vendor/kit/small/Cargo.toml", "");
+    assert!(!stdout(p.run(&[])).contains("submodule update"));
+}
+
+#[test]
+fn shared_helpers_are_portable_and_deleting_one_never_uses_the_cache() {
+    let p = Project::new("helpers");
+    p.file(
+        "inputs/jobs.dg",
+        r#"#[path = "rules/queue.dg"]
+pub mod queue;
+shared job: usize = 0;
+proc Worker { store job = queue::first(); }
+invariant priority: job < 2;
+expect [] => pass;
+"#,
+    );
+    let helper = "inputs/rules/queue.dg";
+    p.file(
+        helper,
+        "//! Chosen under the queue lock.\npub fn first() -> usize { 1 } // trailing comment",
+    );
+    let emit = || p.run(&["emit", "inputs/jobs.dg"]);
+    let folder = PathBuf::from(stdout(emit()).trim());
+    for file in ["jobs.rs", "src/check.rs"] {
+        let contents = fs::read_to_string(folder.join(file)).unwrap();
+        assert!(
+            contents.contains("pub mod queue {")
+                && contents.contains("pub fn first() -> usize { 1 }")
+        );
+        assert!(!contents.contains("rules/queue.dg"));
+    }
+    p.file(helper, "pub fn first() -> usize { 7 }");
+    stdout(emit());
+    assert!(fs::read_to_string(folder.join("src/check.rs"))
+        .unwrap()
+        .contains("usize { 7 }"));
+    fs::remove_file(p.0.join(helper)).unwrap();
+    let missing = error(emit());
+    assert!(
+        missing.contains("jobs.dg:1") && missing.contains("queue.dg"),
+        "{missing}"
+    );
+    p.file(
+        "inputs/bad.dg",
+        "#[path = \"../outside.rs\"] mod helper;\nproc Job {}\nexpect [] => pass;",
+    );
+    assert!(error(p.run(&["emit", "inputs/bad.dg"])).contains("under the model"));
+    #[cfg(unix)]
+    {
+        p.file("outside.rs", "pub fn first() -> usize { 9 }");
+        std::os::unix::fs::symlink(p.0.join("outside.rs"), p.0.join(helper)).unwrap();
+        assert!(error(emit()).contains("under the model"));
+    }
+}

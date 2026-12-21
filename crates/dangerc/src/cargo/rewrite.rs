@@ -530,7 +530,7 @@ fn strip_helpers(text: &str, helpers: &[String]) -> Result<String, String> {
     Ok(apply(text, edits))
 }
 
-fn unquote(literal: &str) -> Option<String> {
+pub(crate) fn unquote(literal: &str) -> Option<String> {
     if let Some(text) = literal.strip_prefix('"').and_then(|it| it.strip_suffix('"')) {
         return (!text.contains('\\')).then(|| text.to_string());
     }

@@ -8,8 +8,78 @@ use std::path::{Path, PathBuf};
 pub(crate) struct CargoGuide {
     pub(super) workspace: bool,
     virtual_root: bool,
+    pub(crate) submodule_hint: Option<String>,
     package: Option<String>,
     pub(super) models: Option<Vec<(String, PathBuf)>>,
+}
+
+/// Only suggest submodules referenced by missing Cargo path dependencies.
+/// Cloning a dependency changes the checkout, so discovery stays read-only.
+fn submodule_hint(manifest: &Path, contents: &str) -> Option<String> {
+    let dir = manifest.parent()?;
+    if !dir.join(".git").exists() {
+        return None;
+    }
+    let gitmodules = std::fs::read_to_string(dir.join(".gitmodules")).ok()?;
+    let mut missing = Vec::new();
+    for line in gitmodules.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let path = value.trim().trim_matches('"');
+        if key.trim() != "path"
+            || !path.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with('.')
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            })
+        {
+            continue;
+        }
+        if dir
+            .join(path)
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_some())
+        {
+            continue;
+        }
+        if contents.lines().any(|line| {
+            let line = line.split('#').next().unwrap_or_default();
+            line.split(['{', ',']).any(|entry| {
+                let Some((key, value)) = entry.split_once('=') else {
+                    return false;
+                };
+                let dep = value
+                    .trim()
+                    .trim_end_matches('}')
+                    .trim()
+                    .trim_matches(['"', '\'']);
+                key.trim() == "path" && Path::new(dep).starts_with(path)
+            })
+        }) && !missing.contains(&path)
+        {
+            missing.push(path);
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let here = std::env::current_dir().ok()?;
+    let location = if dir.as_os_str().is_empty() || here == dir || dir == Path::new(".") {
+        String::new()
+    } else {
+        let arg = dir.to_str()?;
+        if arg.chars().any(char::is_control) {
+            return None;
+        }
+        format!(" -C {}", shell_arg(arg))
+    };
+    Some(format!(
+        "git{location} submodule update --init -- {}",
+        missing.join(" ")
+    ))
 }
 
 impl CargoGuide {
@@ -17,7 +87,10 @@ impl CargoGuide {
     /// membership and targets. Never call metadata on a welcome screen.
     pub(crate) fn manifest(manifest: &Path) -> Self {
         let text = std::fs::read_to_string(manifest).unwrap_or_default();
-        let mut guide = Self::default();
+        let mut guide = Self {
+            submodule_hint: submodule_hint(manifest, &text),
+            ..Self::default()
+        };
         let mut section = "";
         let mut package = false;
         let mut members = false;
@@ -90,6 +163,11 @@ impl CargoGuide {
             .map(str::to_string)
             .unwrap_or_else(|| manifest.display().to_string());
         println!("{}  ·  {name}", self.title());
+        if let Some(command) = &self.submodule_hint {
+            println!(
+                "Before compiling Rust, fetch the missing path dependencies with\n  {command}\n"
+            );
+        }
         match self.models.as_deref() {
             Some([]) if self.virtual_root => {
                 println!("Run `danger` inside a member to see its concurrency models.\n");

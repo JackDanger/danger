@@ -573,7 +573,7 @@ impl Parser {
             }
             body.push(self.bump());
         }
-        Ok(RustItem { attrs: kept_attrs, body, only, keyword, name })
+        Ok(RustItem { module_source: None, attrs: kept_attrs, body, only, keyword, name })
     }
 
     fn index_range(&mut self) -> Result<Option<(String, Tokens, Tokens)>> {

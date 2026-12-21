@@ -488,6 +488,9 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 guide.after_cargo();
             } else {
                 eprintln!("\nCargo could not finish the Rust type check. No thread schedules were checked.");
+                if let Some(command) = &guide.submodule_hint {
+                    eprintln!("Fetch the missing path dependencies, then retry `danger check`.\n  {command}");
+                }
             }
             return Ok(Some(ExitCode::from(status.code().unwrap_or(1) as u8)));
         }

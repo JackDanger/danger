@@ -117,3 +117,25 @@ grep -F '"kind":"model_checks"' checks.json >/dev/null
 grep -F '"passed":2,"failed":0,"complete":true' checks.json >/dev/null
 "$cli" test --list --json > cases.json
 grep -F '"explorer":"local","planned":8' cases.json >/dev/null
+
+# Compile the SAME path module in Cargo and the checker. A policy edit
+# must reach a repeat check even if the model itself hasn't changed.
+echo 'pub fn first() -> usize { 1 }' > src/priority.dg
+cat > src/dispatch.dg <<'MODEL'
+#[path = "priority.dg"] mod policy;
+shared dispatched: usize = 0;
+proc Worker { store dispatched = policy::first(); }
+invariant priority: dispatched < 2;
+expect [] => pass;
+MODEL
+printf '%s\n' '#[path = "priority.dg"] mod policy;' 'fn main() { assert_eq!(policy::first(), 1); }' > src/main.rs
+"$cli" check --cargo
+"$cli" check --module dispatch --json | grep -F '"verdict":"pass"' >/dev/null
+echo 'pub fn first() -> usize { 2 }' > src/priority.dg
+if "$cli" check --module dispatch --json > mutation.json; then
+    echo "The checker ignored a change to the shared helper" >&2
+    exit 1
+else
+    test "$?" = 1
+fi
+grep -F 'priority' mutation.json >/dev/null

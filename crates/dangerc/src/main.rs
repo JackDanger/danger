@@ -6,6 +6,7 @@ mod diag;
 mod demo;
 mod gen;
 mod home;
+mod helpers;
 mod interleave;
 mod lexer;
 mod model;
@@ -192,6 +193,7 @@ fn located(display: &str, text: &str, error: diag::Error) -> String {
 
 /// A parsed `.dg` file and where its generated crate lives.
 struct Source {
+    file: PathBuf,
     display: String,
     text: String,
     stem: String,
@@ -215,7 +217,7 @@ impl Source {
         let home = Home::find()?;
         let key = home::source_key(file);
         let crate_dir = home.work.join("danger").join(format!("{stem}-{key}"));
-        Ok(Source { display, text, stem, program, variants, crate_dir, key, home, show_timings: true })
+        Ok(Source { file: file.to_owned(), display, text, stem, program, variants, crate_dir, key, home, show_timings: true })
     }
 
     /// Generates both builds, with the params of `model` (the unnamed `model` block when `None`)
@@ -224,10 +226,11 @@ impl Source {
     fn generate(&self, model: Option<&str>) -> Result<bool, String> {
         let located = |e: diag::Error| located(&self.display, &self.text, e);
         let started = Instant::now();
-        let native_program = self.program.for_build(ast::Only::Native);
+        let program = helpers::with_sources(&self.program, &self.file).map_err(located)?;
+        let native_program = program.for_build(ast::Only::Native);
         let (native_symbols, _) = sema::analyze(&native_program).map_err(located)?;
         let native_rs = native::standalone(&native_program, &native_symbols, &self.stem);
-        let mut model_program = self.program.for_build(ast::Only::Model);
+        let mut model_program = program.for_build(ast::Only::Model);
         let constraints = model_program.apply_model(model).map_err(located)?;
         let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
         let model_rs = model::generate(&model_program, &symbols, &infos, &constraints, &self.stem).map_err(located)?;

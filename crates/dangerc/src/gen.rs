@@ -49,7 +49,14 @@ pub fn rust_items(program: &Program, mode: Only) -> String {
         if !attrs.is_empty() {
             writeln!(out, "{}", render(&attrs)).unwrap();
         }
-        writeln!(out, "{}\n{default_impl}", render(&item.body)).unwrap();
+        if let Some(source) = &item.module_source {
+            // Replace only the semicolon after `mod name`. Leave Rust
+            // syntax, literals, macros and inner doc comments untouched.
+            let declaration = render(&item.body[..item.body.len() - 1]);
+            writeln!(out, "{declaration} {{\n{source}\n}}").unwrap();
+        } else {
+            writeln!(out, "{}\n{default_impl}", render(&item.body)).unwrap();
+        }
     }
     out
 }

@@ -95,6 +95,7 @@ impl Program {
 
 #[derive(Debug, Clone)]
 pub struct RustItem {
+    pub module_source: Option<String>,
     pub attrs: Tokens,
     pub body: Tokens,
     pub only: Option<Only>,
