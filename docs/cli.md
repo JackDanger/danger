@@ -99,6 +99,8 @@ For an ordinary Rust executable, request MIR explicitly with `danger check --exp
 
 ## Consume results from an agent or CI
 
+For a 1-page `.dg` syntax cheat sheet and copy-paste Claude Code / Codex workflow, see [agent-quickstart.md](agent-quickstart.md).
+
 Run `danger check --json` for one result on standard output. The report format leaves the choice of checker unchanged. Use `danger check --cargo --json` to type-check Rust in a mixed package. For Cargo’s own stream of structured messages, use `danger check --message-format=json` instead.
 
 `danger check --workspace --all-targets --json` checks a whole Cargo workspace. It keeps Cargo’s exit code, usually 101 for a compiler error, and captures its output in `stdout` and `stderr`. A successful type check reports `type_checked`. It gives no schedule verdict.

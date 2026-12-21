@@ -1067,3 +1067,14 @@ fn keep_the_broken_publication_order_in_its_own_variant() {
     assert!(rs.contains("if publish_early {"));
     assert!(rs.contains("if ! publish_early {"));
 }
+
+#[test]
+fn detects_dg_modules_requiring_mir_explorer() {
+    let mixed = include_str!("../../../examples/mixed_cargo/src/work_queue.dg");
+    let mixed_prog = parser::parse(lexer::lex(mixed).unwrap()).unwrap();
+    assert_eq!(mixed_prog.requires_mir_explorer().as_deref(), Some("submit"));
+
+    let standalone = include_str!("../../../bench/agent/counter/counter.dg");
+    let standalone_prog = parser::parse(lexer::lex(standalone).unwrap()).unwrap();
+    assert_eq!(standalone_prog.requires_mir_explorer(), None);
+}

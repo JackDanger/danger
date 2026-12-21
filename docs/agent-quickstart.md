@@ -1,0 +1,80 @@
+# Agent Quickstart: Using Danger with Claude Code & Codex
+
+Drop this workflow into any Rust repo to give your coding agent an exhaustive concurrency checker that catches lost updates, races, deadlocks, and liveness bugs in milliseconds.
+
+## What works out of the box (macOS, Linux, Windows)
+
+- **Local model checker (`danger check` / `danger test --json`):** Exhaustively explores every thread schedule and atomic ordering of a `.dg` model using your local `cargo`/`rustc`. Zero extra backend required.
+- **Ordinary Cargo wrapper (`danger build` / `check` / `test`):** Delegates untouched to your installed `cargo`/`rustc` with zero runtime overhead. Plain `danger check --workspace --json` gives agents structured JSON around `cargo check` (`outcome: "type_checked"`), **not** schedule exploration.
+- **Optional Linux x86-64 Rattle backend:** Direct Rust MIR exploration (`--explorer mir`), mixed `.rs` + `mod foo;` `.dg` crates ([`examples/mixed_cargo`](../examples/mixed_cargo)), and whole-program memory-safety proofs (`--verdict`) require a Linux Rattle toolchain (see [backends.md](backends.md)).
+
+## Copy-paste prompt for Claude Code / Codex
+
+> Run `danger demo --source` (or `danger example mpmc_queue -o models/queue.dg`) to inspect `.dg` syntax. Then write a small, self-contained `.dg` model in `models/` for the concurrent handoff in `<file.rs>`. Keep `model { ... }` bounds small (2–3 threads/items), add an `invariant` stating the safety property, and add a `variant bug;` that deliberately breaks it. Iterate with `danger test models/<name>.dg --json` until `complete == true && failed == 0`, then summarize the failing counterexample, the fix, and any modeling assumptions.
+
+## Drop-in `CLAUDE.md` / `AGENTS.md` snippet
+
+```markdown
+## Concurrency verification (Danger)
+- Before merging tricky lock/atomic/queue/state-machine changes, model the coordination protocol
+  in a small self-contained `.dg` file under `models/`.
+- Inspect valid `.dg` syntax with `danger demo --source` or `danger example` before writing a new model.
+- Always include at least one positive `expect [] => pass;` and one fault-injection
+  `expect [bug_variant] => violates <invariant>;` so the model proves it can catch the bug.
+- Verify with `danger test models/<file>.dg --json` and require `.complete and .failed == 0`.
+  (Note: the local explorer runs each `expect` in both `coarse` and `fine` atomicity modes, so 2 `expect` lines produce 4 checks.)
+- Replay any failing case with the exact argv array in `.results[].replay`.
+```
+
+## Minimal `.dg` syntax cheat sheet
+
+```rust
+param ROUNDS: u64 = 100_000;   // native value
+model { ROUNDS = 2; }          // small bound for exhaustive exploration
+variant racy;                  // toggled via --variant racy or expect [racy]
+
+shared count: u64 = 0;         // atomic shared state (or shared lock_var: mutex T = ...;)
+aux expected: u64 = 0;         // model-only ghost state (erased in native builds)
+
+proc worker[i in 0..2] {       // indexed concurrent threads (0, 1)
+    let mut n: u64 = 0;        // locals live across interleavings need explicit types locally
+    while n < ROUNDS {
+        if racy {
+            let seen: u64 = load count;
+            store count = seen + 1;
+        } else {
+            fetch count += 1;
+        }
+        aux { expected += 1; }
+        n += 1;
+    }
+}
+
+invariant nothing_lost: !(worker[0].done() && worker[1].done()) || count == 2 * ROUNDS;
+
+expect []     => pass;
+expect [racy] => violates nothing_lost;
+```
+
+### Core operations (inside `proc` blocks for `--explorer local`)
+- **Atomics:** `load x`, `load @acquire x`, `store x = v`, `store @release x = v`, `fetch x += 1`, `cas x: old -> new`, `load x until |v| v > 0`.
+- **Locks:** `shared m: mutex State = State::new();` with `lock m { m.field += 1; }`.
+- **Messages:** `proc rx { receive { Msg::Ping(x) => { ... } } }` and `send rx, Msg::Ping(1);`.
+- **Specifications & liveness:** `spec Name { ... }`, `refines Name { ... }`, `property live: eventually (...);`.
+- **Built-in reference models:** run `danger example` to list (`counter`, `peterson`, `mpmc_queue`, `epoch_reclamation`, `alternating_bit`, `termination`, `paxos`).
+
+## Structured JSON feedback loop
+
+```sh
+# Run every expect line (coarse + fine) and fail CI/agent loop unless all match with full verdicts
+danger test models/queue.dg --json > results.json && \
+  jq -e '.complete and .failed == 0 and .passed > 0' results.json
+
+# Inspect a single failing trace in human-readable form
+danger check models/queue.dg --variant bug
+
+# Or in JSON (check .outcome, .verdict, .states, .stdout)
+danger check models/queue.dg --variant bug --json
+```
+
+See [cli.md](cli.md) for the full JSON schema and exit codes.

@@ -76,7 +76,7 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
         }
     }
     let local = inv.explorer == Some(Explorer::Prototype);
-    let mut report = Report::start(inv, if local { "prototype" } else { "mir" });
+    let mut report = Report::start(inv, if local { "local" } else { "mir" });
     for (module, path) in modules {
         if selected.as_ref().is_some_and(|name| name != &module) {
             continue;
@@ -123,7 +123,7 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
 
 pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String> {
     let local = inv.explorer != Some(Explorer::Mir);
-    let mut report = Report::start(inv, if local { "prototype" } else { "mir" });
+    let mut report = Report::start(inv, if local { "local" } else { "mir" });
     file_cases(inv, source, &mut report, None)?;
     Ok(report.finish())
 }

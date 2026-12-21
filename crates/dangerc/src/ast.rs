@@ -60,6 +60,37 @@ impl Program {
         }
         Ok(config.constraints)
     }
+
+    /// Returns the name of an ordinary Rust `fn` in this `.dg` file that uses Danger
+    /// operations (`load`/`store`/`fetch`/`cas`/`lock` on a `shared` item, or an `aux { ... }`
+    /// block). Those functions are lowered by the Rattle fork's MIR pipeline and cannot be
+    /// checked by the standalone local explorer.
+    pub fn requires_mir_explorer(&self) -> Option<String> {
+        let shared_names: std::collections::HashSet<&str> =
+            self.shared.iter().map(|s| s.name.as_str()).collect();
+        for item in &self.rust_items {
+            if item.keyword != "fn" {
+                continue;
+            }
+            let body = &item.body;
+            for i in 0..body.len() {
+                let text = body[i].text.as_str();
+                if text == "aux" && body.get(i + 1).is_some_and(|t| t.is("{")) {
+                    return Some(item.name.clone().unwrap_or_else(|| "<fn>".to_owned()));
+                }
+                if matches!(text, "load" | "store" | "fetch" | "cas" | "lock") {
+                    let mut j = i + 1;
+                    if body.get(j).is_some_and(|t| t.is("@")) {
+                        j += 2;
+                    }
+                    if body.get(j).is_some_and(|t| shared_names.contains(t.text.as_str())) {
+                        return Some(item.name.clone().unwrap_or_else(|| "<fn>".to_owned()));
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone)]

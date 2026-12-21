@@ -316,6 +316,13 @@ impl Source {
 
     fn build_checker(&self, variants: &[String]) -> Result<PathBuf, String> {
         self.known_variants(variants)?;
+        if let Some(fn_name) = self.program.requires_mir_explorer() {
+            return Err(format!(
+                "{} uses Danger operations inside ordinary Rust function `{fn_name}`, which requires the MIR explorer (--explorer mir with a Linux Rattle toolchain).\n  \
+                 The local explorer (--explorer local) checks self-contained .dg models whose shared operations live in `proc` blocks.",
+                self.display
+            ));
+        }
         let target_dir = self.home.work.join("danger-build");
         let bin = format!("{}-{}-check", self.stem, self.key);
         let started = Instant::now();
@@ -737,7 +744,7 @@ fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String>
     }
     if invocation.json {
         let output = run.output().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
-        return Ok(cli::report::check(invocation, "prototype", output.into()));
+        return Ok(cli::report::check(invocation, "local", output.into()));
     }
     let status = run.status().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))

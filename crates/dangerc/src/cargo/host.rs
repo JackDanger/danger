@@ -379,7 +379,7 @@ fn render(trees: &[TokenTree], hygiene: &mut Hygiene, out: &mut String) {
                 let name = ident.to_string();
                 let bare = name.trim_start_matches("r#").to_string();
                 let is_mixed = is_mixed_site(ident.span());
-                if is_punct(index.checked_sub(1).and_then(|at| trees.get(at)), ''') {
+                if is_punct(index.checked_sub(1).and_then(|at| trees.get(at)), '\'') {
                     if is_mixed { hygiene.mixed_labels.push(bare) } else { hygiene.call_labels.push(bare) }
                     out.push_str(&name);
                 } else if is_mixed && may_be_local(trees, index, &bare) {

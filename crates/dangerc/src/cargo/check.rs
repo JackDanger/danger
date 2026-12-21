@@ -131,8 +131,23 @@ pub(crate) fn prepare_check(
     let chosen_module = module.unwrap_or_default();
     let stream = request.command == "check" && !request.json;
     let host = backend::BuildHost::choose().map_err(|message| {
-        if module.is_some() {
-            format!("{message}\n  For self-contained .dg modules add --explorer local. Use --cargo for Rust alone.")
+        if let Some(mod_name) = module {
+            let pkg_dir = manifest.parent().unwrap_or(Path::new("."));
+            let needs_mir = super::model_modules(pkg_dir)
+                .ok()
+                .and_then(|mods| mods.into_iter().find(|(n, _)| n == mod_name))
+                .and_then(|(_, path)| crate::Source::load(&path).ok())
+                .and_then(|src| src.program.requires_mir_explorer());
+            if let Some(fn_name) = needs_mir {
+                let label = if mod_name.is_empty() { "this crate's .dg root" } else { mod_name };
+                format!(
+                    "{message}\n  {label} uses Danger operations inside Rust function `{fn_name}`, so it requires the MIR explorer (a Linux Rattle toolchain). Use --cargo for Rust alone."
+                )
+            } else {
+                format!(
+                    "{message}\n  For self-contained .dg modules add --explorer local. Use --cargo for Rust alone."
+                )
+            }
         } else {
             message
         }
