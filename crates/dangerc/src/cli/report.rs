@@ -289,7 +289,9 @@ impl<'a> Report<'a> {
                 "local checker"
             };
             let action = if inv.list { "Test plan for" } else { "Testing" };
-            println!("{action} {}  ({engine})", inv.file.display());
+            if inv.command == "test" {
+                println!("{action} {}  ({engine})", inv.file.display());
+            }
         }
         Self {
             inv,
@@ -348,6 +350,156 @@ impl<'a> Report<'a> {
         format!("\"module\":{},\"mode\":{},\"variants\":[{}],\"model\":{},\"spec\":{},\"expected\":{},\"replay\":[{}]",
             string(module),quoted(case.mode),list(&case.variants),string(case.model.as_deref()),string(case.spec.as_deref()),
             quoted(&case.expected.to_string()),list(&self.replay(module,case)))
+    }
+
+    /// A default run has no expected failures. Report every module, including
+    /// setup errors, without losing counterexamples from earlier modules.
+    pub fn defaults(
+        mut self,
+        modules: &[(String, std::path::PathBuf)],
+        mut run: impl FnMut(&str, &std::path::Path) -> Result<ExploreOutput, String>,
+    ) -> ExitCode {
+        let inv = self.inv;
+        let local = self.explorer == "local";
+        let mode = if inv.fine { "fine" } else { "coarse" };
+        let case = Case {
+            mode,
+            variants: Vec::new(),
+            model: None,
+            spec: None,
+            expected: Verdict::Pass,
+        };
+        let total = modules.len();
+        let short = !inv.json && crate::cargo::models::current_package(&inv.file);
+        if !inv.json {
+            println!("Checking {total} models  ·  default variants  ·  {mode} steps");
+            if local {
+                println!("Running each .dg file locally, without the surrounding Cargo package.\n");
+            } else {
+                println!("Running each model in its Cargo package with the MIR explorer.\n");
+            }
+        }
+        let mut status = "pass";
+        let mut exit = 0u8;
+        let mut priority = 0;
+        let mut passed = 0;
+        let mut complete = true;
+        for (module, path) in modules {
+            let name = crate::cargo::models::label(module);
+            let progress = Progress(
+                self.color && std::io::stderr().is_terminal() && !inv.json && !inv.verbose,
+            );
+            if progress.0 {
+                eprint!("  Checking {name}");
+            }
+            let started = std::time::Instant::now();
+            let output = run(module, path).unwrap_or_else(|message| ExploreOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: message,
+            });
+            let elapsed = started.elapsed();
+            drop(progress);
+            let outcome = Outcome::read(&output);
+            let ok = outcome.verdict == Some(Verdict::Pass);
+            passed += usize::from(ok);
+            complete &= outcome.verdict.is_some();
+            let (rank, code) = match outcome.status {
+                "pass" => (0, 0),
+                "fail" => (1, 1),
+                "incomplete" => (2, 2),
+                "refused" => (3, 3),
+                _ => (4, 2),
+            };
+            if rank > priority {
+                priority = rank;
+                status = outcome.status;
+                exit = code;
+            }
+            let mut replay = self.replay(Some(name), &case);
+            if inv.json {
+                self.results.push(format!(
+                    "{{\"module\":{},\"mode\":{},\"elapsed_ms\":{},\"replay\":[{}],{}}}",
+                    quoted(name),
+                    quoted(mode),
+                    elapsed.as_millis(),
+                    list(&replay),
+                    outcome.json(&output, !ok)
+                ));
+                continue;
+            }
+            let mark = match outcome.status {
+                "pass" => "PASS",
+                "fail" => "FAIL",
+                "refused" => "REFUSED",
+                "incomplete" => "INCOMPLETE",
+                _ => "ERROR",
+            };
+            let states = outcome
+                .states
+                .map_or(String::new(), |n| format!("  {n} states"));
+            let timing = if inv.verbose {
+                format!("  {:.2}s", elapsed.as_secs_f64())
+            } else {
+                String::new()
+            };
+            let color = if self.color {
+                if ok {
+                    "\x1b[32m"
+                } else {
+                    "\x1b[31m"
+                }
+            } else {
+                ""
+            };
+            let reset = if self.color { "\x1b[0m" } else { "" };
+            println!("  {color}{mark}{reset}  {name}{states}{timing}");
+            if !ok {
+                for line in output
+                    .stdout
+                    .lines()
+                    .chain(output.stderr.lines())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    println!("        {line}");
+                }
+                if let Some(reason) = interrupted(output.exit_code) {
+                    println!("        {reason}");
+                }
+                if short {
+                    replay.remove(2);
+                }
+                println!("        Replay with {}", command_text(&replay));
+            }
+        }
+        let failed = total - passed;
+        if inv.json {
+            let verdict = if exit == 0 { Some("pass") } else { None };
+            println!("{{\"version\":1,\"command\":\"check\",\"kind\":\"model_checks\",\"input\":{},\"explorer\":{},\"outcome\":{},\"verdict\":{},\"states\":null,\"exit_code\":{exit},\"passed\":{passed},\"failed\":{failed},\"complete\":{complete},\"results\":[{}]}}",
+                quoted(&inv.file.to_string_lossy()),quoted(self.explorer),quoted(status),string(verdict),self.results.join(","));
+        } else {
+            println!("\n{passed} of {total} models passed within the checked bounds.");
+            if exit == 0 {
+                let path = if short {
+                    String::new()
+                } else {
+                    format!(
+                        " {}",
+                        command_text(&[inv.file.to_string_lossy().into_owned()])
+                    )
+                };
+                let explorer = if inv.explorer.is_some() {
+                    format!(" --explorer {}", self.explorer)
+                } else {
+                    String::new()
+                };
+                println!("Run `danger test{path}{explorer}` to check the declared cases, including variants.");
+                if local {
+                    println!("Run `danger check{path} --cargo` to type-check the Rust package.");
+                }
+            }
+        }
+        ExitCode::from(exit)
     }
 
     pub fn plan(&mut self, module: Option<&str>, case: &Case) {

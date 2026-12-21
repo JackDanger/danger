@@ -142,7 +142,11 @@ pub(crate) fn explore(inv: &Invocation, direct: &DirectSource) -> Result<ExitCod
     let started = Instant::now();
     let (prepared, _scratch) = prepare(inv, direct.project_root.as_deref(), &direct.source)?;
     let host = backend::BuildHost::choose()?;
-    let output = check::from_prepared(inv, host, prepared, true)?.run(&inv.variants, None, None)?;
+    let output = check::from_prepared(inv, host, prepared, true, !inv.json)?.run(
+        &inv.variants,
+        None,
+        None,
+    )?;
     if inv.verbose {
         eprintln!(
             "danger: MIR explorer {:.2} s",

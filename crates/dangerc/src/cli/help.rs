@@ -125,7 +125,7 @@ Usage: danger check [PATH] [OPTIONS] [-- EXPLORER_OPTIONS...]
   Rust          Run cargo check or type-check a standalone .rs file
   Danger .dg    Explore one model locally, including its invariants
   Rattle .rt    Explore a program or type-check a library with Rattle
-  Mixed Cargo   Explore a .dg module in its parent crate with Rattle
+  Mixed Cargo   Explore the default case of every .dg model in src/
                 Cargo-only options such as --locked select cargo check.
 
 Model options
@@ -135,7 +135,7 @@ Model options
   --variant NAME    Enable a declared variant (repeatable)
   --model NAME      Choose a named set of .dg model parameters
   --spec NAME       Check a .dg specification on its own
-  --module PATH     Select a Cargo model, for example queue::worker
+  --module PATH     Select one model by path or unique short name
   --rattle-deps     Include local libraries listed in BUILD.bazel
   --explorer NAME   local (standalone .dg) or mir (Rattle toolchain)
   --fine            Explore smaller steps
@@ -153,8 +153,9 @@ Examples
   danger check --module work_queue --spec WorkAccounting
   danger check --module queue --explorer local
 
-Mixed packages use MIR by default. --explorer local (alias prototype)
-checks the selected file by itself, without Cargo features or dependencies.
+Without a configured Rattle host, each Cargo model runs locally in
+isolation. Cargo targets, features and in-crate checks require MIR.
+A unique --variant, --spec or --model selects its module automatically.
 
 Use danger check --message-format=json for Cargo’s message stream.
 A Rust type check alone gives no concurrency verdict. Use danger test

@@ -54,6 +54,7 @@ pub struct Request {
 }
 
 mod check;
+pub(crate) mod models;
 pub(crate) use check::{check, prepare_check};
 
 pub(crate) fn module_name(name: &str) -> String {
@@ -110,6 +111,10 @@ pub fn dg_modules(package_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> 
 /// A .dg file can also be plain Rust (e.g. a port with shared sources).
 /// Only top-level Danger declarations switch check/test into model mode.
 pub fn model_modules(package_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    discover_models(package_dir, false)
+}
+
+fn discover_models(package_dir: &Path, first_only: bool) -> Result<Vec<(String, PathBuf)>, String> {
     let mut models = Vec::new();
     for (name, path) in dg_modules(package_dir)? {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -125,6 +130,7 @@ pub fn model_modules(package_dir: &Path) -> Result<Vec<(String, PathBuf)>, Strin
                 && (i == 0 || !matches!(tokens.spelling(i - 1), "fn" | "mod" | "struct" | "enum" | "union" | "type" | "trait" | "impl" | "use"))
             {
                 models.push((name, path));
+                if first_only { return Ok(models) }
                 break;
             }
             i += 1;

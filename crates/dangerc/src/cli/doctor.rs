@@ -91,6 +91,8 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         .filter(|path| path.is_file())
         .map(super::CargoGuide::inspect);
     let mixed = cargo.as_ref().is_some_and(super::CargoGuide::mixed);
+    let needs_mir = mixed && cargo.as_ref().is_some_and(super::CargoGuide::needs_mir);
+    let local = mixed && crate::cargo::models::default_explorer() == crate::Explorer::Prototype;
     let rust = backend.map_or(!rattle_project, |b| b == Backend::Rustc);
     let needs_cargo = rust || cargo.is_some();
     let mut rows = Vec::new();
@@ -116,7 +118,14 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         rows.push(Row {
             name: "Models",
             state: "info",
-            detail: "Default check and test use the Danger fork of Rattle for .dg models.".into(),
+            detail: if local && needs_mir {
+                "At least one model requires the MIR explorer in the Danger fork of Rattle.".into()
+            } else if local {
+                "Check and test run each .dg model locally without Cargo dependencies.".into()
+            } else {
+                "Check and test use the MIR explorer in the configured Danger fork of Rattle."
+                    .into()
+            },
         });
     }
     for tool in ["cargo", "rustc"] {
@@ -167,9 +176,9 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         {
             ("warning", e)
         }
-        Err(_) if mixed && backend.is_none() => (
-            "warning",
-            "Model checks require Rattle. See `danger help backends`.".into(),
+        Err(_) if needs_mir && backend.is_none() => (
+            "error",
+            "See `danger help backends` for Linux setup.".into(),
         ),
         Err(_) => (
             "optional",
@@ -230,12 +239,12 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 println!("Use `danger check --lib` to type-check src/lib.rt.");
             }
         } else if ok && mixed {
-            println!("\nUse `danger test --list` to preview model checks and `danger doctor --backend rattle` to check setup.");
+            println!("\nRun `danger check` for default schedules or `danger test --list` to preview all model checks.");
             println!("For Rust, use `danger check --cargo` or `danger test --cargo`.");
         } else if ok && rust {
             match cargo {
                 Some(guide) if guide.workspace => println!(
-                    "\nUse `danger check --workspace` for all members or `danger build -p NAME` for one."
+                    "\nUse `danger check --workspace` for all members or `danger` in a member to see its models."
                 ),
                 Some(guide) if guide.models.is_none() => println!(
                     "\nUse `danger check --cargo` for Rust or `danger test --list` to inspect .dg models."

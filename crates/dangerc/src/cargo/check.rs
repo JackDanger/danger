@@ -1,7 +1,7 @@
 //! Prepare a Cargo module once. Expectations differ only in the features
 //! passed to Rattle. Every run still has a new process and scratch directory.
 use super::{
-    host, model_modules, module_name, prepare, scripts, units, Backend, Graph, Request, Target,
+    host, model_modules, models, prepare, scripts, units, Backend, Graph, Request, Target,
     END_OF_TEXT, LIBRARY_SCRIPT,
 };
 use crate::{backend, Explorer, Invocation};
@@ -13,102 +13,81 @@ fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\"'\"'"))
 }
 
-/// Model-checks one `.dg` module inside a Cargo package on the build host.
+/// Default check asks whether the unmodified program passes, even when
+/// the author expects a counterexample. Only `test` compares expectations.
 pub(crate) fn check(
     request: &Invocation,
     manifest: &Path,
 ) -> Result<std::process::ExitCode, String> {
-    let package_dir = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
-    let modules = model_modules(&package_dir)?;
-    let rust = modules.is_empty();
-    if rust
-        && (request.module.is_some()
+    let modules = model_modules(manifest.parent().unwrap_or(Path::new(".")))?;
+    if modules.is_empty() {
+        if request.module.is_some()
             || request.model.is_some()
             || request.spec.is_some()
-            || !request.variants.is_empty())
-    {
-        return Err(format!("{} contains no .dg models under src/. Pass a .dg file or select a package with -p NAME.", manifest.display()));
-    }
-    if rust && request.explorer != Some(Explorer::Mir) {
-        let rust_check = if request.json {
-            "`danger check --message-format=json` for Cargo diagnostics"
-        } else {
-            "`danger check --cargo` for a Rust type check"
-        };
-        return Err(format!("no .dg models found. Cargo packages use the MIR explorer for Rust binaries. Try `danger check --explorer mir` or {rust_check}."));
-    }
-    if rust && request.lib {
-        return Err(
-            "the MIR explorer needs an entry point. Select an executable with --bin NAME.".into(),
-        );
-    }
-    let root_name = manifest.display();
-    let chosen_module = match &request.module {
-        Some(wanted) => {
-            let normalized = module_name(wanted);
-            if modules.iter().any(|(name, _)| name == &normalized) {
-                normalized
-            } else {
-                let listed: Vec<&str> = modules
-                    .iter()
-                    .map(|(n, _)| if n.is_empty() { "<root>" } else { n.as_str() })
-                    .collect();
-                return Err(format!(
-                    "{} has no .dg module `{wanted}`; found: {}",
-                    root_name,
-                    listed.join(", ")
-                ));
-            }
-        }
-        None if rust => String::new(),
-        None if modules.len() == 1 => modules[0].0.clone(),
-        None => {
-            let listed: Vec<&str> = modules
-                .iter()
-                .map(|(n, _)| if n.is_empty() { "<root>" } else { n.as_str() })
-                .collect();
-            return Err(format!(
-                "{} has several .dg modules ({}); pick one with `--module NAME`, or run `danger test {}` to check all of them",
-                root_name,
-                listed.join(", "),
-                manifest.display()
-            ));
-        }
-    };
-
-    let module = (!rust).then_some(chosen_module.as_str());
-    if !rust
-        && (request.explorer == Some(Explorer::Prototype)
             || !request.variants.is_empty()
-            || request.model.is_some()
-            || request.spec.is_some())
-    {
-        let (_, path) = modules
-            .iter()
-            .find(|(name, _)| name == &chosen_module)
-            .ok_or("missing model file")?;
-        if request.explorer == Some(Explorer::Prototype) {
+        {
+            return Err(format!("{} contains no .dg models under src/. Pass a .dg file or select a package with -p NAME.", manifest.display()));
+        }
+        if request.explorer != Some(Explorer::Mir) {
+            return Err("No .dg models found under src/. Use `danger check` to type-check Rust, `danger demo` to try a model or `danger check --explorer mir` for a supported Rust binary on Linux.".into());
+        }
+        if request.lib {
+            return Err(
+                "the MIR explorer needs an entry point. Select an executable with --bin NAME."
+                    .into(),
+            );
+        }
+        let output = prepare_check(request, manifest, None, !request.json)?.run(&[], None, None)?;
+        return Ok(crate::cli::report::check(request, "mir", output));
+    }
+
+    let modules = models::select(request, modules)?;
+    let explorer = models::explorer(request);
+    let local = explorer == Explorer::Prototype;
+    if let [(name, path)] = modules.as_slice() {
+        let mut selected = request.clone();
+        selected.module = Some(models::label(name).into());
+        selected.explorer = Some(explorer);
+        if local {
             if !request.json {
                 eprintln!(
-                    "Checking {} as a standalone model without Cargo dependencies.",
-                    path.display()
+                    "Checking {} locally as a standalone model, without Cargo dependencies.",
+                    models::label(name)
                 );
             }
-            return crate::drive_model(request, path);
+            return crate::drive_model(&selected, path);
         }
-        let source = crate::Source::load(path)?;
-        source.validate_case(
+        if !request.variants.is_empty() || request.model.is_some() || request.spec.is_some() {
+            crate::Source::load(path)?.validate_case(
+                &request.variants,
+                request.model.as_deref(),
+                request.spec.as_deref(),
+            )?;
+        }
+        let output = prepare_check(&selected, manifest, Some(name), !request.json)?.run(
             &request.variants,
             request.model.as_deref(),
             request.spec.as_deref(),
         )?;
+        return Ok(crate::cli::report::check(&selected, "mir", output));
     }
-    let output = prepare_check(request, manifest, module)?.run(
-        &request.variants,
-        request.model.as_deref(),
-        request.spec.as_deref(),
-    )?;
-    Ok(crate::cli::report::check(request, "mir", output))
+
+    let engine = if local { "local" } else { "mir" };
+    let report = crate::cli::report::Report::start(request, engine);
+    Ok(report.defaults(&modules, |name, path| {
+        if local {
+            let mut source = crate::Source::load(path)?;
+            source.show_timings = request.verbose;
+            if let Some(reason) = models::reason(&source.program) {
+                return Err(models::need_mir(name, &reason));
+            }
+            let _lock = crate::home::lock(&source.crate_dir)?;
+            source.generate(None)?;
+            let binary = source.build_checker(&[])?;
+            return crate::suite::local_check(&binary, &source, request, request.fine, None, false);
+        }
+        prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)
+    }))
 }
 
 pub(crate) struct CheckProgram {
@@ -125,11 +104,11 @@ pub(crate) fn prepare_check(
     request: &Invocation,
     manifest: &Path,
     module: Option<&str>,
+    stream: bool,
 ) -> Result<CheckProgram, String> {
     let started = Instant::now();
     let rust = module.is_none();
     let chosen_module = module.unwrap_or_default();
-    let stream = request.command == "check" && !request.json;
     let host = backend::BuildHost::choose().map_err(|message| {
         if let Some(mod_name) = module {
             let pkg_dir = manifest.parent().unwrap_or(Path::new("."));
@@ -232,7 +211,7 @@ pub(crate) fn prepare_check(
         );
     }
 
-    from_prepared(request, host, prepared, rust)
+    from_prepared(request, host, prepared, rust, stream)
 }
 
 pub(super) fn from_prepared(
@@ -240,8 +219,8 @@ pub(super) fn from_prepared(
     host: backend::BuildHost,
     prepared: super::Prepared,
     rust: bool,
+    stream: bool,
 ) -> Result<CheckProgram, String> {
-    let stream = request.command == "check" && !request.json;
     let rust_flag = if rust { " --rust" } else { "" };
     let fine_flag = if request.fine { " --fine" } else { "" };
     let extra_args: String = request

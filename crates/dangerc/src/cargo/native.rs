@@ -437,7 +437,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                             _ => None,
                         };
                         if let Some(package_dir) = scope {
-                            danger = !super::model_modules(package_dir)?.is_empty();
+                            danger = !super::discover_models(package_dir, true)?.is_empty();
                         }
                     }
                 } else if positional.is_some() && !super::dg_modules(dir)?.is_empty() {
@@ -472,6 +472,25 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
         return Ok(Some(crate::cli::report::cargo_check(
             manifest, library, output,
         )));
+    }
+    // Keep Cargo's native protocol for flags, quiet output, machine
+    // formats and --cargo. A first bare check deserves an explicit scope.
+    if cmd == "check"
+        && !force_cargo
+        && (args.len() == 1 || (args.len() == 2 && positional.is_some()))
+    {
+        if let Some(path) = selected {
+            let guide = crate::cli::CargoGuide::manifest(path);
+            let status = Command::new("cargo").args(&forwarded).status().map_err(|e| {
+                format!("cannot run cargo: {e}. Install Rust from https://rustup.rs and put cargo on PATH. You can run `danger demo` without Rust.")
+            })?;
+            if status.success() {
+                guide.after_cargo();
+            } else {
+                eprintln!("\nCargo could not finish the Rust type check. No thread schedules were checked.");
+            }
+            return Ok(Some(ExitCode::from(status.code().unwrap_or(1) as u8)));
+        }
     }
     if explain {
         if let Some(model) = selected.and_then(|p| sibling_model(p)) {

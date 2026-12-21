@@ -1,0 +1,236 @@
+//! First-run guidance must work offline without building or changing the checkout.
+use super::{hint, shell_arg};
+use crate::cargo::{model_modules, models};
+use crate::{Explorer, Source, Verdict};
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub(crate) struct CargoGuide {
+    pub(super) workspace: bool,
+    virtual_root: bool,
+    package: Option<String>,
+    pub(super) models: Option<Vec<(String, PathBuf)>>,
+}
+
+impl CargoGuide {
+    /// Read just enough of the current manifest for display. Cargo decides
+    /// membership and targets. Never call metadata on a welcome screen.
+    pub(crate) fn manifest(manifest: &Path) -> Self {
+        let text = std::fs::read_to_string(manifest).unwrap_or_default();
+        let mut guide = Self::default();
+        let mut section = "";
+        let mut package = false;
+        let mut members = false;
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = header.trim();
+                guide.workspace |= section == "workspace";
+                package |= matches!(section, "package" | "project");
+            } else if let Some((key, value)) = line.split_once('=') {
+                match (section, key.trim()) {
+                    ("workspace", "members") => members = true,
+                    ("package" | "project", "name") => {
+                        let name = value.trim().trim_matches(['"', '\'']);
+                        if !name.is_empty()
+                            && name
+                                .chars()
+                                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+                        {
+                            guide.package = Some(name.into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        guide.virtual_root = guide.workspace && !package;
+        guide.workspace &= !package || members;
+        guide
+    }
+
+    pub(super) fn inspect(manifest: &Path) -> Self {
+        let mut guide = Self::manifest(manifest);
+        let dir = manifest.parent().unwrap_or(Path::new("."));
+        guide.models = if guide.virtual_root {
+            Some(Vec::new())
+        } else if dir.join("src").is_symlink() {
+            None
+        } else {
+            model_modules(dir).ok()
+        };
+        guide
+    }
+
+    pub(super) fn mixed(&self) -> bool {
+        self.models.as_ref().is_some_and(|m| !m.is_empty())
+    }
+
+    pub(super) fn title(&self) -> &'static str {
+        if self.workspace {
+            "Cargo workspace"
+        } else if self.mixed() {
+            "Cargo project with .dg models"
+        } else {
+            "Cargo project"
+        }
+    }
+
+    pub(super) fn needs_mir(&self) -> bool {
+        self.models
+            .iter()
+            .flatten()
+            .any(|(_, path)| Source::load(path).is_ok_and(|s| models::reason(&s.program).is_some()))
+    }
+
+    pub(super) fn welcome(&self, manifest: &Path) {
+        let name = self
+            .package
+            .as_deref()
+            .map(str::to_string)
+            .unwrap_or_else(|| manifest.display().to_string());
+        println!("{}  ·  {name}", self.title());
+        match self.models.as_deref() {
+            Some([]) if self.virtual_root => {
+                println!("Run `danger` inside a member to see its concurrency models.\n");
+                hint("danger check", "Type-check Cargo’s default members");
+                hint("danger check --workspace", "Type-check every member");
+                hint("danger build --workspace", "Compile every member");
+                hint("danger test --workspace", "Run the workspace’s Rust tests");
+            }
+            Some([]) => {
+                println!("No concurrency models found in this package’s src/.\n");
+                hint("danger check", "Type-check Rust with Cargo");
+                hint("danger build", "Compile the package");
+                hint("danger test", "Run Rust tests");
+                if self.workspace {
+                    hint(
+                        "danger check --workspace",
+                        "Type-check every workspace member",
+                    );
+                }
+                println!("\nTo check thread schedules, start with a small .dg model in src/.");
+            }
+            Some(entries) => self.models_guide(entries),
+            None => {
+                println!("Could not inspect src/ for concurrency models.\n");
+                hint("danger check", "Show the discovery error");
+                hint("danger check --cargo", "Type-check Rust only");
+            }
+        }
+    }
+
+    fn models_guide(&self, entries: &[(String, PathBuf)]) {
+        let local = models::default_explorer() == Explorer::Prototype;
+        let count = entries.len();
+        let noun = if count == 1 { "model" } else { "models" };
+        let mut blocked = 0;
+        let mut ready = true;
+        let mut trials = 0;
+        let mut fault = None;
+        let mut variants = std::collections::HashMap::new();
+        println!("{count} concurrency {noun} in src/\n");
+        for (i, (name, path)) in entries.iter().enumerate() {
+            let description = match Source::load(path) {
+                Ok(source) => {
+                    let program = &source.program;
+                    for v in &source.variants {
+                        *variants.entry(v.clone()).or_insert(0usize) += 1;
+                    }
+                    let specs = program
+                        .specs
+                        .iter()
+                        .filter(|s| !s.invariants.is_empty() || !s.properties.is_empty())
+                        .count();
+                    let checks = program.expectations.len() * if local { 2 } else { 1 } + specs;
+                    trials += checks;
+                    ready &= !program.expectations.is_empty();
+                    if local && models::reason(program).is_some() {
+                        blocked += 1;
+                        "needs Rattle".into()
+                    } else {
+                        if fault.is_none() {
+                            if let Some(e) = program.expectations.iter().find(|e| {
+                                e.verdict != Verdict::Pass
+                                    && e.variants.len() == 1
+                                    && e.model.is_none()
+                                    && !e.slow
+                            }) {
+                                fault = Some((name.as_str(), e.variants[0].clone()));
+                            }
+                        }
+                        let n = program.invariants.len() + program.properties.len();
+                        if n == 0 {
+                            "".into()
+                        } else if n == 1 {
+                            "1 rule".into()
+                        } else {
+                            format!("{n} rules")
+                        }
+                    }
+                }
+                Err(_) => {
+                    ready = false;
+                    "check source".into()
+                }
+            };
+            if i < 8 {
+                let label = models::label(name).escape_default().to_string();
+                println!("  {label}  {description}");
+            }
+        }
+        if count > 8 {
+            println!("  … and {} more", count - 8);
+        }
+        println!();
+        if blocked > 0 {
+            hint("danger help backends", "Set up the Danger fork of Rattle");
+            hint(
+                "danger doctor --backend rattle --probe",
+                "Verify the Linux toolchain",
+            );
+        }
+        if blocked < count {
+            let action = if local {
+                "Explore default schedules locally"
+            } else {
+                "Explore default schedules with Rattle"
+            };
+            hint("danger check", action);
+            if ready && blocked == 0 {
+                hint(
+                    "danger test",
+                    &format!("Run all {trials} checks against expected results"),
+                );
+                if let Some((name, variant)) = fault {
+                    if !name.starts_with('-') && !name.chars().any(char::is_control) {
+                        let module = if variants.get(&variant) == Some(&1) {
+                            String::new()
+                        } else {
+                            format!(" --module {}", shell_arg(models::label(name)))
+                        };
+                        hint(
+                            &format!("danger check{module} --variant {}", shell_arg(&variant)),
+                            "See an expected failure and its schedule",
+                        );
+                    }
+                }
+            }
+        }
+        hint("danger check --cargo", "Type-check Rust only");
+        hint("danger test --cargo", "Run Rust tests");
+        if local && blocked == 0 {
+            println!("\nLocal checks explore each model separately. No Rattle setup needed.");
+        }
+    }
+
+    pub(crate) fn after_cargo(&self) {
+        let subject = self.package.as_deref().unwrap_or("Cargo’s default targets");
+        eprintln!("\nRust type check passed for {subject}. No thread schedules were checked.");
+        if self.virtual_root {
+            eprintln!("Run `danger` in a workspace member to discover its models.");
+        } else {
+            eprintln!("No models found under src/. Try `danger demo`, then add a .dg model for your own code.");
+        }
+    }
+}

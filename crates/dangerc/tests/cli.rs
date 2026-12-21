@@ -300,7 +300,7 @@ struct Foo { spec: bool }
     assert!(err.contains("typo") && err.contains("racy"), "{err}");
     let err = error(p.run(&["test", "--module=absent"]));
     assert!(err.contains("model") && !err.contains("data"), "{err}");
-    let err = error(p.run(&["check", "--module", "model"]));
+    let err = error(p.run(&["check", "--module", "model", "--explorer", "mir"]));
     assert!(err.contains("Rattle") && err.contains("doctor"), "{err}");
     stdout(p.run(&["check", "--cargo"]));
     stdout(p.run(&["check", "--locked", "--offline", "-j", "2"]));
@@ -316,7 +316,7 @@ struct Foo { spec: bool }
         assert!(error(p.run(&args)).contains("Rattle"));
     }
     assert!(error(p.run(&["check", "--backend=rustc"])).contains("--explorer"));
-    assert!(error(p.run(&["check"])).contains("Rattle"));
+    assert!(stdout(p.run(&["check"])).contains("RESULT: PASS"));
     stdout(p.run(&["test", "--cargo", "--", "--list"]));
     assert!(!p.0.join("target/danger-cargo").exists());
 }
@@ -1884,4 +1884,176 @@ fn json_changes_the_report_without_changing_the_checker_in_mixed_packages() {
         assert_eq!(report.lines().count(), 1);
         assert!(report.contains(r#""outcome":"error""#), "{report}");
     }
+}
+
+#[test]
+fn package_at_a_workspace_root_explains_cargo_and_never_implies_schedule_coverage() {
+    let p = Project::new("plain-workspace");
+    p.file(
+        "Cargo.toml",
+        &format!("[workspace]\nmembers = ['lib']\n{APP}"),
+    );
+    p.file("src/main.rs", RUST);
+    p.file("lib/Cargo.toml", &APP.replace("tiny-app", "helper"));
+    p.file("lib/src/lib.rs", "");
+    let guide = stdout(p.cmd().env("PATH", "").output().unwrap());
+    for part in [
+        "Cargo workspace",
+        "tiny-app",
+        "danger check",
+        "No concurrency models",
+        "danger demo",
+    ] {
+        assert!(guide.contains(part), "{guide}");
+    }
+    assert!(!guide.contains("NAME") && !guide.contains("danger test --list"));
+    assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("target").exists());
+    let checked = p.run(&["check"]);
+    assert!(checked.status.success());
+    let info = String::from_utf8(checked.stderr).unwrap();
+    assert!(
+        info.contains("Rust type check passed for tiny-app")
+            && info.contains("No thread schedules")
+            && info.contains("danger demo"),
+        "{info}"
+    );
+    for args in [
+        vec!["check", "--cargo"],
+        vec!["check", "--quiet"],
+        vec!["check", "--message-format=json"],
+        vec!["check", "--workspace"],
+    ] {
+        let out = p.run(&args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("No thread schedules"));
+    }
+    p.file("src/main.rs", "fn main(){let a:u32=false;}");
+    let bad = p.run(&["check"]);
+    assert_eq!(bad.status.code(), Some(101));
+    let error = String::from_utf8(bad.stderr).unwrap();
+    assert!(error.contains("E0308") && !error.contains("type check passed"));
+}
+
+#[test]
+fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module_path() {
+    let p = Project::new("model-workspace");
+    p.file("Cargo.toml", &format!("[workspace]\nmembers=[]\n{APP}"));
+    p.file(
+        "src/main.rs",
+        "compile_error!(\"no Cargo build for isolated models\");",
+    );
+    let counter = include_str!("../../../bench/agent/counter/counter.dg");
+    p.file("src/queue/dispatch.dg", counter);
+    p.file(
+        "src/writer/window.dg",
+        &counter.replace("racy", "lost_write"),
+    );
+    p.file("src/more.dg", "fn model() {} // expect [] => pass;");
+    let guide = stdout(p.cmd().env("PATH", "").output().unwrap());
+    for part in [
+        "2 concurrency models",
+        "queue::dispatch",
+        "writer::window",
+        "danger check",
+        "8 checks",
+        "danger check --variant racy",
+        "danger check --cargo",
+    ] {
+        assert!(guide.contains(part), "{guide}");
+    }
+    assert!(!guide.contains("NAME") && !guide.contains("more.dg"));
+    let plan = stdout(
+        p.cmd()
+            .env("PATH", "")
+            .args(["test", "--list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(plan.contains(r#""explorer":"local","planned":8"#), "{plan}");
+    assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("cache").exists());
+    let doctor = stdout(p.run(&["doctor"]));
+    assert!(
+        doctor.contains("locally") && !doctor.contains("require Rattle"),
+        "{doctor}"
+    );
+    let text = stdout(p.run(&["check"]));
+    assert!(
+        text.contains("2 of 2 models passed") && text.matches("35 states").count() == 2,
+        "{text}"
+    );
+    let json = stdout(p.run(&["c", "--json", "--fine"]));
+    assert_eq!(json.lines().count(), 1);
+    assert!(
+        json.contains(r#""kind":"model_checks""#)
+            && json.contains(r#""complete":true"#)
+            && json.matches(r#""--fine""#).count() == 2,
+        "{json}"
+    );
+    let matched = stdout(p.run(&["test", "--json"]));
+    assert!(matched.contains(r#""passed":8,"failed":0"#), "{matched}");
+    assert!(stdout(p.run(&["check", "--module", "window", "--json"])).contains("writer::window"));
+    let bad = p.run(&["check", "--variant", "racy", "--json"]);
+    assert_eq!(bad.status.code(), Some(1));
+    let result = String::from_utf8(bad.stdout).unwrap();
+    assert!(
+        result.contains(r#""module":"queue::dispatch""#)
+            && result.contains("violates nothing_lost"),
+        "{result}"
+    );
+    let small = p.run(&["check", "--max-states=1", "--json"]);
+    assert_eq!(small.status.code(), Some(2));
+    let report = String::from_utf8(small.stdout).unwrap();
+    assert!(
+        report.contains(r#""complete":false"#)
+            && report.matches(r#""outcome":"incomplete""#).count() == 3,
+        "{report}"
+    );
+    p.file("src/other/dispatch.dg", counter);
+    for flag in [["--module", "dispatch"], ["--variant", "racy"]] {
+        let info = error(p.run(&["check", flag[0], flag[1]]));
+        assert!(
+            info.contains("queue::dispatch") && info.contains("other::dispatch"),
+            "{info}"
+        );
+    }
+    assert!(error(p.run(&["check", "--variant", "typo"])).contains("lost_write"));
+    assert!(!p.0.join("Cargo.lock").exists());
+}
+
+#[test]
+fn all_models_check_keeps_failures_failures_even_if_expected_and_continues() {
+    let p = Project::new("mixed-defaults");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    let counter = include_str!("../../../bench/agent/counter/counter.dg");
+    p.file(
+        "src/broken.dg",
+        &counter
+            .replace("if racy {", "if !racy {")
+            .replace("expect [] => pass;", "expect [] => violates nothing_lost;")
+            .replace(
+                "expect [racy] => violates nothing_lost;",
+                "expect [racy] => pass;",
+            ),
+    );
+    p.file("src/good.dg", counter);
+    let out = p.run(&["check", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        report.contains(r#""passed":1,"failed":1,"complete":true"#)
+            && report.contains("violates nothing_lost")
+            && report.contains("Counterexample"),
+        "{report}"
+    );
+    p.file("src/broken.dg", "proc worker {");
+    let out = p.run(&["check", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        report.contains(r#""passed":1,"failed":1,"complete":false"#)
+            && report.contains("broken.dg"),
+        "{report}"
+    );
+    assert_eq!(report.lines().count(), 1);
 }

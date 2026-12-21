@@ -62,29 +62,26 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
         };
         return Err(format!("{} has no .dg models under src/. Use {action} or `danger check --explorer mir` to explore a binary.", manifest.display()));
     }
-    let selected = inv.module.as_deref().map(cargo::module_name);
-    if let Some(name) = &selected {
-        if !modules.iter().any(|(module, _)| module == name) {
-            let available = modules
-                .iter()
-                .map(|(name, _)| if name.is_empty() { "<root>" } else { name })
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!(
-                "unknown --module `{name}`. Available models: {available}"
-            ));
-        }
+    let modules = cargo::models::select(inv, modules)?;
+    let local = cargo::models::explorer(inv) == Explorer::Prototype;
+    if local && inv.fine {
+        return Err(
+            "local tests already run both atomicity modes. Omit --fine or use --explorer mir."
+                .into(),
+        );
     }
-    let local = inv.explorer == Some(Explorer::Prototype);
     let mut report = Report::start(inv, if local { "local" } else { "mir" });
     for (module, path) in modules {
-        if selected.as_ref().is_some_and(|name| name != &module) {
-            continue;
-        }
         let mut source = Source::load(&path)?;
         source.show_timings = inv.verbose;
-        let label = if module.is_empty() { "<root>" } else { &module };
+        let label = cargo::models::label(&module);
         if local {
+            if let Some(function) = source.program.requires_mir_explorer() {
+                return Err(cargo::models::need_mir(
+                    label,
+                    &format!("Rust function `{function}` uses Danger operations"),
+                ));
+            }
             let _lock = if inv.list {
                 None
             } else {
@@ -115,7 +112,7 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
         if cases.is_empty() {
             continue;
         }
-        let program = cargo::prepare_check(inv, &manifest, Some(&module))?;
+        let program = cargo::prepare_check(inv, &manifest, Some(&module), false)?;
         report.batch(Some(label), &cases, || program.run_cases(&cases))?;
     }
     Ok(report.finish())
@@ -181,27 +178,15 @@ fn file_cases(
             {
                 binary = source.build_checker(&case.variants)?;
             }
-            let mut cmd = Command::new(&binary);
-            if progress.0 {
-                cmd.env("DANGER_CHECK_PROGRESS", "1")
-                    .stderr(std::process::Stdio::inherit());
-            } else {
-                cmd.env_remove("DANGER_CHECK_PROGRESS");
-            }
-            cmd.args(&inv.passthrough);
-            if case.mode == "fine" {
-                cmd.arg("--fine");
-            }
-            if let Some(spec) = &case.spec {
-                cmd.env("DANGER_SPEC", spec);
-            } else {
-                cmd.env_remove("DANGER_SPEC");
-            }
-            let output = cmd
-                .output()
-                .map_err(|e| format!("cannot run the checker built for {}: {e}", source.display))?;
             previous = Some(case);
-            output.into()
+            local_check(
+                &binary,
+                source,
+                inv,
+                case.mode == "fine",
+                case.spec.as_deref(),
+                progress.0,
+            )?
         };
         drop(progress);
         report.record(module, case, output, started.elapsed());
@@ -210,4 +195,33 @@ fn file_cases(
         println!("The local checker explores sequentially consistent schedules and checks for races involving weaker atomic orderings.");
     }
     Ok(())
+}
+
+pub(crate) fn local_check(
+    binary: &Path,
+    source: &Source,
+    inv: &Invocation,
+    fine: bool,
+    spec: Option<&str>,
+    progress: bool,
+) -> Result<crate::backend::ExploreOutput, String> {
+    let mut cmd = Command::new(binary);
+    if progress {
+        cmd.env("DANGER_CHECK_PROGRESS", "1")
+            .stderr(std::process::Stdio::inherit());
+    } else {
+        cmd.env_remove("DANGER_CHECK_PROGRESS");
+    }
+    cmd.args(&inv.passthrough);
+    if fine {
+        cmd.arg("--fine");
+    }
+    if let Some(spec) = spec {
+        cmd.env("DANGER_SPEC", spec);
+    } else {
+        cmd.env_remove("DANGER_SPEC");
+    }
+    cmd.output()
+        .map(Into::into)
+        .map_err(|e| format!("cannot run the checker built for {}: {e}", source.display))
 }
