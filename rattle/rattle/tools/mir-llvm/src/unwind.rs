@@ -400,23 +400,22 @@ fn erase_checks(body: &mut Body, flags: &mut Vec<Local>, erased_terms: &mut Hash
                     }
                 });
             }
-            if !has_deliver {
-                if let [
+            if !has_deliver
+                && let [
                     Statement::Call(call_dest, ..),
                     Statement::Assign(assign_dest, crate::mir::Rvalue::Operand(Operand::Copy(src))),
                     ..,
                 ] = &body[index..]
-                    && src == call_dest
-                    && assign_dest != call_dest
-                {
-                    let tmp = *call_dest;
-                    let dest = *assign_dest;
-                    if let Statement::Call(target, ..) = &mut body[index] {
-                        *target = dest;
-                    }
-                    body.remove(index + 1);
-                    flags.push(tmp);
+                && src == call_dest
+                && assign_dest != call_dest
+            {
+                let tmp = *call_dest;
+                let dest = *assign_dest;
+                if let Statement::Call(target, ..) = &mut body[index] {
+                    *target = dest;
                 }
+                body.remove(index + 1);
+                flags.push(tmp);
             }
         }
         for inner in nested(&mut body[index]) {
@@ -476,7 +475,7 @@ fn visit_term_terms(term: &mut crate::mir::Term, f: &mut impl FnMut(&mut u32)) {
     use crate::mir::Term;
     match term {
         Term::Type(ty) | Term::FixedArray(ty, _) | Term::FixedSimd(ty, _) | Term::MaybeUninit(ty) => visit_ty_terms(ty, f),
-        Term::Named(_, args) | Term::Impl(_, args) => args.iter_mut().for_each(|i| f(i)),
+        Term::Named(_, args) | Term::Impl(_, args) => args.iter_mut().for_each(&mut *f),
         Term::Array(a, b) | Term::Simd(a, b) => {
             f(a);
             f(b);
@@ -484,7 +483,7 @@ fn visit_term_terms(term: &mut crate::mir::Term, f: &mut impl FnMut(&mut u32)) {
         Term::Part(t, _) => f(t),
         Term::Apply(func, args) => {
             f(func);
-            args.iter_mut().for_each(|i| f(i));
+            args.iter_mut().for_each(f);
         }
         Term::Const(_) => {}
     }
