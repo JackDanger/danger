@@ -171,6 +171,12 @@ mkdir -p "$stage/bin" "$stage/rattle/library" "$stage/share/doc/danger-rattle"
 cp -L "$rattle" "$stage/bin/rattle"
 chmod 0755 "$stage/bin/rattle"
 rattle_sha256=$(hash256 "$stage/bin/rattle")
+# On macOS, rattle links @loader_path/libantt_facade.dylib beside the executable.
+rattle_dir=$(cd "$(dirname "$rattle")" && pwd)
+if [ -f "$rattle_dir/libantt_facade.dylib" ]; then
+  cp -L "$rattle_dir/libantt_facade.dylib" "$stage/bin/libantt_facade.dylib"
+  chmod 0755 "$stage/bin/libantt_facade.dylib"
+fi
 
 # 2. Standard library sources only (dereference symlinks into library/third_party/ so the
 #    archive is completely self-contained with no dangling symlinks).
