@@ -55,7 +55,11 @@ fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool
 pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, String> {
     let modules = cargo::model_modules(manifest.parent().unwrap_or(Path::new(".")))?;
     if modules.is_empty() {
-        let action = if inv.list { "`danger test -- --list` to list Rust tests" } else { "`danger test --cargo` for Rust tests" };
+        let action = if inv.list {
+            "`danger test -- --list` to list Rust tests"
+        } else {
+            "`danger test --cargo` for Rust tests"
+        };
         return Err(format!("{} has no .dg models under src/. Use {action} or `danger check --explorer mir` to explore a binary.", manifest.display()));
     }
     let selected = inv.module.as_deref().map(cargo::module_name);
@@ -112,14 +116,7 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
             continue;
         }
         let program = cargo::prepare_check(inv, &manifest, Some(&module))?;
-        for case in cases {
-            let progress = report.checking(&case);
-            let started = Instant::now();
-            let output =
-                program.run(&case.variants, case.model.as_deref(), case.spec.as_deref())?;
-            drop(progress);
-            report.record(Some(label), &case, output, started.elapsed());
-        }
+        report.batch(Some(label), &cases, || program.run_cases(&cases))?;
     }
     Ok(report.finish())
 }
@@ -142,18 +139,38 @@ fn file_cases(
         return Err(format!("{} has no `expect` lines. Add one per variant, such as `expect [] => pass;`, or run `danger check`.",source.display));
     }
     let cases = cases(source, report, inv, local);
-    let mut weak = false;
-    let mut previous: Option<&Case> = None;
-    let mut binary = PathBuf::new();
     for case in &cases {
         source.validate_case(&case.variants, case.model.as_deref(), case.spec.as_deref())?;
         if inv.list {
             report.plan(module, case);
-            continue;
         }
+    }
+    if inv.list || cases.is_empty() {
+        return Ok(());
+    }
+    if !local {
+        let program = Explore {
+            source: &inv.file,
+            project_root: None,
+            crate_name: &source.stem,
+            danger_model: true,
+            edition: "2021",
+            variants: &[],
+            model: None,
+            spec: None,
+            fine: inv.fine,
+            passthrough: &inv.passthrough,
+            stream: false,
+        };
+        return report.batch(module, &cases, || program.run_cases(&cases));
+    }
+    let mut weak = false;
+    let mut previous: Option<&Case> = None;
+    let mut binary = PathBuf::new();
+    for case in &cases {
         let started = Instant::now();
         let progress = report.checking(case);
-        let output = if local {
+        let output = {
             // Atomicity is a runtime option. Coarse and fine tests of
             // the same generated model and features use one executable.
             if previous.is_none_or(|last| last.model != case.model) {
@@ -185,21 +202,6 @@ fn file_cases(
                 .map_err(|e| format!("cannot run the checker built for {}: {e}", source.display))?;
             previous = Some(case);
             output.into()
-        } else {
-            Explore {
-                source: &inv.file,
-                project_root: None,
-                crate_name: &source.stem,
-                danger_model: true,
-                edition: "2021",
-                variants: &case.variants,
-                model: case.model.as_deref(),
-                spec: case.spec.as_deref(),
-                fine: inv.fine,
-                passthrough: &inv.passthrough,
-                stream: false,
-            }
-            .run()?
         };
         drop(progress);
         report.record(module, case, output, started.elapsed());

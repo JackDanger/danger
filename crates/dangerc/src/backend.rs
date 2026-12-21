@@ -1,3 +1,5 @@
+mod batch;
+pub(crate) use batch::Results as CheckResults;
 mod host;
 mod remote;
 pub(super) use remote::RemoteBuild;
@@ -455,7 +457,21 @@ impl Explore<'_> {
         Ok(output.into())
     }
 
+    pub(crate) fn run_cases(&self, cases: &[crate::cli::report::Case]) -> Result<CheckResults, String> {
+        let host = BuildHost::choose()?;
+        let (setup, run) = self.script_parts("\"$@\"")?;
+        host.check_cases(setup, &run, self.crate_name, cases)
+    }
+
     pub(crate) fn build_script(&self) -> Result<String, String> {
+        let options = batch::features(self.crate_name, self.variants, self.model, self.spec)?;
+        let options = options.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        let (mut setup, run) = self.script_parts(&options)?;
+        setup.push_str(&run);
+        Ok(setup)
+    }
+
+    fn script_parts(&self, options: &str) -> Result<(String, String), String> {
         let name = self.crate_name;
         validate_feature_name("crate", name)?;
         let mut mir_flags = Vec::new();
@@ -466,22 +482,6 @@ impl Explore<'_> {
             mir_flags.push("--edition".to_string());
             mir_flags.push(format!("{name}/{}", self.edition));
         }
-        for v in self.variants {
-            validate_feature_name("variant", v)?;
-            mir_flags.push("--feature".to_string());
-            mir_flags.push(format!("{name}/{v}"));
-        }
-        if let Some(m) = self.model {
-            validate_feature_name("model", m)?;
-            mir_flags.push("--feature".to_string());
-            mir_flags.push(format!("{name}/{m}"));
-        }
-        if let Some(s) = self.spec {
-            validate_feature_name("spec", s)?;
-            mir_flags.push("--feature".to_string());
-            mir_flags.push(format!("{name}/danger_spec_{s}"));
-        }
-
         let mut no_liveness = false;
         let mut has_max_states = false;
         let mut has_no_model_heap = false;
@@ -535,6 +535,8 @@ impl Explore<'_> {
         }
 
         let remote_source = stage_source(&mut script, self.source, self.project_root, name)?;
+        let setup = script;
+        let mut script = String::new();
         let mir_flags_str = mir_flags.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
         let defaults_str = defaults.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
         let extra_str = extra.join(" ");
@@ -546,7 +548,7 @@ impl Explore<'_> {
                library_interfaces+=(--interface \"$library/$crate/$crate.rti\" --codegen-interface \"$library/$crate/$crate.rtc\")\n\
                library_mir+=(\"$library/$crate/$crate.rtm\")\n\
              done\n\
-             \"$rattle\" mir {mir_flags_str} --library-crates \"$crate_list\" --crate-name {name} \"${{library_interfaces[@]}}\" --output \"$out/{name}.rtm\" {remote_source}\n"
+             \"$rattle\" mir {mir_flags_str} {options} --library-crates \"$crate_list\" --crate-name {name} \"${{library_interfaces[@]}}\" --output \"$out/{name}.rtm\" {remote_source}\n"
         );
 
         if self.danger_model {
@@ -568,7 +570,7 @@ impl Explore<'_> {
         script += &format!(
             "\"$rattle\" interpret --explore \"${{heap[@]}}\" {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
         );
-        Ok(script)
+        Ok((setup, script))
     }
 }
 

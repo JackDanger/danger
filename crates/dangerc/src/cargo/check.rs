@@ -260,6 +260,24 @@ pub(crate) fn prepare_check(
 }
 
 impl CheckProgram {
+    pub(crate) fn run_cases(
+        mut self,
+        cases: &[crate::cli::report::Case],
+    ) -> Result<backend::CheckResults, String> {
+        // The archive is immutable. Always start from the original feature
+        // list, including after a failed compile or an expected violation.
+        self.setup
+            .push_str("cp \"$dir/options.txt\" \"$dir/base-options\"\n");
+        let body = format!(
+            r#"cp "$dir/base-options" "$dir/options.txt"
+for word in "$@"; do printf '%s\n' "$word" >> "$dir/options.txt"; done
+{}"#,
+            self.execute
+        );
+        self.host
+            .check_cases(self.setup, &body, &self.program, cases)
+    }
+
     pub(crate) fn run(
         &self,
         variants: &[String],

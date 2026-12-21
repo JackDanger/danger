@@ -42,6 +42,8 @@ For a fresh Cargo app, run `danger new my-app`. You can use `danger +stable buil
 
 A single file works too. Try `danger run hello.rs`, `danger check lib.rs --lib`, or `danger test hello.rs`. A normal Rust check asks the compiler for type errors. Checking schedules requires a model or the optional MIR explorer.
 
+For a larger example, [build gzippy and check its scheduler](docs/gzippy-port.md#run-the-current-port). One command runs 21 checks on slot reuse, worker priority and handoff between the decoder and writer.
+
 ## Give your agent a reproducible task
 
 > Model the part of the queue that hands a slot from producer to consumer. Keep the model small. Add an invariant that a slot can’t be consumed twice and an intentionally broken variant that violates it. Show me the failing schedule, the fix, and what the model leaves out.

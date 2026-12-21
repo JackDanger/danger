@@ -1,11 +1,45 @@
 # Porting gzippy to Danger
 
-[gzippy](https://github.com/JackDanger/gzippy) is Jack's parallel gzip: a drop-in for gzip and
-pigz, with a pure-Rust DEFLATE encoder and a pure-Rust parallel decoder ported from rapidgzip.
-This page says what Danger must add before gzippy runs as pure Danger, in what order, and where
-Danger's checker and proofs can beat Rust on gzippy's concurrency. The production port has no
-FFI. The C libraries gzippy vendors (ISA-L, libdeflate, zlib-ng, miniz, zopfli) are oracles that
-tests compare against, and stay test infrastructure.
+## Run the current port
+
+[gzippy’s Danger branch](https://github.com/JackDanger/gzippy/tree/danger) contains
+the parallel gzip implementation and three bounded scheduler models.
+With Rust, Danger and Python 3 installed, run these commands in that checkout.
+
+```sh
+danger build --release --locked --bin gzippy
+python3 danger/scripts/roundtrip.py target/release/gzippy
+danger test --explorer local
+danger test --explorer local --list --json
+```
+
+The build uses Cargo and rustc with gzippy’s shared `.dg` sources. On the
+Apple Silicon development machine the [tested revision](https://github.com/JackDanger/gzippy/tree/f7f6341ac95db3eeac13d85cb58803b99967f1a3)
+exchanged gzip streams with Python in both directions using one and four
+workers. The inputs were empty, one byte, 9 MB of repeated data and 5 MB of
+random data.
+
+The local checker matched 21 expectations across three models. The last
+command above prints the checks and their replay arguments without running
+them. Select an individual model with `--module`.
+
+| Module | Expectations | What it checks |
+|---|---:|---|
+| `infra::reorder_window` | 9 | Slot reuse, ordered writes, cancellation and termination |
+| `decompress::parallel::priority_dispatch` | 6 | Priority order and exactly-once completion of queued tasks |
+| `decompress::parallel::window_handoff` | 6 | The writer sees the resolved window at the actual decode start |
+
+These checks explore each module in isolation. They do not verify the full
+codec, native memory ordering or file I/O. The [port guide](https://github.com/JackDanger/gzippy/blob/danger/danger/README.md)
+also covers the separate Linux Rattle and LLVM build scripts and their
+remaining library limitations.
+
+## Original port assessment
+
+The following measurements describe the starting revision listed below.
+The objective for the independent compiler port is to use gzippy’s Rust
+codec and keep its vendored C libraries as test oracles. The ordinary
+Cargo build retains gzippy’s existing dependency choices.
 
 Each claim is marked:
 

@@ -277,6 +277,28 @@ impl<'a> Report<'a> {
         }
     }
 
+    pub fn batch(
+        &mut self,
+        module: Option<&str>,
+        cases: &[Case],
+        check: impl FnOnce() -> Result<crate::backend::CheckResults, String>,
+    ) -> Result<(), String> {
+        let active = self.color && std::io::stderr().is_terminal() && !self.inv.json;
+        let progress = Progress(active);
+        if active {
+            eprint!(
+                "  Checking {} expectations with the MIR explorer",
+                cases.len()
+            );
+        }
+        let outputs = check()?;
+        drop(progress);
+        for (case, (output, elapsed)) in cases.iter().zip(outputs) {
+            self.record(module, case, output, elapsed);
+        }
+        Ok(())
+    }
+
     pub fn checking(&self, case: &Case) -> Progress {
         let active =
             self.color && std::io::stderr().is_terminal() && !self.inv.json && !self.inv.verbose;

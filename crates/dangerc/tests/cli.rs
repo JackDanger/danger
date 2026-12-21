@@ -682,17 +682,26 @@ exec "$real_cargo" "$@"
 "#,
     );
     fs::set_permissions(p.0.join("tools/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
-    // Observe the two fully framed requests without needing a Linux compiler.
+    // Exercise the real session on a local Bash shell, replacing only
+    // the final invocation of cargo-check.sh with deterministic output.
     p.file(
         "host",
-        r#"#!/bin/sh
+        r#"#!/bin/bash
+echo connected >> connections
+export DANGER_BUILD_DIR="$PWD/build"
 cat > "$capture"
-if grep -q '/racy' "$capture"; then
-  echo 'INVARIANT VIOLATED: `nothing_lost`'
-  echo 'RESULT: FAIL, 20 states'
-  exit 1
-fi
-echo 'RESULT: PASS, 10 states'
+bash() {
+  [[ $1 == "$dir/cargo-check.sh" && ! -e $dir/out ]] || return 2
+  mkdir -p "$dir/out"
+  echo "danger-mir-v1 0 0 0 0 0" >&2
+  if grep -q '/racy' "$dir/options.txt"; then
+    echo 'INVARIANT VIOLATED: `nothing_lost`'
+    echo 'RESULT: FAIL, 20 states'
+    return 1
+  fi
+  echo 'RESULT: PASS, 10 states'
+}
+source "$capture"
 "#,
     );
     let mut paths = vec![p.0.join("tools")];
@@ -703,12 +712,19 @@ echo 'RESULT: PASS, 10 states'
         .env("real_cargo", env!("CARGO"))
         .env("calls", p.0.join("calls"))
         .env("capture", p.0.join("capture"))
-        .env("DANGER_BUILD_HOST", "sh host")
+        .env("DANGER_BUILD_HOST", "bash host")
         .args(["test", "--json"])
         .output()
         .unwrap();
     let json = stdout(result);
     assert!(json.contains("\"passed\":2,\"failed\":0"), "{json}");
+    assert_eq!(
+        fs::read_to_string(p.0.join("connections")).unwrap(),
+        "connected\n"
+    );
+    let script = fs::read_to_string(p.0.join("capture")).unwrap();
+    assert_eq!(script.matches("tar -C \"$dir\" -xzf").count(), 1);
+    assert_eq!(fs::read_dir(p.0.join("build")).unwrap().count(), 0);
     let calls = fs::read_to_string(p.0.join("calls")).unwrap();
     assert!(!calls.lines().any(|s| s == "vendor"), "{calls}");
     for task in ["metadata", "check"] {

@@ -119,4 +119,6 @@ Local `check` exits 0 on a pass, 1 on a violation, 2 on an incomplete search and
 
 ## Locate generated files
 
+MIR test suites use one build-host session per model. Each expectation gets a fresh compiler process and output directory. In JSON, `elapsed_ms` measures the individual case on the host and excludes the shared connection and setup time. If a session ends early or a result is missing, the command exits with an error.
+
 `danger emit counter.dg` prints the directory containing `counter.rs` and `src/check.rs`. Use the printed path because it is keyed by the source file. `danger doctor` shows the current runtime and cache. `DANGER_TARGET_DIR` moves Danger’s generated sources and checkers. `CARGO_TARGET_DIR` and `--target-dir` control ordinary Cargo outputs. Use `-v` for build timings. Set `NO_COLOR=1` to suppress terminal colors.
