@@ -1,16 +1,22 @@
 # Danger
 
-**Give your coding agent a way to find the thread schedule that breaks a change.**
+A formal model-checking language that's backwards-compatible with both Rust and Rattle, and faster than either.
+
+* Uses Rattle's instant dev build on x86
+* Uses LLVM to compile to any architecture
+* implements TLA+ and P in the language grammer, which is a superset of both Rattle and Rust grammars
+* All Rust files or Rattle source is valid Danger source, as are native .dg files
+* Compiled programs outperform Rust
+
+#### Why we need it
 
 In Rust, two threads can each use `AtomicU64::load` followed by `store` and still lose
-an update. Both accesses are atomic. The increment takes two steps. A stress test might
-run a thousand times before both workers read the same value.
+an update. Both accesses are atomic but you have to manage the concurrency at runtime.
+Danger gives the upfront concurrency guarantees that you expect from a language with a
+borrow checker.
 
-Danger is a pre-release language and model checker for concurrent programs. Your agent
-writes the workers and the rule they must obey in one Rust-like `.dg` file. Danger explores
-the possible schedules of a small model. If the rule fails, the agent gets a shortest
-trace with worker IDs, source lines and changed values. The same file builds into a
-native program with real threads and atomics.
+Run `danger build` on your Rust repo right now, then ask your agent to port
+your Rust program to Danger and see it get faster and safer.
 
 ## Getting started
 
