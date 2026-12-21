@@ -210,13 +210,12 @@ pub(crate) fn prepare_check(
         &graph,
         &work,
         &request.selection,
-        platform,
         bin_name.as_deref(),
         false,
         !rust,
     )?;
     let crates = host::build(&graph, &outputs, &work, &macros)?;
-    let prepared = prepare(&graph, false, platform, &work, &units, &outputs, &crates, module)?;
+    let prepared = prepare(&graph, false, &work, &units, &outputs, &crates, module)?;
     if stream || request.verbose {
         let label = if chosen_module.is_empty() {
             root_pkg.name.as_str()

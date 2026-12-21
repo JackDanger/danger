@@ -100,6 +100,9 @@ pub struct Node {
 }
 
 pub struct Graph {
+    /// Cargo filters dependencies by this target. Use it again for build
+    /// scripts and source expansion, even when the host is different.
+    pub platform: TargetPlatform,
     pub packages: BTreeMap<String, Package>,
     pub nodes: HashMap<String, Node>,
     pub root: String,
@@ -229,10 +232,10 @@ impl Graph {
         }
         let text = run(&mut command, "cargo metadata")?;
         let metadata = Json::parse(&text).map_err(|e| format!("cannot read cargo metadata's output: {e}"))?;
-        Graph::read(&metadata, manifest)
+        Graph::read(&metadata, manifest, platform)
     }
 
-    fn read(metadata: &Json, manifest: PathBuf) -> Result<Graph, String> {
+    fn read(metadata: &Json, manifest: PathBuf, platform: TargetPlatform) -> Result<Graph, String> {
         let mut packages = BTreeMap::new();
         for package in metadata.get("packages").array() {
             let package = read_package(package)?;
@@ -256,7 +259,7 @@ impl Graph {
             }
             nodes.insert(id, Node { features: node.get("features").strings(), deps });
         }
-        Ok(Graph { packages, nodes, root, manifest })
+        Ok(Graph { packages, nodes, root, manifest, platform })
     }
 
     pub fn package(&self, id: &str) -> Result<&Package, String> {
@@ -407,7 +410,11 @@ mod tests {
                 {"name": "der_ive", "pkg": "der 1.0.0", "dep_kinds": [{"kind": "dev", "target": null}]}]},
               {"id": "log 0.4.0", "features": ["std"], "deps": []},
               {"id": "der 1.0.0", "features": [], "deps": []}]}}"#;
-        let graph = Graph::read(&Json::parse(text).unwrap(), PathBuf::from("/w/app/Cargo.toml")).unwrap();
+        let graph = Graph::read(&Json::parse(text).unwrap(), PathBuf::from("/w/app/Cargo.toml"), TargetPlatform::AARCH64_MACOS).unwrap();
+        let cfg = super::super::cfg_of(&graph, None, "app 0.1.0", false).unwrap();
+        assert_eq!(cfg.target_arch, "aarch64");
+        assert_eq!(cfg.target_os, "macos");
+        assert_eq!(cfg.target_vendor, "apple");
         let deps = graph.normal_deps("app 0.1.0");
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].extern_name, "log2");

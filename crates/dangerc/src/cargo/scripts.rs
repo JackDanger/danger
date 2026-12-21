@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::json::Json;
-use super::metadata::{has_lockfile, Graph, Selection, TargetPlatform};
+use super::metadata::{has_lockfile, Graph, Selection};
 
 fn host_target_triple() -> Option<String> {
     let output = Command::new("rustc").arg("-vV").output().ok()?;
@@ -65,7 +65,6 @@ pub fn run(
     graph: &Graph,
     work: &Path,
     selection: &Selection,
-    platform: TargetPlatform,
     bin: Option<&str>,
     release: bool,
     allow_root_error: bool,
@@ -81,6 +80,7 @@ pub fn run(
         .args(Selection { locked, ..selection.clone() }.arguments())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let platform = graph.platform;
     if host_target_triple().as_deref() != Some(platform.triple) {
         if has_rustc_target(platform.triple) {
             command.args(["--target", platform.triple]);
