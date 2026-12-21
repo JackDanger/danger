@@ -27,7 +27,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
-dir=${positional[0]} output=${positional[1]}
+# The proof compiler runs from the kit. Resolve inputs before changing cwd.
+dir=$(realpath "${positional[0]}") output=$(realpath "${positional[1]}")
 case $backend in
   rattle|rattle-o3|llvm) ;;
   *) echo "$usage" >&2; exit 2 ;;
@@ -163,6 +164,27 @@ for i in "${!names[@]}"; do
   fi
 done
 
+# A link verdict checks MIR types and initial values. Without it, follow
+# Rattle's standalone library pipeline and check the theorems explicitly.
+if [ -n "$check" ] || [ "${#trusted_boundary[@]}" -gt 0 ]; then
+  all_contracts=("${base_contracts[@]}")
+  declare -A check_types=()
+  for name in "${proved_crates[@]}"; do check_types[$name]=1; done
+  for name in "${names[@]}"; do
+    if [[ -n ${check_types[$name]:-} ]]; then
+      in_kit typing --crate-name "$name" --output "$out/$name.typed" --threads 8 \
+        --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
+        "${all_contracts[@]}" "$out/$name.theorem" || {
+          echo "cargo-verdict: MIR typing or static initialization failed for $name." >&2
+          exit 1
+        }
+    fi
+    if [[ -f $out/$name.contracts ]]; then
+      all_contracts+=(--contracts "$out/$name.contracts")
+    fi
+  done
+fi
+
 proved=$((SECONDS - started))
 proved_list="core, os, access, global, alloc, heap, std"
 for crate in "${proved_crates[@]}"; do proved_list+=", $crate"; done
@@ -237,17 +259,29 @@ fi
 report "root crate proved with trusted dependencies"
 echo "  Linking without a whole-program verdict because the listed dependencies are unproved." >&2
 
-# Build executable from the same prepared crates using the kit compiler / mir-llvm.
+# The kit includes matching sources and theorem inputs. It doesn't carry
+# the .rts files and unverified objects that a prebuilt Rattle link needs.
+declare -A below_lib=([core]="" [os]="core" [access]="core os" [heap]="core access os" [global]="core" [alloc]="core global" [std]="core access alloc global heap os")
+for crate in "${crates[@]}"; do
+  [[ -s $kit/src/library/$crate/src/lib.rt ]] || {
+    echo "cargo-verdict: --trust-deps needs the $crate sources in $kit/src/library. Update the proof kit on the build host." >&2
+    exit 1
+  }
+done
 case $backend in
   rattle|rattle-o3)
     named=() inputs=() optimize=()
-    for crate in "${crates[@]}"; do named+=("$crate=$kit/library/$crate/$crate.rti"); done
+    for crate in "${crates[@]}"; do
+      deps=${below_lib[$crate]// /,}
+      named+=("$crate=library/$crate/src/lib.rt${deps:+,$deps}")
+      [[ -z $release ]] || optimize+=(--no-debug-assertions "$crate")
+    done
     for i in "${!names[@]}"; do
       deps=core,std
       [ "${below[$i]}" = - ] || deps+=",${below[$i]}"
       inputs+=("${names[$i]}=${roots[$i]},$deps")
     done
-    [ "$backend" = rattle-o3 ] && optimize=(-O3)
+    [ "$backend" = rattle-o3 ] && optimize+=(-O3)
     in_kit build --unproved "${optimize[@]}" "${options[@]}" --crate-name "$program" --output "$output" \
       --library-crates "$crate_list" "${named[@]}" "${inputs[@]}"
     exit 0 ;;
@@ -257,20 +291,25 @@ case $backend in
     command -v "$clang" > /dev/null || { echo "the llvm back end needs $clang on PATH" >&2; exit 1; }
     build_mode=debug
     [ -n "$release" ] && build_mode=release
-    kit_mir=${MIR_CACHE:-$fork_root/mir}/kit-$(basename "$kit")/$build_mode
+    kit_mir=$(realpath -m "${MIR_CACHE:-$fork_root/mir}/kit-$(basename "$kit")/$build_mode")
     if [ ! -s "$kit_mir/std.rtm" ]; then
-      mkdir -p "$kit_mir"
-      declare -A below_lib=([core]="" [os]="core" [access]="core os" [heap]="core access os" [global]="core" [alloc]="core global" [std]="core access alloc global heap os")
-      for c in "${crates[@]}"; do
-        lib_ifaces=()
-        for b in ${below_lib[$c]}; do
-          lib_ifaces+=(--interface "$kit/library/$b/$b.rti" --codegen-interface "$kit/library/$b/$b.rtc")
+      # A concurrent link must see either the complete kit or a cache miss.
+      mkdir -p "$(dirname "$kit_mir")"
+      (
+        temporary=$(mktemp -d "$kit_mir.XXXXXX")
+        trap 'if [[ -d $temporary ]]; then find "$temporary" -depth -delete; fi' EXIT
+        for c in "${crates[@]}"; do
+          lib_ifaces=()
+          for b in ${below_lib[$c]}; do
+            lib_ifaces+=(--interface "$kit/library/$b/$b.rti" --codegen-interface "$kit/library/$b/$b.rtc")
+          done
+          lib_flags=()
+          [ -z "$release" ] || lib_flags=(--no-debug-assertions "$c")
+          in_kit mir --library-crates "$crate_list" --crate-name "$c" "${lib_flags[@]}" "${lib_ifaces[@]}" \
+            --output "$temporary/$c.rtm" "$kit/src/library/$c/src/lib.rt"
         done
-        lib_flags=()
-        [ -z "$release" ] || lib_flags=(--no-debug-assertions "$c")
-        in_kit mir --library-crates "$crate_list" --crate-name "$c" "${lib_flags[@]}" "${lib_ifaces[@]}" \
-          --output "$kit_mir/$c.rtm" "$kit/src/library/$c/src/lib.rt"
-      done
+        mv -T -- "$temporary" "$kit_mir" 2>/dev/null || [[ -s $kit_mir/std.rtm ]]
+      )
     fi
     library_mir=()
     for crate in "${crates[@]}"; do library_mir+=("$kit_mir/$crate.rtm"); done

@@ -165,6 +165,8 @@ With `--backend rattle`, `rattle-o3` or `llvm`, add `--verdict` to require [crat
 | `crate proofs only` | `--lib` stopped at the crate proofs. There is no executable to verify. |
 | `root crate proved with trusted dependencies` | `--trust-deps` allowed at least one dependency to go unproved. The executable is linked without a whole-program verdict. |
 
+Whenever there is no final link verdict, Danger runs Rattle’s `typing` step on each proved crate to check MIR types and static initialization. Linking a program with trusted dependencies uses the library sources bundled in the matching kit.
+
 Omit `--trust-deps` to require proofs of every dependency. If you specify it and every dependency proves, the binary still gets a whole-program verdict. The flag cannot bypass a failure of that final verdict. With `--lib --trust-deps` the same dependency exception applies to crate proofs.
 
 ### Standalone programs
