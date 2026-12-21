@@ -122,3 +122,12 @@ These are trusted, and each is named here so nobody mistakes it for proved:
   tests them against Rattle's back ends and its MIR interpreter; they are not proved.
 - Both explorers: the prototype's, and the one being built from Rattle's interpreter
   ([rattle-fork.md](rattle-fork.md), F3).
+- That no other process has access to a file a program maps, or to its mapped memory (per Jack,
+  2026-12-21), and that the program doesn't write or truncate the file through another handle
+  while it is mapped. Under it, `std::fs::map_file`'s read-only private mapping means a fresh
+  allocation equal to the file when it was mapped, so it is a safe function. `map_file` takes a
+  `File` opened read-only and maps exactly the length `fstat` gives, failing if the file is
+  shorter once mapped. The pages are reachable only through borrows of the `Mapping`, which unmaps
+  on drop. `std` doesn't refuse the program's own other writable handles to a mapped file, so that
+  part is assumed, not checked. Breaking the assumption breaks the meaning of the mapped bytes,
+  and truncation can end the program with `SIGBUS`.
