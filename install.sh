@@ -2,7 +2,7 @@
 # Run only after Bash has received the complete installer.
 install_danger() (
 set -euo pipefail
-version=0.1.4
+version=0.1.5
 url_template='https://github.com/JackDanger/danger/releases/download/v{version}/{file}'
 url_template=${DANGER_RELEASE_URL:-$url_template}
 prefix=${DANGER_PREFIX:-$HOME/.danger}
@@ -59,8 +59,8 @@ else
   done
 fi
 # Pin the default hosted manifest independently of the archive download.
-if [ -z "$archive" ] && [ -z "${DANGER_RELEASE_URL:-}" ] && [ "$version" = 0.1.4 ]; then
-  [ "$(digest "$tmp/SHA256SUMS")" = "d24be0c2976d3341d79da707091ce2808d19abc73b6b571619fa267b7f2bd4ba" ] || fail "unexpected checksum manifest"
+if [ -z "$archive" ] && [ -z "${DANGER_RELEASE_URL:-}" ] && [ "$version" = 0.1.5 ]; then
+  [ "$(digest "$tmp/SHA256SUMS")" = "499cc966483e7a5dc5938920dfecb076f8d4bd821d16cedc5fc768c86a23017f" ] || fail "unexpected checksum manifest"
 fi
 expected=$(awk -v file="$file" '$2==file || $2=="*"file {print $1}' "$tmp/SHA256SUMS")
 [ -n "$expected" ] && [ "$(digest "$tmp/$file")" = "$expected" ] || fail "checksum mismatch for $file"
