@@ -25,14 +25,14 @@ Median **milliseconds per run** on my AMD EPYC 7282. Lower is faster
 
 | Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc |
 |---|---:|---:|---:|---:|---:|---:|
-| Shared counter | _0.79_ | 57.20 | 45.77 | _1.16_ | 42.89 | 42.12 |
-| Peterson’s lock | _34.04_ | 39.38 | 50.98 | _19.69_ | 27.81 | 34.73 |
-| Single-slot handoff | _28.11_ | 28.78 | 39.21 | _23.18_ | 23.24 | 36.94 |
-| Fixed-input checksum | _0.78_ | 34.81 | 35.21 | _1.14_ | 26.50 | 27.63 |
-| Self-delivery | _4.59_ | 9.92 | 12.31 | _7.91_ | 11.21 | 14.60 |
-| Two-thread stream | _1.71_ | 5.00 | 5.08 | _2.67_ | 4.99 | 10.76 |
-| Single-owner mutex | _0.73_ | 24.83 | 25.07 | _1.12_ | 22.79 | 24.31 |
-| [Eight workers, runtime inputs](bench/agent/blocks/README.md) | — | — | — | _24.20_ | 83.18 | 85.08 |
+| [Shared counter](bench/agent/counter/counter.dg) | _0.79_ | 57.20 | 45.77 | _1.16_ | 42.89 | 42.12 |
+| [Peterson’s lock](examples/peterson.dg) | _34.04_ | 39.38 | 50.98 | _19.69_ | 27.81 | 34.73 |
+| [Single-slot handoff](bench/agent/handoff/handoff.dg) | _28.11_ | 28.78 | 39.21 | _23.18_ | 23.24 | 36.94 |
+| [Fixed-input checksum](bench/agent/checksum/checksum.dg) | _0.78_ | 34.81 | 35.21 | _1.14_ | 26.50 | 27.63 |
+| [Self-delivery](bench/native/inbox.dg) | _4.59_ | 9.92 | 12.31 | _7.91_ | 11.21 | 14.60 |
+| [Two-thread stream](bench/native/stream.dg) | _1.71_ | 5.00 | 5.08 | _2.67_ | 4.99 | 10.76 |
+| [Single-owner mutex](bench/native/ordinary_lock.dg) | _0.73_ | 24.83 | 25.07 | _1.12_ | 22.79 | 24.31 |
+| [Eight workers, runtime inputs](bench/agent/blocks/blocks.dg) | — | — | — | _24.20_ | 83.18 | 85.08 |
 
 
 The first seven workloads ran on two cores sharing L3 cache. The last used eight physical cores. On cores in **different L3 caches**.
