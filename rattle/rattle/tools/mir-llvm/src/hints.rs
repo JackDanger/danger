@@ -1,3 +1,4 @@
+// Modified by Jack Danger for Danger, 2026.
 use crate::mir::ItemId;
 use std::collections::{HashMap, HashSet};
 
@@ -68,6 +69,10 @@ impl Hints {
             }
         }
         Ok(())
+    }
+
+    pub fn prefers_inline(&self, id: ItemId) -> bool {
+        matches!(self.inlining.get(&id), Some(Inlining::Inline | Inlining::Always))
     }
 
     /// The function attributes for every instance of the function, each followed by a space.

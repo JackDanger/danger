@@ -95,6 +95,33 @@ added:
 - `noalias` on slice parameters (see "Calls and ABI"), which rests on Rust's aliasing rules rather
   than on MIR's semantics
 
+## Fixed-size array loops
+
+`IntoIter<T, N>` owns a window in an array. Its
+[invariant and iterator contract](../rattle/rattle/library/core/src/array/iter.rt)
+bound the remaining length by `N`. For `N = 2`, the AnTT lemma
+[`pair_visits`](../proofs/src/ArrayPairs.antt) proves that at most two
+guarded visits preserve the final state and the unvisited suffix. The state
+can record side effects, and the suffix matters for values with destructors.
+The lemma covers early termination and an initially empty or partially
+consumed window.
+
+The emitter looks for the inlineable array constructor, the move into
+iterator storage and the matching `next` and discriminant switch in the loop
+header. Both methods must resolve to the core array implementation with
+the constant length two. Each back edge gets the same
+`llvm.loop.unroll.full` hint. LLVM still establishes whether unrolling is
+legal. The emitter leaves the exit checks and cleanup paths in place.
+Skipping this hint for existing iterators avoids missed-transformation
+warnings for dynamic start indices. Builds without inline hints, including
+`--verified`, retain the original loop.
+
+The [differential program](../rattle/rattle/tools/mir-llvm/tests/programs/array_pairs.rs)
+checks a fresh pair, partial consumption, early return, `continue` and a
+larger array. Its output matched rustc, the interpreter, both Rattle builds
+and LLVM on x86-64 and AArch64. The proof concerns the iterator model.
+Generated code and timings are checked separately.
+
 ## Calls and ABI
 
 Inside the program, the LLVM back end uses its own calling convention. Rattle's native ABI uses

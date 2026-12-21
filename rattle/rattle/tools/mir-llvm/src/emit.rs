@@ -1,3 +1,4 @@
+// Modified by Jack Danger for Danger, 2026.
 mod arch;
 mod asm;
 mod carryless;
@@ -243,6 +244,7 @@ pub struct Module<'p> {
     statics: BTreeMap<ItemId, String>,
     static_queue: VecDeque<ItemId>,
     globals: String,
+    loop_metadata: usize,
     tables: BTreeMap<Concrete, String>,
     dispatchers: BTreeMap<DispatchKey, (String, BTreeSet<Concrete>)>,
     part_queries: BTreeSet<(u32, bool)>,
@@ -276,6 +278,7 @@ impl<'p> Module<'p> {
             statics: BTreeMap::new(),
             static_queue: VecDeque::new(),
             globals: String::new(),
+            loop_metadata: 0,
             tables: BTreeMap::new(),
             dispatchers: BTreeMap::new(),
             part_queries: BTreeSet::new(),
@@ -329,6 +332,12 @@ impl<'p> Module<'p> {
         self.instances.insert(key, instance);
         self.queue.push_back(instance);
         instance
+    }
+
+    fn is_pair_method(&self, id: ItemId, args: &[Concrete], path: &str) -> bool {
+        matches!(args, [_, n] if matches!(self.terms.node(*n), Node::Const(2)))
+            && self.hints.prefers_inline(id)
+            && self.program.functions.get(&id).is_some_and(|(name, _)| name == path)
     }
 
     fn instance_name(&self, instance: InstanceId) -> String {
@@ -1061,7 +1070,7 @@ fn bytes_constant(bytes: &[u8]) -> String {
 
 enum Scope {
     Block(String),
-    Loop(String),
+    Loop { top: String, hint: String },
 }
 
 struct LocalSlot {
@@ -1078,6 +1087,8 @@ pub struct FunctionEmitter<'m, 'p> {
     code: String,
     parameters: Vec<String>,
     scopes: Vec<Scope>,
+    /// A newly constructed array iterator, until the first operation on it.
+    fresh_pair: Option<Local>,
     next: u32,
     terminated: bool,
     result_pass: Pass,
@@ -1120,6 +1131,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             code: String::new(),
             parameters: Vec::new(),
             scopes: Vec::new(),
+            fresh_pair: None,
             next: 0,
             terminated: false,
             result_pass: signature.result,
@@ -1655,6 +1667,14 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
     }
 
     fn statement(&mut self, statement: &Statement) -> Result<()> {
+        // Follow into_iter() through the storage binding in a lowered for
+        // loop. Any intervening use could already have consumed an item.
+        self.fresh_pair = match (self.fresh_pair, statement) {
+            (pair, Statement::Block(_) | Statement::WithStorage(..) | Statement::Loop(_)) => pair,
+            (Some(value), Statement::Store(Place { pointer: Operand::Copy(local), projections, .. }, Operand::Copy(from)))
+                if value == *from && projections.is_empty() => Some(*local),
+            _ => None,
+        };
         match statement {
             Statement::Assign(target, rvalue) => {
                 let target_ty = self.locals[*target as usize].ty;
@@ -1750,21 +1770,18 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             Statement::Loop(body) => {
                 let top = self.label();
                 self.start_block(&top);
-                self.scopes.push(Scope::Loop(top.clone()));
+                let hint = self.loop_hint(body);
+                self.scopes.push(Scope::Loop { top, hint });
                 self.body(body)?;
-                self.scopes.pop();
                 if !self.terminated {
-                    self.terminate(&format!("br label %{top}"));
+                    self.branch_to_scope(self.scopes.len() - 1);
                 }
+                self.scopes.pop();
                 Ok(())
             }
             Statement::Exit(depth) => {
                 let index = self.scopes.len().checked_sub(1 + *depth as usize).ok_or("an exit past the function")?;
-                let target = match &self.scopes[index] {
-                    Scope::Block(end) => end.clone(),
-                    Scope::Loop(top) => top.clone(),
-                };
-                self.terminate(&format!("br label %{target}"));
+                self.branch_to_scope(index);
                 Ok(())
             }
             Statement::Return(operand) => {
@@ -2502,8 +2519,41 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             .collect()
     }
 
-    fn static_callee(&mut self, callee: &FunctionRef) -> Result<(InstanceId, Signature)> {
-        let (id, arguments) = match callee {
+    fn branch_to_scope(&mut self, index: usize) {
+        let branch = match &self.scopes[index] {
+            Scope::Block(end) => format!("br label %{end}"),
+            Scope::Loop { top, hint } => format!("br label %{top}{hint}"),
+        };
+        self.terminate(&branch);
+    }
+
+    /// Ask LLVM to unroll a for-loop over a fresh pair if it can establish
+    /// the trip count. Never assert two iterations or skip the final check.
+    fn loop_hint(&mut self, body: &[Statement]) -> String {
+        let Some(pair) = self.fresh_pair.take() else { return String::new() };
+        let [
+            Statement::Assign(receiver, Rvalue::AddressOf(place)),
+            Statement::Call(result, callee, inputs),
+            Statement::Assign(tag, Rvalue::VariantOf(Operand::Copy(from))),
+            Statement::Switch(Operand::Copy(test), ..),
+            ..
+        ] = body else { return String::new() };
+        if place.pointer == Operand::Copy(pair) && place.projections.is_empty()
+            && inputs.as_slice() == [Operand::Copy(*receiver)]
+            && result == from && tag == test
+            && let Ok((id, args)) = self.static_arguments(callee)
+            && self.module.is_pair_method(id, &args, "core::array::iter::impl-Iterator-for-IntoIter-T-N::next")
+        {
+            let id = self.module.loop_metadata;
+            self.module.loop_metadata += 1;
+            writeln!(self.module.globals, "!{id} = distinct !{{!{id}, !{{!\"llvm.loop.unroll.full\"}}}}").unwrap();
+            return format!(", !llvm.loop !{id}");
+        }
+        String::new()
+    }
+
+    fn static_arguments(&mut self, callee: &FunctionRef) -> Result<(ItemId, Vec<Concrete>)> {
+        Ok(match callee {
             FunctionRef::Function(id, arguments) => (*id, self.known_arguments(arguments)?),
             FunctionRef::Method(GenericArg::Known(witness), trait_id, index, extra) => {
                 let witness = self.module.terms.lookup(&self.environment, *witness)?;
@@ -2512,7 +2562,11 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 (id, arguments)
             }
             _ => return Err("not a static callee".into()),
-        };
+        })
+    }
+
+    fn static_callee(&mut self, callee: &FunctionRef) -> Result<(InstanceId, Signature)> {
+        let (id, arguments) = self.static_arguments(callee)?;
         let program = self.module.program;
         let (_, function) = program.functions.get(&id).ok_or_else(|| format!("no MIR for {id:#x}"))?;
         let environment = self.module.terms.instantiate(&function.generics, &arguments);
@@ -2620,6 +2674,10 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                     return Ok(());
                 }
                 let (instance, signature) = self.static_callee(callee)?;
+                let (id, generics) = &self.module.instance_list[instance.0];
+                if self.module.is_pair_method(*id, generics, "core::array::iter::impl-IntoIterator-for-T-N::into_iter") {
+                    self.fresh_pair = Some(target);
+                }
                 let name = self.module.instance_name(instance);
                 let (texts, _) = self.argument_list(arguments, Some(&signature.parameters))?;
                 self.finish_call(target, &name, signature.result, None, texts)

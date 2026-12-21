@@ -73,3 +73,10 @@ allowed exactly when this candidate is consistent.
 ## Single-slot publication
 
 [SingleSlot.antt](src/SingleSlot.antt) checks the packed protocol described in [the native compiler design](../PROTOTYPE.md#a-single-reusable-slot). It requires one producer and one consumer, a hidden write before publication and a payload below a representable exclusive endpoint.
+
+## Array iteration
+
+[ArrayPairs.antt](src/ArrayPairs.antt) proves that two guarded visits to a
+window of at most two elements have the same effects and remaining elements
+as ordinary iteration. The [LLVM design](../docs/llvm-backend.md#fixed-size-array-loops)
+explains where the compiler requests unrolling.
