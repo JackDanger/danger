@@ -623,3 +623,55 @@ fn json_errors_remain_machine_readable_before_the_checker_starts() {
     let program_args = p.run(&["run", "missing.rs", "--", "--json"]);
     assert!(program_args.stdout.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_mixed_suite_prepares_each_module_once_and_isolates_variants() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("batch");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file(
+        "src/model.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    p.file(
+        "tools/cargo",
+        r#"#!/bin/sh
+printf '%s\n' "$1" >> "$calls"
+exec "$real_cargo" "$@"
+"#,
+    );
+    fs::set_permissions(p.0.join("tools/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    // Observe the two fully framed requests without needing a Linux compiler.
+    p.file(
+        "host",
+        r#"#!/bin/sh
+cat > "$capture"
+if grep -q '/racy' "$capture"; then
+  echo 'INVARIANT VIOLATED: `nothing_lost`'
+  echo 'RESULT: FAIL, 20 states'
+  exit 1
+fi
+echo 'RESULT: PASS, 10 states'
+"#,
+    );
+    let mut paths = vec![p.0.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let result = p
+        .cmd()
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("real_cargo", env!("CARGO"))
+        .env("calls", p.0.join("calls"))
+        .env("capture", p.0.join("capture"))
+        .env("DANGER_BUILD_HOST", "sh host")
+        .args(["test", "--json"])
+        .output()
+        .unwrap();
+    let json = stdout(result);
+    assert!(json.contains("\"passed\":2,\"failed\":0"), "{json}");
+    let calls = fs::read_to_string(p.0.join("calls")).unwrap();
+    for task in ["vendor", "metadata", "check"] {
+        assert_eq!(calls.lines().filter(|s| *s == task).count(), 1, "{calls}");
+    }
+}

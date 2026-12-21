@@ -27,7 +27,6 @@ use rewrite::{Rewriter, Scope, OUT_COPY};
 
 const BUILD_SCRIPT: &str = include_str!("../../../../scripts/cargo-build.sh");
 const VERDICT_SCRIPT: &str = include_str!("../../../../scripts/cargo-verdict.sh");
-const CHECK_SCRIPT: &str = include_str!("../../../../scripts/cargo-check.sh");
 const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
 
 /// What `danger build` was asked to build from a Cargo package.
@@ -49,22 +48,8 @@ pub struct Request {
     pub selection: Selection,
 }
 
-/// What `danger check` / `danger test` was asked to model-check inside a Cargo package.
-pub struct CheckRequest {
-    pub manifest: PathBuf,
-    pub module: Option<String>,
-    pub model: Option<String>,
-    pub explore_rust: bool,
-    pub spec: Option<String>,
-    pub variants: Vec<String>,
-    pub fine: bool,
-    pub bin: Option<String>,
-    pub lib: bool,
-    pub selection: Selection,
-    pub passthrough: Vec<String>,
-    /// When true, stream the explorer's output directly to stdout/stderr.
-    pub stream: bool,
-}
+mod check;
+pub(crate) use check::{check, prepare_check};
 
 pub(crate) fn module_name(name: &str) -> String {
     let name = name.trim().trim_start_matches("crate::").trim_start_matches("src/").trim_end_matches(".dg");
@@ -440,7 +425,7 @@ fn prepare(
     units: &[Unit],
     outputs: &HashMap<String, scripts::Output>,
     macros: &HashMap<String, host::MacroCrate>,
-    model_check: Option<(&str, &[String], Option<&str>)>,
+    model_check: Option<&str>,
 ) -> Result<Prepared, String> {
     let dir = work.join("prepared");
     if dir.exists() {
@@ -503,20 +488,12 @@ fn prepare(
         expansions += rewriter.expansions;
 
         if unit_index == last_index {
-            if let Some((module, variants, spec)) = model_check {
+            if let Some(module) = model_check {
                 let copy_root = copy.join(&relative);
                 let current = std::fs::read_to_string(&copy_root).map_err(|e| format!("cannot read {}: {e}", copy_root.display()))?;
                 let rewritten = rewrite_main_for_model(&current, module);
                 std::fs::write(&copy_root, rewritten).map_err(|e| format!("cannot write {}: {e}", copy_root.display()))?;
                 promote_module_visibility(&copy, &root_folder, module);
-                for variant in variants {
-                    options.push("--feature".to_string());
-                    options.push(format!("{}/{variant}", unit.name));
-                }
-                if let Some(spec) = spec {
-                    options.push("--feature".to_string());
-                    options.push(format!("{}/danger_spec_{spec}", unit.name));
-                }
             }
         }
 
@@ -740,172 +717,6 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
     }
     backend::write_executable(&output, &built)?;
     Ok(Product::Executable(output))
-}
-
-fn shell_quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\"'\"'"))
-}
-
-/// Model-checks one `.dg` module inside a Cargo package on the build host.
-pub fn check(request: &CheckRequest) -> Result<backend::ExploreOutput, String> {
-    let started = Instant::now();
-    let package_dir = request.manifest.parent().map(Path::to_path_buf).unwrap_or_default();
-    let modules = model_modules(&package_dir)?;
-    let rust = modules.is_empty();
-    if rust && (request.module.is_some() || request.model.is_some() || request.spec.is_some() || !request.variants.is_empty()) {
-        return Err(format!("{} contains no .dg models under src/. Pass a .dg file or select a package with -p NAME.", request.manifest.display()));
-    }
-    if rust && !request.explore_rust {
-        return Err("no .dg models found. Add --explorer mir to explore a Rust binary, or --cargo for a Rust type check.".into());
-    }
-    if rust && request.lib {
-        return Err("the MIR explorer needs an entry point. Select an executable with --bin NAME.".into());
-    }
-    let root_name = request.manifest.display();
-    let chosen_module = match &request.module {
-        Some(wanted) => {
-            let normalized = module_name(wanted);
-            if modules.iter().any(|(name, _)| name == &normalized) {
-                normalized
-            } else {
-                let listed: Vec<&str> = modules.iter().map(|(n, _)| if n.is_empty() { "<root>" } else { n.as_str() }).collect();
-                return Err(format!(
-                    "{} has no .dg module `{wanted}`; found: {}",
-                    root_name,
-                    listed.join(", ")
-                ));
-            }
-        }
-        None if rust => String::new(),
-        None if modules.len() == 1 => modules[0].0.clone(),
-        None => {
-            let listed: Vec<&str> = modules.iter().map(|(n, _)| if n.is_empty() { "<root>" } else { n.as_str() }).collect();
-            return Err(format!(
-                "{} has several .dg modules ({}); pick one with `--module NAME`, or run `danger test {}` to check all of them",
-                root_name,
-                listed.join(", "),
-                request.manifest.display()
-            ));
-        }
-    };
-
-    let mut variants = request.variants.clone();
-    if !rust && (!variants.is_empty() || request.model.is_some() || request.spec.is_some()) {
-        let (_, path) = modules.iter().find(|(name, _)| name == &chosen_module).ok_or("missing model file")?;
-        let source = crate::Source::load(path)?;
-        source.known_variants(&variants)?;
-        if let Some(model) = &request.model {
-            if !source.program.models.iter().any(|m| m.name.as_ref() == Some(model)) {
-                return Err(format!("{}: no `model {model}`", path.display()));
-            }
-            variants.push(model.clone());
-        }
-        if let Some(spec) = &request.spec {
-            if !source.program.specs.iter().any(|s| s.name == *spec) {
-                return Err(format!("{}: no `spec {spec}`", path.display()));
-            }
-        }
-    }
-    let host = backend::BuildHost::choose()?;
-    let (work, _lock) = crate::home::project_cache(&request.manifest)?;
-    let graph = Graph::load(&request.manifest, &work, &request.selection)?;
-    let root_pkg = graph.package(&graph.root)?;
-    // Pick which target owns the module: explicit --lib/--bin, or prefer the target whose root
-    // mentions the top-level module segment, falling back to lib if present else the sole bin.
-    let top_segment = chosen_module.split("::").next().unwrap_or("");
-    let target_mentions = |target: &Target| -> bool {
-        if top_segment.is_empty() {
-            return target.root.extension().is_some_and(|e| e == "dg");
-        }
-        std::fs::read_to_string(&target.root)
-            .ok()
-            .is_some_and(|text| text.contains(&format!("mod {top_segment};")) || text.contains(&format!("mod {top_segment} ")))
-    };
-    let (use_lib, use_bin) = if rust {
-        (false, request.bin.clone())
-    } else if request.lib {
-        (true, None)
-    } else if let Some(bin) = &request.bin {
-        (false, Some(bin.clone()))
-    } else if root_pkg.lib.as_ref().is_some_and(target_mentions) {
-        (true, None)
-    } else if let Some(bin) = root_pkg.bins.iter().find(|b| target_mentions(b)) {
-        (false, Some(bin.name.clone()))
-    } else if root_pkg.lib.is_some() {
-        (true, None)
-    } else if root_pkg.bins.len() == 1 {
-        (false, Some(root_pkg.bins[0].name.clone()))
-    } else {
-        return Err(format!(
-            "{} has multiple targets; pass --lib or --bin NAME to select where `{chosen_module}` lives",
-            root_pkg.name
-        ));
-    };
-
-    let dummy_build = Request {
-        manifest: request.manifest.clone(),
-        bin: use_bin.clone(),
-        lib: use_lib,
-        backend: Backend::Llvm,
-        target: backend::Target::X86_64,
-        release: false,
-        verdict: false,
-        trust_deps: false,
-        target_cpu: None,
-        output: None,
-        selection: request.selection.clone(),
-    };
-    let (units, macros) = units(&graph, &dummy_build)?;
-    let bin_name = if use_lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
-    let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), false, !rust)?;
-    let crates = host::build(&graph, &outputs, &work, &macros)?;
-    let prepared = prepare(
-        &graph,
-        false,
-        &work,
-        &units,
-        &outputs,
-        &crates,
-        (!rust).then_some((chosen_module.as_str(), variants.as_slice(), request.spec.as_deref())),
-    )?;
-    if request.stream {
-        let label = if chosen_module.is_empty() { root_pkg.name.as_str() } else { chosen_module.as_str() };
-        eprintln!(
-            "danger: checking `{label}` ({} crates prepared in {:.1} s)",
-            units.len(),
-            started.elapsed().as_secs_f64()
-        );
-    }
-
-    let archive = work.join("crates.tar.gz");
-    let status = Command::new("tar")
-        .arg("-C")
-        .arg(&prepared.dir)
-        .arg("-czf")
-        .arg(&archive)
-        .args(["units", "crates.tsv", "options.txt"])
-        .status()
-        .map_err(|e| format!("cannot run tar: {e}"))?;
-    if !status.success() {
-        return Err(format!("tar could not pack {}", prepared.dir.display()));
-    }
-    let bytes = std::fs::read(&archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
-    let rust_flag = if rust { " --rust" } else { "" };
-    let fine_flag = if request.fine { " --fine" } else { "" };
-    let extra_args: String = request.passthrough.iter().map(|a| format!(" {}", shell_quote(a))).collect();
-    let program = &prepared.program;
-    let script = format!(
-        "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"$builds/cargo-check-{program}.XXXXXX\")\n\
-         trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
-         base64 -d > \"$dir/crates.tar.gz\" <<'{END_OF_TEXT}'\n{}{END_OF_TEXT}\n\
-         tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
-         cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
-         cat > \"$dir/cargo-check.sh\" <<'{END_OF_TEXT}'\n{CHECK_SCRIPT}{END_OF_TEXT}\n\
-         bash \"$dir/cargo-check.sh\"{rust_flag}{fine_flag} \"$dir\" --{extra_args}\n",
-        base64(&bytes)
-    );
-    let output = host.run(script, if request.stream { backend::Capture::Stream } else { backend::Capture::Both })?;
-    Ok(output.into())
 }
 
 #[cfg(test)]

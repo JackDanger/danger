@@ -86,28 +86,25 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
                 expected: Verdict::Pass,
             });
         }
-        for case in cases {
-            let label = if module.is_empty() { "<root>" } else { &module };
-            if inv.list {
-                report.plan(Some(label), &case);
-                continue;
+        for case in &cases {
+            source.validate_case(&case.variants, case.model.as_deref(), case.spec.as_deref())?;
+        }
+        let label = if module.is_empty() { "<root>" } else { &module };
+        if inv.list {
+            for case in &cases {
+                report.plan(Some(label), case);
             }
+            continue;
+        }
+        if cases.is_empty() {
+            continue;
+        }
+        let program = cargo::prepare_check(inv, &manifest, Some(&module))?;
+        for case in cases {
             let progress = report.checking(&case);
             let started = Instant::now();
-            let output = cargo::check(&cargo::CheckRequest {
-                manifest: manifest.clone(),
-                module: Some(module.clone()),
-                model: case.model.clone(),
-                explore_rust: false,
-                spec: case.spec.clone(),
-                variants: case.variants.clone(),
-                fine: inv.fine,
-                bin: inv.bin.clone(),
-                lib: inv.lib,
-                selection: inv.selection.clone(),
-                passthrough: inv.passthrough.clone(),
-                stream: false,
-            })?;
+            let output =
+                program.run(&case.variants, case.model.as_deref(), case.spec.as_deref())?;
             drop(progress);
             report.record(Some(label), &case, output, started.elapsed());
         }
@@ -126,7 +123,7 @@ pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String
     let mut previous: Option<&Case> = None;
     let mut binary = PathBuf::new();
     for case in &cases {
-        source.known_variants(&case.variants)?;
+        source.validate_case(&case.variants, case.model.as_deref(), case.spec.as_deref())?;
         if inv.list {
             report.plan(None, case);
             continue;

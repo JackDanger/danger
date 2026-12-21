@@ -256,6 +256,21 @@ impl Source {
         Err(format!("{} has no `variant {v};` ({declared})", self.display))
     }
 
+    fn validate_case(&self, variants: &[String], model: Option<&str>, spec: Option<&str>) -> Result<(), String> {
+        self.known_variants(variants)?;
+        if let Some(name) = model {
+            if !self.program.models.iter().any(|m| m.name.as_deref() == Some(name)) {
+                return Err(format!("{}: no `model {name} {{ .. }}` block", self.display));
+            }
+        }
+        if let Some(name) = spec {
+            if !self.program.specs.iter().any(|sp| sp.name == name) {
+                return Err(format!("{}: no `spec {name}`", self.display));
+            }
+        }
+        Ok(())
+    }
+
     fn drive_native(&self, invocation: &Invocation) -> Result<ExitCode, String> {
         self.known_variants(&invocation.variants)?;
         let backend = invocation.backend.unwrap_or(Backend::Rustc);
@@ -329,20 +344,7 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
             if invocation.explorer == Some(Explorer::Prototype) {
                 return Err("Cargo packages use the MIR explorer; omit --explorer or pass --explorer mir".to_string());
             }
-            let output = cargo::check(&cargo::CheckRequest {
-                manifest,
-                module: invocation.module.clone(),
-                model: invocation.model.clone(),
-                explore_rust: invocation.explorer == Some(Explorer::Mir),
-                spec: invocation.spec.clone(),
-                variants: invocation.variants.clone(),
-                fine: invocation.fine,
-                bin: invocation.bin.clone(),
-                lib: invocation.lib,
-                selection: invocation.selection.clone(),
-                passthrough: invocation.passthrough.clone(),
-                stream: !invocation.json,
-            })?;
+            let output = cargo::check(invocation, &manifest)?;
             return Ok(cli::report::check(invocation, "mir", output));
         }
         "test" => {
@@ -635,23 +637,13 @@ fn drive() -> Result<ExitCode, String> {
     }
     let mut source = Source::load(&invocation.file)?;
     source.show_timings = invocation.verbose;
-    if let Some(spec) = &invocation.spec {
-        if !source.program.specs.iter().any(|sp| sp.name == *spec) {
-            return Err(format!("{}: no `spec {spec}`", source.display));
-        }
-    }
+    source.validate_case(&invocation.variants, invocation.model.as_deref(), invocation.spec.as_deref())?;
     let _lock = if invocation.list || invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
     let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
     if invocation.command == "test" {
         return suite::file(&invocation, &source);
     }
     if invocation.command == "check" && explorer == Explorer::Mir {
-        source.known_variants(&invocation.variants)?;
-        if let Some(m) = &invocation.model {
-            if !source.program.models.iter().any(|mc| mc.name.as_deref() == Some(m.as_str())) {
-                return Err(format!("{}: no `model {m} {{ .. }}` block", source.display));
-            }
-        }
         let started = Instant::now();
         let output = backend::Explore {
             source: &invocation.file,
