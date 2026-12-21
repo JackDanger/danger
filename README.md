@@ -11,10 +11,191 @@ together in the spec: what the binary does on real threads, and a TLA+-style tra
 derived from the same code. `danger check` explores the second one. There is no separate `.tla`
 file to drift out of date and no hand-written P harness.
 
-This repository holds:
+## Status: prototype and final
+
+Danger is pre-release. Two implementations exist, and this README says which one each command
+uses.
+
+| | What it is | Status |
+|---|---|---|
+| **The prototype**, `danger` (`crates/dangerc`, `crates/danger-rt`) | Lowers a `.dg` file to two Rust programs: a native one, which rustc or the fork compiles, and a model, which `danger check` explores exhaustively. | Works for every example. It is the reference that the fork is measured against, and it is retired once the fork passes its gates. |
+| **The fork**, `danger-fork` and `rattle` ([docs/rattle-fork.md](docs/rattle-fork.md)) | A fork of Rattle that reads `.dg` files itself: a proved parser, a native lowering, and an explorer over the same MIR the native build runs. | Danger's final form, unfinished. Its explorer is bounded by preemptions, so a correct program ends `INCOMPLETE`, not `PASS`; refinement, specs and strong fairness are not ported yet ([docs/explorer.md](docs/explorer.md)). |
+| **Release verdicts**, `danger build --release` with `rattle`, `rattle-o3` or `llvm` | Rattle proves the native program memory-safe before it links. | Works today, on x86-64, for the native Rust the prototype emits. |
+| **The language**, grammar v3 ([docs/syntax-v3.md](docs/syntax-v3.md)) | The design. | Final in intent. Its section "The prototype" lists what `danger` implements differently and its limits. |
+
+## Getting started
+
+This takes about ten minutes: install, write a program with a race, watch `danger check` find it,
+fix it, and build it.
+
+### 1. Install
+
+You need Linux on x86-64 or AArch64, and Rust's `cargo` and `rustc` ([rustup.rs](https://rustup.rs)),
+which `danger check` uses to compile each model.
+
+**From a release archive.** `install.sh` downloads the archive for your machine, checks its
+SHA-256 against the release's `SHA256SUMS`, and unpacks it into `~/.danger`:
+
+```
+./install.sh --go-ahead
+export PATH="$HOME/.danger/bin:$PATH"
+danger --help
+```
+
+Danger has no public release yet, so `install.sh` runs only with `--go-ahead`, which says the
+maintainer gave you one. Given an archive and its `SHA256SUMS` directly, install them with
+`./install.sh --go-ahead --archive danger-VERSION-TARGET.tar.gz --sums SHA256SUMS`.
+
+The x86-64 archive includes the fork's prebuilt toolchain: the trusted compiler, its proof kits,
+the standard library in debug and release modes, and `tools/mir-llvm` with its runtime. With it
+you skip the fork's bootstrap and Bazel. The fork's compiler runs on x86-64 Linux only, so the
+AArch64 archive has `danger` and the runtime, which check programs and build them with rustc.
+
+**From a checkout.** `./danger` in the checkout's top directory builds the prototype with Cargo
+on first use and runs it:
+
+```
+git clone https://github.com/JackDanger/danger.git
+danger/danger --help
+```
+
+A checkout has no fork toolchain. Its `rattle`, `rattle-o3` and `llvm` back ends run on a build
+host that `DANGER_BUILD_HOST` names (see [Back ends](#back-ends)), or on a toolchain from the
+x86-64 archive that `DANGER_TOOLCHAIN` names.
+
+What each command needs:
+
+| Command | Needs |
+|---|---|
+| `danger check`, `danger test` | cargo and rustc |
+| `danger build`, `danger run` with `--backend rustc` (the default) | rustc |
+| `--backend rattle` or `rattle-o3` | the x86-64 toolchain |
+| `--backend llvm` | the x86-64 toolchain, `clang-19` and `ld.lld` (Debian and Ubuntu: `clang-19 lld-19`) |
+| running an `--target aarch64` build on x86-64 | `qemu-aarch64` (`qemu-user`) |
+| `danger-fork` | the x86-64 toolchain |
+
+### 2. Write a program
+
+Save this as `counter.dg`. Two workers each add one to a shared counter, and an invariant says
+that once both are done, the counter is 2:
+
+```
+shared count: u64 = 0;
+
+proc worker[i in 0..2] {
+    let seen: u64 = load count;
+    store count = seen + 1;
+}
+
+invariant nothing_lost: !(worker[0].done() && worker[1].done()) || count == 2;
+```
+
+`shared` declares state the workers share; as a `u64` it is an atomic, read with `load` and
+written with `store`. `proc worker[i in 0..2]` is two processes, each a thread when the program
+runs natively. The `invariant` must hold in every state the program can reach.
+
+### 3. Check it
+
+```
+danger check counter.dg
+```
+
+The check fails with ``INVARIANT VIOLATED: `nothing_lost` ``, then prints a shortest trace to the
+failure: the initial state, then each step's process, the statement it moved from and to, and
+each variable it changed, as `old -> new`. In this one both workers load 0 before either stores,
+so both store 1 and one update is lost. The last lines are `RESULT: FAIL` and what to do next, and
+the exit status is 1.
+
+### 4. Fix it
+
+Replace the two lines in the worker with one atomic read-modify-write:
+
+```
+proc worker[i in 0..2] {
+    fetch count += 1;
+}
+```
+
+```
+danger check counter.dg
+```
+
+Now it ends `RESULT: PASS`, after exploring every interleaving of the two workers.
+
+### 5. Keep the bug as a variant, and state what you expect
+
+A `variant` keeps a bug in the file, off unless selected. `expect` lines record each variant's
+verdict, and `danger test` checks all of them:
+
+```
+variant racy;
+
+shared count: u64 = 0;
+
+proc worker[i in 0..2] {
+    if racy {
+        let seen: u64 = load count;
+        store count = seen + 1;
+    } else {
+        fetch count += 1;
+    }
+}
+
+invariant nothing_lost: !(worker[0].done() && worker[1].done()) || count == 2;
+
+expect [] => pass;
+expect [racy] => violates nothing_lost;
+```
+
+```
+danger check counter.dg --variant racy
+danger test counter.dg
+```
+
+`danger test` runs each expectation twice, once with sends and unlocks joined to the step before
+them and once with `--fine`, where each is its own step, and both must agree.
+
+### 6. Build and run it
+
+```
+danger run counter.dg                                   # rustc, then runs it on two threads
+danger build counter.dg --release                       # rustc -O; prints the executable's path
+danger build counter.dg --backend rattle-o3 --release   # the fork's back end, with a verdict
+danger build counter.dg --backend llvm --release        # mir-llvm and clang-19, with a verdict
+```
+
+Native builds erase what only the model needs. A release build with `rattle`, `rattle-o3` or
+`llvm` carries a **verdict**: before it links, Rattle proves the program memory-safe, or the build
+fails ([Verdicts](#verdicts)). `--unproved` skips the proof.
+
+### 7. The fork path
+
+With the x86-64 archive, `danger-fork` runs the fork on the `.dg` file directly, with no Rust in
+between:
+
+```
+danger-fork check counter.dg --variant racy     # FAIL, with a trace
+danger-fork check counter.dg                    # INCOMPLETE: nothing fails within 2 preemptions
+danger-fork build counter.dg --backend rattle-o3
+```
+
+`danger-fork check` explores runs with at most `--preemptions` switches away from a thread that
+could go on (default 2). Within that bound a bug is a `FAIL`; a correct program ends `INCOMPLETE`,
+because runs past the bound were not explored. `--unbounded` lifts it.
+
+### Next
+
+[docs/tutorial.md](docs/tutorial.md) teaches the rest of the language on five of the examples:
+mailboxes, machines and monitors, leads-to properties and fairness, refinement of a spec, and
+memory orderings, with what each verdict establishes. `danger --help` lists every command and
+option. When a check fails, the output names the property, says what kind of failure it is, and
+prints the trace.
+
+## What is in this repository
 
 | | |
 |---|---|
+| [docs/tutorial.md](docs/tutorial.md) | The tutorial. |
 | [DESIGN.md](DESIGN.md) | The language design. Section 2 gives the step semantics, the mover table and the reduction theorem, section 3 the language layers, section 6 the compile-time architecture. |
 | [docs/power.md](docs/power.md) | Whether Danger is more powerful than Rust and Rattle, part by part: what is proved, what a script reruns, and where the answer is still no. |
 | [docs/design-review.md](docs/design-review.md) | A critical review of design v1 by Claude Fable 5.2. It found real soundness bugs, and the design and the prototype were both changed to fix them. |
@@ -25,8 +206,10 @@ This repository holds:
 | [docs/roadmap.md](docs/roadmap.md) | The fallback: a standalone compiler on LLVM. |
 | `crates/dangerc` | The prototype compiler (the `danger` command). |
 | `crates/danger-rt` | The native runtime and the model checker. |
-| `scripts/` | `verify.sh` checks every example's expectations; `backends.sh` runs every example on every back end; `rattle-build.sh` builds with the Rattle fork on its build host. |
-| `examples/` | Six concurrent programs, each with bugs injected behind variants and the expected verdicts stated in the file. |
+| `scripts/` | `verify.sh` checks every example's expectations; `backends.sh` runs every example on every back end; `rattle-build.sh` builds with the Rattle fork; `fork.sh` is `danger-fork`; `release.sh` makes the release archives. |
+| `install.sh` | Installs a release archive. |
+| [docs/publishing.md](docs/publishing.md) | The decisions to make before Danger goes public. |
+| `examples/` | Concurrent programs, each with bugs injected behind variants and the expected verdicts stated in the file. |
 
 ## What the prototype is, honestly
 
@@ -137,7 +320,9 @@ scripts/backends.sh --rounds 11 --variant crossbeam_fix examples/mpmc_queue.dg  
 | `rattle-o3` | `rattle build -O3` | the build host |
 | `llvm` | `rattle mir`, then the fork's `tools/mir-llvm`, `clang-19 -O3` and `lld`; x86-64 or AArch64 | the build host |
 
-The Rattle back ends run on the build host, CT 222 on diligence, which keeps `build/rattle`.
+A `danger` installed from the x86-64 archive runs these back ends here, with the toolchain beside
+it, and sets the paths below to that toolchain's. In a checkout, the Rattle back ends run on the
+build host, CT 222 on diligence, which keeps `build/rattle`.
 `danger build` pipes a bash script to `DANGER_BUILD_HOST`, a shell command that runs its standard
 input there, and reads the executable back from its standard output. The default is
 `ssh -o BatchMode=yes diligence "pct exec 222 -- su - builder -c 'bash -s'"`; on the host itself,
