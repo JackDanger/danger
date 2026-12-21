@@ -50,9 +50,11 @@ const VALUES: &[(&str, &str)] = &[
 
 fn flags(cmd: &str) -> String {
     let opts = match super::projects::alias(cmd) {
-        "build" => format!("{CARGO} {BUILD} --lib --workspace --all-targets --jobs --profile"),
-        "run" => format!("{CARGO} {BUILD} --on-host"),
-        "check" => format!("{CARGO} {CHECK} --model --variant --spec"),
+        "build" => format!(
+            "{CARGO} {BUILD} --rattle-deps --lib --workspace --all-targets --jobs --profile"
+        ),
+        "run" => format!("{CARGO} {BUILD} --rattle-deps --on-host"),
+        "check" => format!("{CARGO} {CHECK} --rattle-deps --model --variant --spec"),
         "test" => format!("{CARGO} {CHECK} --quick --list --no-run --no-fail-fast"),
         "new" | "init" => "--rattle --lib --bin --edition --name --vcs --offline".into(),
         "demo" => "--source --trace".into(),

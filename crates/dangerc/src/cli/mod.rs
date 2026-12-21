@@ -223,6 +223,12 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
             Some(path) if path.is_dir() && rattle_entry(&path) == Some("src/lib.rt") => {
                 println!("Rattle library  {}\n", path.display());
                 hint("danger check", "Type-check src/lib.rt");
+                if path.join("BUILD.bazel").is_file() {
+                    hint(
+                        "danger check --rattle-deps",
+                        "Include declared local Rattle libraries",
+                    );
+                }
                 hint(
                     "danger build --verdict",
                     "Check the crate's proofs with a proof kit",
@@ -237,6 +243,12 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
                 hint("danger build", "Compile src/main.rt for Linux");
                 hint(projects::rattle_run(), "Run the program");
                 hint("danger check", "Explore the program with Rattle");
+                if path.join("BUILD.bazel").is_file() {
+                    hint(
+                        "danger check --rattle-deps",
+                        "Include declared local Rattle libraries",
+                    );
+                }
                 if path.join("src/lib.rt").is_file() {
                     hint("danger check --lib", "Type-check src/lib.rt");
                 }

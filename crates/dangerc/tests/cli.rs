@@ -1607,3 +1607,118 @@ fn check_and_test_discover_models_in_the_selected_workspace_member() {
     stdout(p.run(&["check", "-p", "tiny-app", "--offline"]));
     assert!(stdout(p.run(&["test", "-p", "tiny-app", "small_test"])).contains("small_test"));
 }
+
+#[cfg(unix)]
+#[test]
+fn local_rattle_deps_stage_only_declared_modules_in_order_and_never_fallback_on_proofs() {
+    let p = Project::new("rattle-deps");
+    p.file("MODULE.bazel", "");
+    p.file(
+        "app/BUILD.bazel",
+        r#"rattle_library(name = "math", deps = ["//common", "//library/std"])"#,
+    );
+    p.file("app/src/lib.rt", "pub fn f() -> u8 { common::answer() }");
+    p.file("common/BUILD.bazel", "rattle_library(name = \"common\")");
+    p.file(
+        "common/src/lib.rt",
+        "mod more; pub fn answer() -> u8 { more::value() }",
+    );
+    p.file("common/src/more.rt", "pub fn value() -> u8 { 42 }");
+    p.file("common/src/private.rt", "do not stage");
+    p.file("common/src/unrelated.txt", "do not stage");
+    let capture = "cat > script; echo compiled";
+    let run = |args: &[&str]| {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", capture)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        vec!["build", "app", "--rattle-deps", "--verdict"],
+        vec!["build", "--rattle-deps", "app", "-r"],
+    ] {
+        assert!(error(run(&args)).contains("--unproved"));
+        assert!(!p.0.join("script").exists());
+    }
+    let res = stdout(run(&["check", "--rattle-deps", "app", "--json"]));
+    assert!(
+        res.contains(r#""outcome":"type_checked""#) && res.contains(r#""verdict":null"#),
+        "{res}"
+    );
+    let script = fs::read_to_string(p.0.join("script")).unwrap();
+    assert!(!script.contains("rattle-deps-") && script.contains("cargo-math.XXXXXX"));
+    let archive = script
+        .lines()
+        .skip_while(|s| !s.contains("base64 -d > \"$dir/crates.tar.gz\""))
+        .skip(1)
+        .take_while(|s| *s != "__DANGER_END_OF_TEXT__")
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Decode the submitted payload as data. Never execute a received script.
+    let decode = if cfg!(target_os = "macos") {
+        "base64 -D"
+    } else {
+        "base64 -d"
+    };
+    p.file("payload", &format!("{archive}\n"));
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "mkdir sent && {decode} < payload | tar -xzf - -C sent"
+        ))
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    stdout(output);
+    let sent = p.0.join("sent");
+    assert_eq!(
+        fs::read_to_string(sent.join("crates.tsv")).unwrap(),
+        "common\tunits/common/src/lib.rt\t-\nmath\tunits/math/src/lib.rt\tcommon\n"
+    );
+    assert!(sent.join("units/common/src/more.rt").is_file());
+    assert!(
+        !sent.join("units/common/src/private.rt").exists()
+            && !sent.join("units/common/src/unrelated.txt").exists()
+    );
+    assert!(!sent.join("units/common/BUILD.bazel").exists());
+    assert!(!p.0.join("app/target").exists());
+    assert_eq!(
+        fs::read_dir(p.0.join("cache/danger-build/stage"))
+            .unwrap()
+            .count(),
+        0
+    );
+    fs::remove_file(p.0.join("script")).unwrap();
+    p.file(
+        "common/BUILD.bazel",
+        "rattle_library(name = \"common\", deps = select({}))",
+    );
+    assert!(error(run(&["check", "app", "--rattle-deps"])).contains("literal"));
+    assert!(!p.0.join("script").exists());
+    p.file("common/BUILD.bazel", "rattle_library(name = \"common\")");
+    fs::remove_file(p.0.join("common/src/more.rt")).unwrap();
+    std::os::unix::fs::symlink("private.rt", p.0.join("common/src/more.rt")).unwrap();
+    assert!(error(run(&["check", "app", "--rattle-deps"])).contains("symlink"));
+    assert!(!p.0.join("script").exists());
+    assert_eq!(
+        fs::read_dir(p.0.join("cache/danger-build/stage"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn rattle_deps_require_a_rattle_crate() {
+    let p = Project::new("rattle-deps-help");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file("src/lib.rt", "pub fn value() {}");
+    for cmd in ["build", "run", "check"] {
+        assert!(stdout(p.run(&[cmd, "--help"])).contains("--rattle-deps"));
+        assert!(error(p.run(&[cmd, "--rattle-deps", "src/main.rs"])).contains("Rattle project"));
+    }
+    assert!(error(p.run(&["build", "--rattle-deps"])).contains("Rattle project"));
+    assert!(error(p.run(&["check", "--rattle-deps", "src/lib.rt"])).contains("BUILD.bazel"));
+}

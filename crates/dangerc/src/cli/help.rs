@@ -75,6 +75,7 @@ Cargo projects
   --offline controls Cargo. Rattle still uses the configured build host.
 
 Rattle and LLVM
+      --rattle-deps          Include local libraries listed in BUILD.bazel
       --target ARCH          x86_64 (default) or aarch64 (LLVM)
       --verdict              Require a safety verdict (--lib checks crates)
       --trust-deps           With --verdict, allow unproved dependencies
@@ -105,6 +106,7 @@ Use -- before flags or paths that look like source files or projects.
       --variant NAME     Select a Danger variant
       --backend NAME     rustc, rattle, rattle-o3 or llvm
       --target ARCH      Linux target for Rattle or LLVM
+      --rattle-deps      Include local libraries listed in BUILD.bazel
       --on-host          Run on the configured Rattle build host without
                          downloading. Uses a temporary directory, no stdin.
 
@@ -134,6 +136,7 @@ Model options
   --model NAME      Choose a named set of .dg model parameters
   --spec NAME       Check a .dg specification on its own
   --module PATH     Select a Cargo model, for example queue::worker
+  --rattle-deps     Include local libraries listed in BUILD.bazel
   --explorer NAME   local (standalone .dg) or mir (Rattle toolchain)
   --fine            Explore smaller steps
   --max-states N    Limit exploration. An incomplete search is not a pass.
@@ -215,6 +218,11 @@ wrapper executable. It receives the binary path and program arguments.
 A .rt file or a directory with src/main.rt or src/lib.rt selects Rattle.
 When both are present, --lib selects src/lib.rt. Cargo.toml takes priority
 in the same directory. Select a .rt file explicitly to use Rattle there.
+With --rattle-deps, Danger also sends referenced sources of local
+libraries declared in BUILD.bazel. It reads literal Rattle rules under
+MODULE.bazel without running Bazel. Use Bazel for dynamic targets or
+multi-crate proofs. Release x86-64 builds need explicit --unproved here.
+
 Ordinary Cargo projects use rustc. The Rattle backends support a subset
 of Rust. Upstream Rattle can run MIR checks on .rt and supported Rust.
 For .dg through MIR or mixed Cargo builds, use the Danger fork.

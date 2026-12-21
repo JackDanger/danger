@@ -9,6 +9,8 @@ mod host;
 mod json;
 mod metadata;
 mod native;
+pub(crate) mod rattle;
+mod rattle_graph;
 pub use native::dispatch;
 pub(crate) use native::protect_program_args;
 mod rewrite;
@@ -551,22 +553,22 @@ fn prepare(
     Ok(Prepared { dir, origins, program, expansions })
 }
 
-/// Sends the prepared crates to the build host, builds them there, and returns what the build
-/// wrote to its standard output: the executable, or `compiled` for `--lib`.
-fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Request, work: &Path) -> Result<backend::RemoteBuild, String> {
-    let archive = work.join("crates.tar.gz");
-    let status = Command::new("tar")
-        .arg("-C")
-        .arg(&prepared.dir)
-        .arg("-czf")
-        .arg(&archive)
-        .args(["units", "crates.tsv", "options.txt"])
-        .status()
-        .map_err(|e| format!("cannot run tar: {e}"))?;
-    if !status.success() {
-        return Err(format!("tar could not pack {}", prepared.dir.display()));
+/// Pack the staged sources once. Keeping the compressed stream in memory
+/// avoids a second cache copy and the matching disk read for every command.
+fn archive(prepared: &Prepared) -> Result<String, String> {
+    let mut tar = Command::new("tar");
+    #[cfg(target_os = "macos")]
+    tar.env("COPYFILE_DISABLE", "1");
+    let output = tar.arg("-C").arg(&prepared.dir).args(["-czf", "-", "units", "crates.tsv", "options.txt"])
+        .stdin(Stdio::null()).output().map_err(|e| format!("cannot run tar: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("tar could not pack {}: {}", prepared.dir.display(), String::from_utf8_lossy(&output.stderr).trim()));
     }
-    let bytes = std::fs::read(&archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
+    Ok(base64(&output.stdout))
+}
+
+/// Send a topologically sorted crate graph to the chosen build host.
+fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Request) -> Result<backend::RemoteBuild, String> {
     let mut flags = format!(" --backend {} --target {}", request.backend.name(), request.target.name());
     if request.release {
         flags.push_str(" --release");
@@ -597,7 +599,7 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
          cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
          cat > \"$dir/{runner_name}\" <<'{END_OF_TEXT}'\n{runner_body}{END_OF_TEXT}\n\
          bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n",
-        base64(&bytes)
+        archive(prepared)?
     );
     Ok(backend::RemoteBuild {
         host: host.with_packages(&format!("cargo-{program}"), prepared.dir.clone(), prepared.origins.clone()),
@@ -703,7 +705,7 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
     );
     }
     let started = Instant::now();
-    let remote = on_build_host(host, &prepared, request, &work)?;
+    let remote = on_build_host(host, &prepared, request)?;
     if let Some(args) = run_on_host {
         drop(_lock);
         return remote.execute(args).map(Product::Ran);

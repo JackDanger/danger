@@ -1,0 +1,200 @@
+//! Use the same crate ordering, host transport and diagnostics as Cargo.
+//! Only source files reached from literal Rattle entry points are staged.
+//! This path never runs a BUILD file, invokes Cargo or evaluates Starlark.
+
+use super::{check, direct, on_build_host, rattle_graph, Prepared, Request};
+use crate::{backend, cli, DirectSource, Home, Invocation};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self, String> {
+        let root = Home::find()?.work.join("danger-build/stage");
+        fs::create_dir_all(&root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let dir = root.join(format!("rattle-{}-{}", std::process::id(), now.as_nanos()));
+        // Never reuse another process's directory or follow an existing link.
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn prepare(
+    inv: &Invocation,
+    project: Option<&Path>,
+    source: &Path,
+) -> Result<(Prepared, Scratch), String> {
+    let project = project.ok_or("--rattle-deps needs src/main.rt or src/lib.rt in a Rattle project. Omit it for a standalone file.")?;
+    let units = rattle_graph::discover(project, source)?.ok_or_else(|| {
+        format!(
+            "no BUILD.bazel in {}. Omit --rattle-deps for a standalone crate.",
+            project.display()
+        )
+    })?;
+    let program = units.last().ok_or("no Rattle crate declared")?.name.clone();
+    let scratch = Scratch::new()?;
+    let dir = scratch.0.clone();
+    let mut origins = HashMap::new();
+    let mut crates = String::new();
+    let mut options = String::new();
+    for unit in &units {
+        let name = &unit.name;
+        let file = if unit.root == project && source.ends_with("src/main.rt") {
+            "src/main.rt"
+        } else {
+            "src/lib.rt"
+        };
+        let files = direct::crate_files(&unit.root, &unit.root.join(file))?;
+        let to = dir.join("units").join(name);
+        for relative in &files {
+            let src = unit.root.join(relative);
+            let dest = to.join(relative);
+            fs::create_dir_all(dest.parent().ok_or("missing source directory")?)
+                .and_then(|()| fs::copy(&src, &dest))
+                .map_err(|e| format!("cannot stage {}: {e}", src.display()))?;
+        }
+        if inv.verbose {
+            eprintln!(
+                "danger: {name} from {} ({} files)",
+                unit.root.display(),
+                files.len()
+            );
+        }
+        origins.insert(name.clone(), unit.root.clone());
+        let deps = if unit.deps.is_empty() {
+            "-".into()
+        } else {
+            unit.deps.join(",")
+        };
+        crates.push_str(&format!("{name}\tunits/{name}/{file}\t{deps}\n"));
+        if inv.release {
+            options.push_str(&format!("--no-debug-assertions\n{name}\n"));
+        }
+    }
+    if inv.command != "check" {
+        for feature in &inv.variants {
+            options.push_str(&format!("--feature\n{program}/{feature}\n"));
+        }
+    }
+    for (name, contents) in [("crates.tsv", crates), ("options.txt", options)] {
+        fs::write(dir.join(name), contents).map_err(|e| format!("cannot write {name}: {e}"))?;
+    }
+    Ok((
+        Prepared {
+            dir,
+            origins,
+            program,
+            expansions: 0,
+        },
+        scratch,
+    ))
+}
+
+fn validate(inv: &Invocation) -> Result<(), String> {
+    for variant in &inv.variants {
+        backend::validate_feature_name("variant", variant)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn explore(inv: &Invocation, direct: &DirectSource) -> Result<ExitCode, String> {
+    validate(inv)?;
+    let started = Instant::now();
+    let (prepared, _scratch) = prepare(inv, direct.project_root.as_deref(), &direct.source)?;
+    let host = backend::BuildHost::choose()?;
+    let output = check::from_prepared(inv, host, prepared, true)?.run(&inv.variants, None, None)?;
+    if inv.verbose {
+        eprintln!(
+            "danger: MIR explorer {:.2} s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+    Ok(cli::report::check(inv, "mir", output))
+}
+
+pub(crate) fn build(
+    inv: &Invocation,
+    build: &backend::Build<'_>,
+    library: bool,
+) -> Result<ExitCode, String> {
+    build.validate()?;
+    validate(inv)?;
+    if build.verdict {
+        return Err("Multi-crate Rattle proofs require the project's Bazel rules. Use Bazel for a verdict or explicitly choose --unproved to compile without proofs.".into());
+    }
+    let started = Instant::now();
+    let (prepared, _scratch) = prepare(inv, build.project_root, build.source)?;
+    let host = backend::BuildHost::choose()?;
+    let request = Request {
+        manifest: build.source.to_owned(),
+        bin: None,
+        lib: library,
+        backend: build.backend,
+        target: build.target,
+        release: build.release,
+        verdict: false,
+        trust_deps: false,
+        target_cpu: build.target_cpu.map(str::to_owned),
+        output: None,
+        selection: Default::default(),
+    };
+    let remote = on_build_host(host, &prepared, &request)?;
+    if inv.on_host {
+        return remote.execute(&inv.passthrough);
+    }
+    if inv.json {
+        let output = remote.check_library()?;
+        return Ok(cli::report::type_check(
+            inv,
+            build.backend,
+            true,
+            build.source,
+            output,
+        ));
+    }
+    let bytes = remote.download(library)?;
+    if inv.verbose {
+        eprintln!(
+            "danger: {} Rattle crates in {:.2} s",
+            prepared.origins.len(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+    if library {
+        return Ok(crate::library_complete(inv, false));
+    }
+    let output = build.output;
+    if let Some(folder) = output.parent() {
+        fs::create_dir_all(folder)
+            .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+    }
+    backend::write_executable(output, &bytes)?;
+    eprintln!("danger: {} (unproved)", build.backend.name());
+    if inv.command == "build" {
+        println!("{}", output.display());
+        Ok(ExitCode::SUCCESS)
+    } else {
+        backend::run_program(output, build.backend, build.target, &inv.passthrough)
+    }
+}

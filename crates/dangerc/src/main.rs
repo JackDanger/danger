@@ -43,6 +43,7 @@ struct Invocation {
     json: bool,
     verbose: bool,
     on_host: bool,
+    rattle_deps: bool,
     backend: Option<Backend>,
     target: Option<Target>,
     release: bool,
@@ -95,6 +96,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         json: false,
         verbose: false,
         on_host: false,
+        rattle_deps: false,
         backend: None,
         target: None,
         release: false,
@@ -138,6 +140,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
             "--bin" => invocation.bin = Some(args.next().ok_or("--bin takes a name")?),
             "--lib" => invocation.lib = true,
+            "--rattle-deps" => invocation.rattle_deps = true,
             "--features" => invocation.selection.features.push(args.next().ok_or("--features takes a list")?),
             "--no-default-features" => invocation.selection.no_default_features = true,
             "--all-features" => invocation.selection.all_features = true,
@@ -494,6 +497,16 @@ fn direct_source_of(path: &Path) -> Option<DirectSource> {
     })
 }
 
+fn library_complete(invocation: &Invocation, verdict: bool) -> ExitCode {
+    if invocation.command == "check" {
+        println!("Type check passed for {}. No executable linked.", invocation.file.display());
+    } else {
+        let scope = if verdict { "crate proofs checked" } else { "compiled without proofs" };
+        println!("{}: Rattle library {scope}. No executable linked.", invocation.file.display());
+    }
+    ExitCode::SUCCESS
+}
+
 fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Result<ExitCode, String> {
     if invocation.model.is_some() || invocation.spec.is_some() {
         return Err("--model and --spec apply only to .dg files".into());
@@ -516,6 +529,9 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     if !library && invocation.command == "check" && (direct.is_rattle || invocation.explorer.is_some()) {
         if invocation.explorer == Some(Explorer::Prototype) {
             return Err("the prototype explorer checks .dg files only. For Rattle or Rust use --explorer mir.".into());
+        }
+        if invocation.rattle_deps {
+            return cargo::rattle::explore(invocation, &direct);
         }
         let started = Instant::now();
         let output = backend::Explore {
@@ -595,6 +611,9 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         verdict,
         output: &output,
     };
+    if invocation.rattle_deps {
+        return cargo::rattle::build(invocation, &build, library);
+    }
     let edition = invocation.edition.as_deref().unwrap_or("2021");
     if invocation.command == "check" && invocation.json {
         let output = build.type_check_output(edition, options)?;
@@ -602,13 +621,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     }
     if library && backend != Backend::Rustc {
         build.compile_library(edition, invocation.verbose)?;
-        if invocation.command == "check" {
-            println!("Type check passed for {}. No executable linked.", invocation.file.display());
-        } else {
-            let scope = if verdict { "crate proofs checked" } else { "compiled without proofs" };
-            println!("{}: Rattle library {scope}. No executable linked.", invocation.file.display());
-        }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(library_complete(invocation, verdict));
     }
     if invocation.on_host { return build.execute(edition, &invocation.passthrough); }
     if let Err(error) = build.compile(edition, options, invocation.verbose) {

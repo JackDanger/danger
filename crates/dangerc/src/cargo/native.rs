@@ -203,6 +203,7 @@ fn danger_options(
             | "--quick"
             | "--list"
             | "--on-host"
+            | "--rattle-deps"
             | "--verbose"
             | "--json"
             | "--fine"
@@ -339,7 +340,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
             "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
             | "--model" | "-o" | "--output" | "--module" | "--explorer" | "--spec" | "--fine"
             | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--edition" | "--json"
-            | "--on-host" => {
+            | "--on-host" | "--rattle-deps" => {
                 danger = true;
                 // Our parser will handle all remaining options and their values.
                 break;

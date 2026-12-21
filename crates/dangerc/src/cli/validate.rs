@@ -8,6 +8,14 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     let checking = matches!(cmd, "check" | "test");
     let local_rust =
         rust && inv.explorer.is_none() && inv.backend.unwrap_or(Backend::Rustc) == Backend::Rustc;
+    if inv.rattle_deps
+        && (cargo
+            || rust
+            || inv.file.extension().is_some_and(|s| s == "dg")
+            || !matches!(cmd, "check" | "run" | "build"))
+    {
+        return Err("--rattle-deps requires a Rattle project with a BUILD.bazel. Cargo resolves Rust dependencies automatically.".into());
+    }
     if inv.on_host {
         if cmd != "run" || inv.output.is_some() {
             return Err(

@@ -30,6 +30,23 @@ When using a source checkout, Danger compiles the library from that same checkou
 
 For a prebuilt toolchain, set `DANGER_TOOLCHAIN` to the directory containing `bin/rattle`. For LLVM, set `MIR_LLVM` to a built `tools/mir-llvm` directory and make Clang 19 and lld available on the Linux host. To check `.dg` models through MIR or compile mixed crates, use the [Danger fork](rattle-fork.md). The probe lists supported features and detects an installed release proof kit.
 
+## Build local Rattle dependencies
+
+Use `--rattle-deps` to include the libraries a Rattle project declares in `BUILD.bazel`. From a Rattle checkout, try the chunks example.
+
+```sh
+cd examples/chunks/tests
+danger build --rattle-deps
+danger run --rattle-deps --on-host
+```
+
+Use `danger check --rattle-deps` to explore a program or type-check a library. Add `--verbose` to see which crates Danger prepares. Ordinary commands without the flag continue to stage one crate.
+
+Danger reads literal `rattle_library`, `rattle_binary` and `program_test` declarations within one `MODULE.bazel` workspace. It follows local labels such as `//examples/chunks` and `//path/to:crate`. It sends referenced source files and literal includes to your configured host. The host supplies the standard library. Danger neither evaluates Starlark nor runs Bazel tests.
+
+These builds skip proofs. Use the project's Bazel rules for proofs, external repositories, linked modules, dynamic targets or target-specific compiler settings. For an x86-64 release build, Danger will require explicit `--unproved` before skipping the usual proof.
+
+
 ## Build from another machine
 
 Choose a trusted Linux host. `DANGER_BUILD_HOST` is a shell command that accepts a Bash script on standard input. It takes precedence over local toolchain settings. Set paths **on the remote machine**. For a checkout at `~/rattle` on a host named `builder`, use the following in your local shell.

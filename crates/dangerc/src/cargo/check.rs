@@ -1,11 +1,11 @@
 //! Prepare a Cargo module once. Expectations differ only in the features
 //! passed to Rattle. Every run still has a new process and scratch directory.
 use super::{
-    base64, host, model_modules, module_name, prepare, scripts, units, Backend, Graph, Request,
-    Target, END_OF_TEXT, LIBRARY_SCRIPT,
+    host, model_modules, module_name, prepare, scripts, units, Backend, Graph, Request, Target,
+    END_OF_TEXT, LIBRARY_SCRIPT,
 };
 use crate::{backend, Explorer, Invocation};
-use std::{path::Path, process::Command, time::Instant};
+use std::{path::Path, time::Instant};
 
 const CHECK_SCRIPT: &str = include_str!("../../../../scripts/cargo-check.sh");
 
@@ -217,20 +217,16 @@ pub(crate) fn prepare_check(
         );
     }
 
-    let archive = work.join("crates.tar.gz");
-    let status = Command::new("tar")
-        .arg("-C")
-        .arg(&prepared.dir)
-        .arg("-czf")
-        .arg(&archive)
-        .args(["units", "crates.tsv", "options.txt"])
-        .status()
-        .map_err(|e| format!("cannot run tar: {e}"))?;
-    if !status.success() {
-        return Err(format!("tar could not pack {}", prepared.dir.display()));
-    }
-    let bytes =
-        std::fs::read(&archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
+    from_prepared(request, host, prepared, rust)
+}
+
+pub(super) fn from_prepared(
+    request: &Invocation,
+    host: backend::BuildHost,
+    prepared: super::Prepared,
+    rust: bool,
+) -> Result<CheckProgram, String> {
+    let stream = request.command == "check" && !request.json;
     let rust_flag = if rust { " --rust" } else { "" };
     let fine_flag = if request.fine { " --fine" } else { "" };
     let extra_args: String = request
@@ -246,12 +242,16 @@ pub(crate) fn prepare_check(
          tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
          cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
          cat > \"$dir/cargo-check.sh\" <<'{END_OF_TEXT}'\n{CHECK_SCRIPT}{END_OF_TEXT}\n",
-        base64(&bytes)
+        super::archive(&prepared)?
     );
     let execute =
         format!("bash \"$dir/cargo-check.sh\"{rust_flag}{fine_flag} \"$dir\" --{extra_args}\n");
     Ok(CheckProgram {
-        host: host.with_packages(&format!("cargo-check-{program}"), prepared.dir, prepared.origins),
+        host: host.with_packages(
+            &format!("cargo-check-{program}"),
+            prepared.dir,
+            prepared.origins,
+        ),
         program: prepared.program,
         setup,
         execute,

@@ -120,7 +120,7 @@ impl Build<'_> {
         self.compile("2021", &[], false)
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.target == Target::Aarch64 && matches!(self.backend, Backend::Rattle | Backend::RattleO3) {
             return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", self.backend.name()));
         }
@@ -484,7 +484,7 @@ fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\"'\"'"))
 }
 
-fn validate_feature_name(kind: &str, name: &str) -> Result<(), String> {
+pub(crate) fn validate_feature_name(kind: &str, name: &str) -> Result<(), String> {
     if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
         Ok(())
     } else {

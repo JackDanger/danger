@@ -9,6 +9,7 @@ struct Sources<'a> {
     root: &'a Path,
     files: BTreeSet<PathBuf>,
     visited: HashSet<PathBuf>,
+    first_link: Option<PathBuf>,
     todo: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -26,6 +27,7 @@ impl Sources<'_> {
                     }
                     file.push(part);
                     if self.root.join(&file).is_symlink() {
+                        self.first_link.get_or_insert_with(|| self.root.join(&file));
                         return;
                     }
                 }
@@ -161,6 +163,16 @@ fn tracked_entry(root: &Path, entry: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<DirectFiles, String> {
+    sources(root, entry, false)
+}
+
+/// Multi-crate checkouts are opt-in. Do not follow a symlink while
+/// collecting a dependency, even when its target is tracked in Git.
+pub(super) fn crate_files(root: &Path, entry: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(sources(root, entry, true)?.files)
+}
+
+fn sources(root: &Path, entry: &Path, reject_links: bool) -> Result<DirectFiles, String> {
     let relative = entry
         .strip_prefix(root)
         .map_err(|_| format!("{} is outside {}", entry.display(), root.display()))?;
@@ -169,6 +181,12 @@ pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<DirectFiles, Str
     for part in relative.components() {
         current.push(part.as_os_str());
         if current.is_symlink() {
+            if reject_links {
+                return Err(format!(
+                    "{} is a symlink. Use Bazel for linked Rattle sources.",
+                    current.display()
+                ));
+            }
             let target = tracked_entry(root, &current).ok_or_else(|| format!(
                 "{} is a symlink. Use a regular entry file or track both the entry file and its .rt target in the same Git checkout.",
                 current.display()
@@ -184,6 +202,7 @@ pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<DirectFiles, Str
         files: BTreeSet::from([relative.to_owned()]),
         visited: HashSet::from([relative.to_owned()]),
         todo: vec![],
+        first_link: None,
     };
     let dir = relative.parent().unwrap_or(Path::new("")).to_owned();
     if let Some(text) = &linked_entry {
@@ -194,6 +213,14 @@ pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<DirectFiles, Str
     }
     while let Some((file, dir)) = sources.todo.pop() {
         sources.scan(&file, dir)?;
+    }
+    if let Some(link) = sources.first_link {
+        if reject_links {
+            return Err(format!(
+                "{} is a symlink. Use Bazel for linked Rattle sources.",
+                link.display()
+            ));
+        }
     }
     Ok(DirectFiles {
         files: sources.files.into_iter().collect(),
