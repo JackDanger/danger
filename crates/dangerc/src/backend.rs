@@ -153,9 +153,9 @@ impl Build<'_> {
         };
         let proof = if self.verdict { "-verdict" } else { "" };
         let name = self.crate_name;
-        let build_dir = format!("$HOME/dg/build/{name}-{}-{}{}{proof}.XXXXXX", self.backend.name(), self.target.name(), release.replace(" --", "-"));
+        let build_dir = format!("$builds/{name}-{}-{}{}{proof}.XXXXXX", self.backend.name(), self.target.name(), release.replace(" --", "-"));
         let mut script = format!(
-            "set -euo pipefail\nmkdir -p \"$HOME/dg/build\"\ndir=$(mktemp -d \"{build_dir}\")\n\
+            "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/dg/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"{build_dir}\")\n\
              trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
              cat > \"$dir/rattle-build.sh\" <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
              cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n\
@@ -176,20 +176,85 @@ impl Build<'_> {
             )
         };
         script += &format!("cat \"$dir/{name}\"\n");
-        let host = std::env::var("DANGER_BUILD_HOST").unwrap_or_else(|_| DEFAULT_BUILD_HOST.to_string());
-        let mut shell = Command::new("sh")
-            .arg("-c")
-            .arg(&host)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("cannot start the build host's shell `{host}`: {e}"))?;
-        shell.stdin.take().expect("stdin is piped").write_all(script.as_bytes()).map_err(|e| format!("cannot send the build to `{host}`: {e}"))?;
-        let output = shell.wait_with_output().map_err(|e| format!("the build host's shell failed: {e}"))?;
+        let host = BuildHost::choose()?;
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(&host.shell).envs(host.environment.clone()).stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut shell = command.spawn().map_err(|e| format!("cannot start the build shell `{}`: {e}", host.shell))?;
+        shell
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(script.as_bytes())
+            .map_err(|e| format!("cannot send the build to `{}`: {e}", host.shell))?;
+        let output = shell.wait_with_output().map_err(|e| format!("the build shell `{}` failed: {e}", host.shell))?;
         if !output.status.success() || output.stdout.is_empty() {
-            return Err(format!("the {} build of {} failed on the build host (`{host}`)", self.describe(), self.source.display()));
+            return Err(format!(
+                "the {} build of {} failed {}. The messages above are the toolchain's.\n  {}",
+                self.describe(),
+                self.source.display(),
+                host.place,
+                host.advice
+            ));
         }
         write_executable(self.output, &output.stdout)
+    }
+}
+
+/// The shell a fork build runs in: the shell `DANGER_BUILD_HOST` names; the toolchain that
+/// `install.sh` unpacked, run here; or, in a checkout with neither, the default build host.
+struct BuildHost {
+    shell: String,
+    environment: Vec<(String, PathBuf)>,
+    place: String,
+    advice: &'static str,
+}
+
+impl BuildHost {
+    fn choose() -> Result<BuildHost, String> {
+        if let Ok(shell) = std::env::var("DANGER_BUILD_HOST") {
+            return Ok(BuildHost {
+                place: format!("in DANGER_BUILD_HOST's shell `{shell}`"),
+                shell,
+                environment: Vec::new(),
+                advice: "Check that the shell runs bash on a host with the fork's toolchain, or unset DANGER_BUILD_HOST to use the one install.sh unpacked.",
+            });
+        }
+        let home = crate::home::Home::find()?;
+        if home.toolchain.is_none() && !home.checkout {
+            return Err("this danger has no fork toolchain beside it, so it cannot build with the rattle, rattle-o3 or llvm back end. \
+                 The fork's compiler runs on x86-64 Linux only, and the archive for this machine leaves it out. \
+                 Build with --backend rustc, or set DANGER_BUILD_HOST to a shell on an x86-64 host that has the toolchain."
+                .to_string());
+        }
+        let Some(toolchain) = home.toolchain else {
+            return Ok(BuildHost {
+                shell: DEFAULT_BUILD_HOST.to_string(),
+                environment: Vec::new(),
+                place: "on the default build host".to_string(),
+                advice: "This checkout has no fork toolchain. Install one with install.sh and set DANGER_TOOLCHAIN to its lib/danger/toolchain, \
+                         set DANGER_BUILD_HOST to a shell on a host that has one, or build with --backend rustc.",
+            });
+        };
+        if !toolchain.join("bin").join("rattle").is_file() {
+            return Err(format!("the toolchain {} has no bin/rattle; reinstall it with install.sh", toolchain.display()));
+        }
+        let environment = vec![
+            ("RATTLE".to_string(), toolchain.join("bin").join("rattle")),
+            ("RATTLE_SOURCES".to_string(), toolchain.join("rattle")),
+            ("RATTLE_LIBRARY".to_string(), toolchain.join("no-bazel-library")),
+            ("MIR_LLVM".to_string(), toolchain.join("mir-llvm")),
+            ("MIR_CACHE".to_string(), toolchain.join("mir")),
+            ("RATTLE_PROOFS_ROOT".to_string(), toolchain.join("proofs")),
+            ("RATTLE_VERDICTS".to_string(), home.work.join("verdicts")),
+            ("DANGER_BUILD_DIR".to_string(), home.work.join("build")),
+        ];
+        Ok(BuildHost {
+            shell: "bash -s".to_string(),
+            environment,
+            place: format!("with the toolchain in {}", toolchain.display()),
+            advice: "The rattle back ends run on x86-64 Linux only, and llvm needs clang-19 and ld.lld on PATH. \
+                     A verdict build fails when its proof fails; --unproved builds without one.",
+        })
     }
 }
 

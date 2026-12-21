@@ -13,7 +13,9 @@ measure what they are worth.
   RATTLE_LIBRARY  the standard library that Bazel built, if any (default \$RATTLE_SOURCES/bazel-bin/library)
   MIR_LLVM        a copy of the fork's tools/mir-llvm, built with cargo (default ~/dg/mir-llvm)
   MIR_CACHE       where the library is kept between builds, its MIR and, for --release, the whole
-                  library built without debug assertions (default ~/dg/mir)"
+                  library built without debug assertions (default ~/dg/mir)
+  CLANG           the clang that compiles an llvm build (default clang-19)
+install.sh's toolchain sets each of these when \`danger build\` runs it on this machine."
 
 backend= target=x86_64 release= target_cpu= features=() emit_options=() positional=()
 while [ $# -gt 0 ]; do
@@ -38,6 +40,11 @@ rattle=${RATTLE:-$HOME/dg/rattle/rattle/build/rattle}
 sources=${RATTLE_SOURCES:-$HOME/dg/rattle/rattle}
 bazel_library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
 mir_llvm=${MIR_LLVM:-$HOME/dg/mir-llvm}
+[ -x "$rattle" ] || { echo "no Rattle compiler at $rattle: install the toolchain with install.sh, or set RATTLE" >&2; exit 1; }
+if [ "$backend" = llvm ]; then
+  command -v "${CLANG:-clang-19}" > /dev/null || { echo "the llvm back end needs ${CLANG:-clang-19} and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
+  [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm: install the toolchain with install.sh, or set MIR_LLVM" >&2; exit 1; }
+fi
 crates=(core os access heap global alloc std)
 crate_list=$(IFS=,; echo "${crates[*]}")
 
