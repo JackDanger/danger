@@ -83,8 +83,9 @@ shared inbox, an ordinary receive without `defer` needs no clone to select the h
 For an ordered, reliable inbox without deferrals or timeouts, the process
 is its only reader even when other processes can send. The reader takes
 the waiting FIFO prefix under the mutex and consumes it locally. New sends
-append to the shared suffix. A sender targeting a known FIFO signals only
-on the transition from empty to nonempty. A computed destination keeps the
+append to the shared suffix. A sender targeting a known FIFO signals one
+reader on the transition from empty to nonempty. On Apple Silicon macOS
+it signals one reader unconditionally to skip the occupancy test. A computed destination keeps the
 general notification path. A selective reader can sleep on a nonempty queue,
 so it must keep the general path for every receive.
 

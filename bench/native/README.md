@@ -72,3 +72,35 @@ The optimized binary beat the earlier one in 96 of 100 rounds. It beat Rust in
 53 rounds, too close to call. [Raw samples](stream.csv) use the same machine
 and procedure as above. Run only this workload with
 `python3 bench/native/run.py --task stream`.
+
+### What closed the gap with Rust?
+
+The earlier runtime used one mutex for both ends of a mailbox. It locked on
+each receive and called `notify_all` after every send. In the installed Rust
+1.100.1 sources, `sync/mpsc.rs` delegates to `mpmc::channel`. Its
+`sync/mpmc/list.rs` advances head and tail positions with atomic operations
+in linked blocks. In `sync/mpmc/waker.rs`, an atomic check avoids taking the
+notification lock when nobody is waiting.
+
+To isolate the costs, we compiled four variants of the same generated stream
+program with `rustc -O`. The [100-round comparison](stream-variants.csv) used
+the ordinary or batched receive method and the ordinary or conditional send
+method. The column names are in parentheses.
+
+| Receive path | Notify all on every send | Notify one on empty-to-nonempty |
+|---|---:|---:|
+| One lock per receive | 9.19 ms (neither) | 8.73 ms (signal) |
+| Batched | 5.45 ms (batch) | 5.90 ms (both) |
+
+The Rust channel took 5.80 ms in that run. The main gain came from taking
+fewer locks. A [200-round follow-up](stream-notify.csv) with batching held
+constant measured 6.14 ms for unconditional `notify_one` (onlyone), 6.17 ms
+for unconditional `notify_all` (batch), 6.37 ms for conditional `notify_one`
+(both) and 6.43 ms for conditional `notify_all` (ifall). These ranges overlap.
+Apple Silicon macOS now uses unconditional `notify_one`. Other targets keep
+the empty check. On Linux the standard library calls through to a futex wake.
+
+In a [fresh 100-round run](stream-mac.csv), the median was 9.48 ms before
+(`13d26d9`), 5.85 ms after (`b281af7`) and 6.10 ms for Rust. Danger beat
+the earlier binary in every round and Rust in 74. Compare within each run
+because machine load and scheduling affect all three times.

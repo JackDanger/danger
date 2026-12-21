@@ -94,7 +94,7 @@ the checker still explores the original operations.
 | Workload | Earlier Danger | Optimized Danger | Rust with equivalent operations | Hand-tuned Rust |
 |---|---:|---:|---:|---:|
 | [2 million increments under a single-owner mutex](bench/native/ordinary_lock.dg) | 21.01 ms | **3.56 ms** | [21.03 ms](bench/native/ordinary_lock.rs) | 3.57 ms |
-| [200,000 messages between two threads](bench/native/stream.dg) | 10.44 ms | **7.16 ms** | [7.36 ms](bench/native/stream.rs) | — |
+| [200,000 messages between two threads](bench/native/stream.dg) | 9.48 ms | **5.85 ms** | [6.10 ms](bench/native/stream.rs) | — |
 | [200,000 messages sent to the same worker](bench/native/inbox.dg) | 14.97 ms | **11.31 ms** | [14.22 ms](bench/native/inbox.rs) | 11.46 ms |
 
 The first loop takes the mutex once instead of two million times. That also
