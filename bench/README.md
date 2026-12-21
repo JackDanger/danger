@@ -96,3 +96,36 @@ then exit nonzero if any Danger median exceeds either baseline. Exact ties
 pass. This is a strict measurement check. Noise alone can trigger a failure.
 Repeat on an isolated host before attributing small differences to codegen.
 Recheck an existing three-way file with `python3 bench/parity.py bench/linux-poll.csv`.
+
+## Two-host comparison
+
+At `961ae08`, 21 binaries were built once on x86-64 Linux and run on
+both shared machines. Each run had three warmup rounds and 101 measured
+rounds. The toolchains and build flags are listed under Linux measurements.
+Check each CSV with `python3 bench/parity.py PATH`.
+
+| Raw samples | Processor | CPU affinity | Seed |
+|---|---|---|---|
+| [Intel](intel.csv) | Core i9-14900K | 25–28 | 42 |
+| [AMD](epyc.csv) | EPYC 7282 | 1–2, nice 19 | 73 |
+
+Both runs passed the median check. A median win does not guarantee a win
+on an arbitrary invocation. For example, the AMD handoff finished ahead
+of both baselines in 53 of 101 rounds. The clock includes process startup.
+These shared-host runs are separate from the isolated performance-core suite.
+
+The [Intel](linux-reductions.csv) and [AMD](epyc-before.csv) runs immediately
+before the last change used one spin hint and individual channel sends.
+The AMD stream took 13.31 ms and Peterson took 28.93 ms. Publishing finite
+send sequences in chunks and using two spin hints cut those to 2.67 and
+19.69 ms. Intel Peterson rose from 31.60 to 34.04 ms with two hints.
+
+For the [earlier runtime checksum](linux-poll.csv), Danger took 35.23 ms,
+Rattle 34.81 ms and rustc 35.20 ms on Intel. A 20-step diagnostic measured
+0.647, 0.283 and 0.627 ms respectively, suggesting much of the gap came
+from startup. The current fixed-input program moves the pure scalar fold
+to compilation. The native compiler front end took 111.3 ms on an M1 Pro
+after parallelizing the evaluation and inlining arithmetic. Build time is
+excluded from all execution medians. For a one-off run this trade can cost
+more than running the original loop. The [lowering notes](../PROTOTYPE.md)
+cover eligibility, changed scheduling and proof assumptions.

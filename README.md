@@ -91,29 +91,32 @@ Median elapsed milliseconds for a complete process, including startup. Lower is
 better. Danger compiled the checked `.dg` model through its rustc backend.
 Rattle O3 and rustc -O compiled the same handwritten `.rs` for each row.
 
-| Workload | Danger | Rattle | rustc |
-|---|---:|---:|---:|
-| Shared counter | 44.62 | 57.28 | 44.74 |
-| Peterson’s lock | 32.42 | 41.37 | 51.75 |
-| Single-slot handoff | 27.27 | 28.92 | 39.53 |
-| Parallel checksum | 35.23 | 34.81 | 35.20 |
-| Self-delivery | 4.59 | 9.92 | 12.32 |
-| Two-thread stream | 4.81 | 5.08 | 5.11 |
-| Single-owner mutex | 0.72 | 24.81 | 25.07 |
+| Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc |
+|---|---:|---:|---:|---:|---:|---:|
+| Shared counter | 0.79 | 57.20 | 45.77 | 1.16 | 42.89 | 42.12 |
+| Peterson’s lock | 34.04 | 39.38 | 50.98 | 19.69 | 27.81 | 34.73 |
+| Single-slot handoff | 28.11 | 28.78 | 39.21 | 23.18 | 23.24 | 36.94 |
+| Fixed-input checksum | 0.78 | 34.81 | 35.21 | 1.14 | 26.50 | 27.63 |
+| Self-delivery | 4.59 | 9.92 | 12.31 | 7.91 | 11.21 | 14.60 |
+| Two-thread stream | 1.71 | 5.00 | 5.08 | 2.67 | 4.99 | 10.76 |
+| Single-owner mutex | 0.73 | 24.83 | 25.07 | 1.12 | 22.79 | 24.31 |
 
-The largest gain came from moving a single owner's lock outside a loop,
-which let LLVM simplify the loop itself. For the stream, Danger could tell
-that every receive takes the oldest message. Switching to a standard channel
-cut the median from 11.34 ms to 4.81 ms across runs. A single x86 pause
-after a failed poll brought Peterson’s lock down from 55.04 to 32.42 ms.
-The checksum still trails Rattle by 1.22%. The counter ranking changed in a
-repeat run.
+The same 21 binaries ran for 101 shuffled rounds on each shared host, an
+Intel i9-14900K and an AMD EPYC 7282. Danger had the lowest median in each
+row. The AMD handoff difference was only 0.3%, effectively a tie.
 
-These are 61 shuffled rounds on four efficiency cores of a shared i9-14900K.
-Small differences can change between runs. See [samples and reproduction
-steps](bench/README.md#linux-measurements).
+**What work changed?** The counter combines each worker’s two million
+increments into one atomic addition. This narrows the set of intermediate
+values a native run can print. The checker retains every modeled increment.
+The stream publishes up to 256 consecutive sends under one lock.
 
-### What the compiler can remove on Apple Silicon
+The checksum has fixed inputs. Danger evaluated the 40 million hash steps
+during compilation, taking about 111 ms in the compiler front end on an
+M1 Pro. The timed process performs the shared reduction and logging. These
+numbers say nothing about hashing data supplied at runtime. See the
+[earlier runtime checksum, samples and reproduction steps](bench/README.md#two-host-comparison).
+
+### Earlier Apple Silicon measurements
 
 Danger can see which processes use a lock and which messages a receiver
 can skip. The compiler uses those facts to reduce synchronization while
@@ -136,7 +139,7 @@ These are separate before-and-after comparisons on an Apple M1 Pro, with 100
 timed processes per binary. See [compiler revisions, samples and reproduction
 commands](bench/native/README.md). Lower median wall time is better.
 
-### Go, Rust and Danger on shared atomics
+### Earlier Go, Rust and Danger measurements on shared atomics
 
 | Work across two workers | Go | Rust | Danger |
 |---|---:|---:|---:|
