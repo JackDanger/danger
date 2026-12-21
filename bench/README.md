@@ -1,6 +1,6 @@
 # Comparing Danger, Rattle and rustc
 
-For the headline comparison, run all three binaries on one x86-64 Linux host.
+For the headline comparison, run all four binaries on one x86-64 Linux host.
 The Apple Silicon results in [native](native/README.md) and [agent](agent/)
 are separate experiments. Rattle O3 emits x86-64, so emulation on a Mac
 would confound compiler and CPU differences.
@@ -8,11 +8,76 @@ would confound compiler and CPU differences.
 | Column | Source | Build |
 |---|---|---|
 | Danger | Native Rust emitted by the Danger CLI from the checked `.dg` | Danger's release rustc flags, edition 2021 and `-O` |
+| Danger via Rattle O3 (`dgo3`) | Same Rust emitted by Danger | Unproved Rattle O3 release |
 | Rattle | Handwritten `.rs` | Rattle O3 release through `scripts/rattle-build.sh`, unproved |
 | rustc | The same handwritten `.rs` | `rustc --edition=2021 -O` |
 
 This measures the cost of the source abstraction and the runtime together.
 For a comparison of code generators on one input, see [the backend benchmarks](../docs/llvm-backend.md#benchmark-the-f2-gate).
+
+## December 21, 2026
+
+Danger `e7ef6b1`, upstream Rattle `3237c1496` and rustc 1.100.1
+(`20ddd0171`, LLVM 23.1.5) compiled the programs for x86-64 Linux. All
+eight models passed their expected outcomes in coarse and fine mode.
+Both Rattle columns use `--unproved` for code generation. The timing
+excludes model checking, proof generation and compilation. The
+[32 executable hashes](epyc-2026-12-21/binaries.sha256) identify the
+binaries used in this run.
+
+The host was a shared AMD EPYC 7282 with 16 physical cores. Timings
+include process startup. The harness randomized process order within
+each round (seed 73), discarded three warmups, checked every output and
+recorded 101 measured rounds. The two-core runs used the same binaries.
+Other workloads were active, so medians and outliers can move between
+runs. All 30 Danger medians beat both baselines in this sample.
+
+| Physical CPUs | Last-level cache | Elapsed milliseconds | CPU seconds / elapsed seconds |
+|---|---|---|---|
+| 0, 1 | Shared | [Seven workloads](epyc-2026-12-21/same.csv) | [CPU use](epyc-2026-12-21/same-cpu.csv) |
+| 3, 4 | Separate | [Seven workloads](epyc-2026-12-21/cross.csv) | [CPU use](epyc-2026-12-21/cross-cpu.csv) |
+| 1, 3–6, 9, 11, 15 | Four caches | [Eight-worker blocks](epyc-2026-12-21/blocks.csv) | [CPU use](epyc-2026-12-21/blocks-cpu.csv) |
+
+The eight-worker programs used median CPU equivalents of 6.54 for Danger
+via rustc, 7.49 via Rattle O3, 7.87 for handwritten Rattle and 7.78 for
+handwritten rustc. See the [shared-cache and eight-worker table](../README.md#native-performance).
+
+### Separate L3 caches, median milliseconds
+
+| Workload | Danger via rustc | Danger via Rattle O3 | Rattle O3 | rustc -O |
+|---|---:|---:|---:|---:|
+| Shared counter | 1.54 | 0.73 | 41.73 | 41.79 |
+| Peterson’s lock | 76.12 | 70.58 | 101.54 | 195.55 |
+| Single-slot handoff | 82.05 | 77.76 | 103.25 | 175.49 |
+| Fixed-input checksum | 1.60 | 0.75 | 27.00 | 27.86 |
+| Self-delivery | 8.31 | 6.63 | 11.37 | 15.31 |
+| Two-thread stream | 5.47 | 3.46 | 8.29 | 13.77 |
+| Single-owner mutex | 1.38 | 1.01 | 22.92 | 24.60 |
+
+Earlier [shared-cache](epyc-2026-12-21/old-same.csv) and
+[separate-cache](epyc-2026-12-21/old-cross.csv) samples exposed losses
+on the two synchronization workloads. All 16 handwritten binaries were
+byte-identical across builds. On separate caches, Peterson went from
+107.06 and 100.69 ms to 76.12 and 70.58 ms with bounded polling backoff.
+On shared cache, handoff went from 23.44 and 26.20 ms to 12.86 and
+11.40 ms after [packing the slot](../PROTOTYPE.md#a-single-reusable-slot).
+Both workers still run. The broken branch keeps its original stores.
+The runs used the same source programs, with compiler changes between them.
+
+To reproduce the placements on the same topology, use the build steps
+below with `--with-danger-o3`, then run from the staging directory.
+
+```sh
+tasks="counter peterson handoff checksum inbox stream ordinary_lock"
+for pair in 0,1 3,4; do
+  nice -n 19 taskset -c "$pair" python3 compare.py measure . --tasks $tasks \
+    --with-danger-o3 --warmups 3 --rounds 101 --seed 73 \
+    --csv "time-$pair.csv" --cpu-csv "cpu-$pair.csv"
+done
+nice -n 19 taskset -c 1,3-6,9,11,15 python3 compare.py measure . --tasks blocks \
+  --with-danger-o3 --warmups 3 --rounds 101 --seed 73 \
+  --csv blocks.csv --cpu-csv blocks-cpu.csv
+```
 
 ## Run all eight workloads
 
@@ -97,8 +162,7 @@ zero, one, two, four and eight pauses took 54.91, 31.62, 34.81, 46.46 and
 A [31-round follow-up](linux-backends.csv) added a fourth binary per workload
 (seed 44). The `dgrattle` column uses the same emitted Danger source with
 Rattle O3. This brought checksum from 35.258 to 34.865 ms, behind Rattle's
-34.799 ms. Counter also lost to rustc in this repeat. The headline table
-keeps one Danger backend throughout.
+34.799 ms. Counter also lost to rustc in this repeat. These observations refer to the earlier compiler revision.
 
 Both `compare.py measure` and `bench-quiet.sh --compare-dir` save the CSV
 then exit nonzero if any Danger median exceeds either baseline. Exact ties

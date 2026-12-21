@@ -32,11 +32,13 @@ The test succeeds because the file declares both expected results. The last comm
 ## Use your Rust code
 
 ```sh
-danger build --release --locked
+danger build --release
 danger check --workspace --all-targets
 danger test --workspace
 danger run --bin server -- --help
 ```
+
+For a fresh Cargo app, run `danger new my-app`. You can use `danger +stable build`, `danger fmt --check` and `danger clippy`. `danger cargo build --help` shows every flag supported by your Cargo version.
 
 A single file works too. Try `danger run hello.rs`, `danger check lib.rs --lib`, or `danger test hello.rs`. A normal Rust check asks the compiler for type errors. Checking schedules requires a model or the optional MIR explorer.
 
@@ -54,35 +56,39 @@ The first command lists cases without running them. Each case includes a `replay
 
 ## Already using Rattle?
 
-Point Danger at an existing [Rattle](https://github.com/anthropics/rattle) build on Linux.
+Danger can find [Rattle](https://github.com/anthropics/rattle) on Linux when `rattle` on your `PATH` points into a built checkout. You can also point Danger at the checkout directly.
 
 ```sh
 export RATTLE_SOURCES="$HOME/rattle/rattle"
 danger doctor --backend rattle --probe
-danger build path/to/app
-danger check path/to/app/src/main.rt
+danger new --rattle my-worker
+cd my-worker
+danger run
+danger check
 ```
 
-A directory containing `src/main.rt` selects Rattle. For supported Rust code, try `danger build --backend rattle` or `danger check --explorer mir --bin server`. From a Mac, you can build and run on a [configured Linux host](docs/backends.md) with `danger run path/to/app --on-host`.
+A directory containing `src/main.rt` selects Rattle. For supported Rust code, try `danger build --backend rattle` or `danger check --explorer mir --bin server`. From a Mac, you can build and run on a [configured Linux host](docs/backends.md) with `danger run --on-host`.
 
 The standard installer includes the local checker. Rattle supports a subset of Rust and needs its own toolchain. The [Danger fork](docs/rattle-fork.md) adds in-crate checking and native builds of [mixed Rust and Danger packages](examples/mixed_cargo). For self-contained `.dg` models in a Cargo package, `danger test --explorer local` checks each module in isolation with your local Rust tools.
 
 ## Native performance
 
-Median **milliseconds per run**, including process startup. Lower is faster. Danger compiled each checked `.dg` program through its rustc backend. Rattle O3 and `rustc -O` compiled the same handwritten `.rs` baseline. These results measure the programs after compilation. Plain Cargo builds still produce Cargo’s usual binaries.
+Median **milliseconds per run** on an AMD EPYC 7282. Lower is faster. Each column has 101 measured runs with process startup included. Danger compiled the checked `.dg` source through each backend. The last two columns compiled the same handwritten `.rs` file. An ordinary Cargo build still uses your Cargo settings.
 
-| Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc |
-|---|---:|---:|---:|---:|---:|---:|
-| Shared counter | _0.79_ | 57.20 | 45.77 | _1.16_ | 42.89 | 42.12 |
-| Peterson’s lock | _34.04_ | 39.38 | 50.98 | _19.69_ | 27.81 | 34.73 |
-| Single-slot handoff | _28.11_ | 28.78 | 39.21 | _23.18_ | 23.24 | 36.94 |
-| Fixed-input checksum | _0.78_ | 34.81 | 35.21 | _1.14_ | 26.50 | 27.63 |
-| Self-delivery | _4.59_ | 9.92 | 12.31 | _7.91_ | 11.21 | 14.60 |
-| Two-thread stream | _1.71_ | 5.00 | 5.08 | _2.67_ | 4.99 | 10.76 |
-| Single-owner mutex | _0.73_ | 24.83 | 25.07 | _1.12_ | 22.79 | 24.31 |
-| [Eight workers, runtime inputs](bench/agent/blocks/README.md) | — | — | — | _24.20_ | 83.18 | 85.08 |
+| Workload | Danger via rustc | Danger via Rattle O3 | Rattle O3 | rustc -O |
+|---|---:|---:|---:|---:|
+| Shared counter | 1.24 | 0.56 | 43.38 | 49.32 |
+| Peterson’s lock | 20.12 | 18.01 | 29.15 | 34.87 |
+| Single-slot handoff | 12.86 | 11.40 | 24.54 | 36.96 |
+| Fixed-input checksum | 1.24 | 0.54 | 25.83 | 27.70 |
+| Self-delivery | 8.03 | 6.50 | 11.28 | 15.22 |
+| Two-thread stream | 2.96 | 2.17 | 4.88 | 11.10 |
+| Single-owner mutex | 1.18 | 0.88 | 22.86 | 24.37 |
+| [Eight workers, runtime inputs](bench/agent/blocks/README.md) | 26.44 | 23.34 | 83.32 | 84.81 |
 
-The first seven rows use 101 measured runs on each host. The last row uses eight physical cores on the AMD host. For the counter, Danger can combine increments whose intermediate values are unobserved. The checksum has fixed inputs and can be computed during compilation. The [eight-worker case](bench/agent/blocks/README.md) assigns work at runtime. These optimizations depend on the program. See the [method and raw samples](bench/README.md) for variation across runs and the costs excluded here.
+The first seven workloads ran on two cores sharing L3 cache. The last used eight physical cores. On cores in **different L3 caches**, Peterson took 76.12 and 70.58 ms through Danger, versus 101.54 ms for Rattle and 195.55 ms for rustc. The [full results and samples](bench/README.md#december-21-2026) include both placements and the earlier runs where Danger lost.
+
+The source model matters. Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. These results cover the measured programs and machine.
 
 ## Where to go next
 
