@@ -1,0 +1,133 @@
+# How worker count changes gzippy’s speedup
+
+On eight AMD EPYC 7282 cores, the gzippy port built with Danger LLVM
+used **13.8% less time for level 1, 12.7% less for level 6 and 28.8% less
+for the reference decode** than the same branch before the scheduler
+rewrite. That last result is specific to the gzip stream and worker count.
+At one worker the decode times were within 2 ms of one another.
+
+## Median wall time in milliseconds
+
+The last two columns compare Danger LLVM with the earlier gzippy branch.
+Negative percentages mean less time. Every round ran every binary once.
+
+| Workers | Operation | Before | Port with rustc | Port with Rattle O3 | Port with Danger LLVM | Time change | Wins |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | Level 1 | 2,382.48 | 2,330.16 | 2,341.17 | 2,110.28 | −11.4% | 7/8 |
+| 1 | Level 6 | 3,923.42 | 3,945.98 | 4,703.63 | 4,137.69 | +5.5% | 0/8 |
+| 1 | Decode | 332.49 | 336.37 | 582.68 | 333.73 | +0.4% | 0/8 |
+| 4 | Level 1 | 791.86 | 640.70 | 661.10 | 602.08 | −24.0% | 8/8 |
+| 4 | Level 6 | 1,697.61 | 1,583.20 | 2,112.12 | 1,610.71 | −5.1% | 7/8 |
+| 4 | Decode | 212.54 | 211.70 | 276.64 | 218.04 | +2.6% | 1/8 |
+| 8 | Level 1 | 463.83 | 430.74 | 418.08 | 399.86 | −13.8% | 22/24 |
+| 8 | Level 6 | 1,027.21 | 863.62 | 1,153.75 | 897.07 | −12.7% | 23/24 |
+| 8 | Decode | 261.40 | 263.40 | 215.62 | 186.00 | −28.8% | 24/24 |
+
+**Where the improvement came from.** At eight workers the new scheduler
+alone saved 15.9% at level 6 with rustc. On this updated source,
+switching from rustc to LLVM saved 7.2% at level 1 and 29.4% on decode,
+but cost 3.9% at level 6. At one worker, LLVM lost all eight level 6
+rounds to rustc. At four workers it also lost the decode comparison.
+
+The [eight-worker run](workers-8.csv) includes two more controls.
+The previous LLVM build took 399.51, 903.19 and 188.16 ms respectively.
+It came from the [earlier 24-round run](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#end-to-end)
+before a formatting and lint cleanup. The new LLVM medians were within
+1.2% of those controls in the same run. The separate
+[main branch](https://github.com/JackDanger/gzippy/commit/afa6e76e92b4)
+build took 425.41, 1,025.41 and 265.57 ms respectively. It uses
+gzippy 1.1.2, while the port is based on 1.1.1.
+
+## Inside level 6
+
+With one worker, Danger LLVM executed 1.6% more user instructions and
+used 8.0% more CPU cycles than the port built with rustc. Both rustc
+builds executed 21.92 billion instructions. The scheduler change accounts
+for little of the single-worker difference.
+
+| [Four counter runs](level6-one.csv), median | Before | rustc | Rattle O3 | Danger LLVM |
+|---|---:|---:|---:|---:|
+| Instructions, billions | 21.92 | 21.92 | 21.70 | 22.27 |
+| Cycles, billions | 11.84 | 11.87 | 14.23 | 12.83 |
+| Branch misses, millions | 109.22 | 109.53 | 109.93 | 108.84 |
+
+One worker uses [the ldx lazy parser](https://github.com/JackDanger/gzippy/blob/6117fc04/src/compress/ldx/compress.dg#L439).
+Eight workers use [the parallel encoder’s lazy parser](https://github.com/JackDanger/gzippy/blob/6117fc04/src/compress/deflate/parse/mod.dg#L809).
+In the LLVM build these functions accounted for 94.1% and 89.4% of
+[sampled cycles](level6-samples.csv) respectively. The samples locate
+the hot loops. They do not identify the cost of a particular instruction.
+
+For the counters, rotate the four binaries on CPU 4 and run
+`perf stat -e instructions:u,cycles:u,branches:u,branch-misses:u,cache-misses:u -- "$EXE" -n -c -p 1 -6 "$INPUT" >/dev/null`.
+For the profiles, use `perf record -e cycles:u -c 1100000` with the same
+arguments and the corresponding CPU sets for one and eight workers.
+The sample counts use the function ranges in the executable. For the
+stripped rustc build, the ranges come from the unwind table, matched
+to the symbol-bearing build by prefix and function size.
+
+## Other instruction counts
+
+The [informational CI job](https://github.com/JackDanger/gzippy/actions/runs/50914236957)
+missed four [instruction-count targets](https://github.com/JackDanger/gzippy/blob/6117fc04/tests/ir_vs_ldx.dg).
+I repeated those cases with Cachegrind on both rustc builds. All four
+also missed before the scheduler rewrite. The ratios below compare
+executed instructions with the same program's ldx implementation at
+level 1 and the project's recorded pigz instructions per byte at level 2.
+
+| Fixture | Reference | Target ratio | Before | Port with rustc |
+|---|---|---:|---:|---:|
+| Text, level 1 | ldx | 1.222 | 1.27278 | 1.27276 |
+| Tabular, level 1 | ldx | 1.291 | 1.33258 | 1.33258 |
+| Binary, level 2 | pigz | 0.713 | 0.7763 | 0.7763 |
+| Noise, level 2 | pigz | 0.781 | 0.8683 | 0.8683 |
+
+## Reproducing the measurements
+
+The [earlier code](https://github.com/JackDanger/gzippy/commit/3f25e0ce7e5d)
+already used `.dg` files. Both the earlier code and the
+[updated port](https://github.com/JackDanger/gzippy/commit/6117fc04)
+used `cargo build --release --locked --bin gzippy` for the rustc
+measurements. Default `danger build --release` also uses Cargo and rustc.
+The other builds used [gzippy’s port configuration](https://github.com/JackDanger/gzippy/blob/6117fc04/danger/README.md#build-directly-with-danger-on-linux)
+with local replacement libraries and `--unproved`. The [scheduler proofs](https://github.com/JackDanger/gzippy/tree/6117fc04/proofs)
+are separate from compilation.
+
+The [binary hashes](binaries.sha256) identify the six executables.
+The tools were rustc 1.100.1, Danger `cc64c38c` with its in-tree library
+and LLVM emitter, Rattle stage 0 `fbafec771` and Clang/LLD 19.1.7.
+The LLVM target was x86-64-v3. Each measurement started a fresh process
+on a shared Linux machine with warm files and output sent to `/dev/null`.
+One and four workers used cores in one L3 cache. Eight used two L3 caches.
+
+The [harness](https://github.com/JackDanger/gzippy/blob/6117fc04/danger/scripts/schedule-bench.py)
+read a 211,968,000-byte Silesia tar file and used GNU `gzip -n -6` for
+the reference stream. Before timing, it checked that all programs could
+decode the reference and that Python gzip could decode their output.
+For each worker count, the outputs matched byte for byte across builds.
+The partitioning and compressed bytes can change with worker count.
+[Five other streams](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#five-more-gzip-streams)
+show the sensitivity to the input.
+
+From the updated gzippy checkout, set `INPUT` to the tar file and `BIN`
+to a directory containing the six binaries named in the hash file.
+
+```bash
+run_gzippy_comparison() {
+  local cpus=$1 workers=$2 rounds=$3
+  shift 3
+  taskset -c "$cpus" python3 danger/scripts/schedule-bench.py \
+    --source "$INPUT" --workers "$workers" --rounds "$rounds" \
+    --cases compress-1,compress-6,decompress --csv "workers-$workers.csv" \
+    rustc="$BIN/rustc" rattle="$BIN/rattle" before="$BIN/before" "$@" \
+    danger-llvm="$BIN/danger-llvm"
+}
+run_gzippy_comparison 4 1 8
+run_gzippy_comparison 4-7 4 8
+run_gzippy_comparison 4-11 8 24 previous-llvm="$BIN/previous-llvm" main="$BIN/main"
+```
+
+Run `python3 summarize.py` here to verify the recorded
+[one](workers-1.csv), [four](workers-4.csv) and [eight](workers-8.csv)
+worker samples. The script checks hashes, rounds and run order. It
+reports both the ratio of median times used above and the median of
+the within-round ratios.

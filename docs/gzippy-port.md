@@ -46,16 +46,56 @@ for each case or `danger test --module infra::reorder_window` to focus on one mo
 | `decompress::parallel::window_handoff` | 6 | The writer sees the resolved window at the actual decode start |
 | `decompress::parallel::completion` | 8 | A waiter sees a result before returning and cannot miss publication |
 
-All 39 outcomes matched in the [tested implementation](https://github.com/JackDanger/gzippy/tree/eb3c6174f53f).
+All 39 local outcomes matched in the [tested implementation](https://github.com/JackDanger/gzippy/tree/6117fc04).
 The models explore bounded, sequentially consistent schedules in isolation.
 With these repositories checked out side by side, run `proofs/check.sh`
 in gzippy to check [57 declarations](https://github.com/JackDanger/gzippy/blob/danger/proofs/README.md)
 using Danger's own AnTT checkout. These include reuse across any positive
 ring width. Neither check covers the entire codec, I/O or native memory ordering.
 
+### Checking inside the package
+
+With the Linux toolchain, the MIR explorer passed all five default
+models on the same commit. It checks the lowered model inside the crate.
+These runs used coarse steps, atomic operations for selected library
+calls, fresh heap addresses and the default limit of 16 recent writes
+for atomic reads. The explorer merges states that differ only in time.
+
+| Model | States | Transitions |
+|---|---:|---:|
+| `writer_wake` | 511 | 1,057 |
+| `completion` | 83,668 | 191,347 |
+| `priority_dispatch` | 66,390 | 138,544 |
+| `window_handoff` | 3,389 | 9,089 |
+| `reorder_window` | 242,287 | 673,337 |
+
+The default 200,000-state limit stopped `reorder_window` before a verdict.
+The last row used a larger limit and depth-first exploration. To repeat it
+and then inspect a lost wakeup, run
+
+```sh
+danger check --explorer mir --module reorder_window --max-states 1500000 -- --depth-first
+danger check --explorer mir --module completion --variant skip_recheck --max-states 750000 -- --depth-first
+```
+
+The second command exits with status 1. After 130,216 states, MIR found
+a fair cycle that violates `no_lost_wake`. The consumers can repeat a
+timed wait forever. The local model instead blocks on the notification
+and reports a deadlock. The branch's `expect` line for this variant
+matches the local verdict. A MIR suite that expects a deadlock will
+report the different verdict.
+
 ### What got faster
 
-The [end-to-end comparison](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#end-to-end)
+The [latest comparison](../bench/gzippy-2026-12-21/README.md)
+tested one, four and eight workers. At eight workers the LLVM port
+cut compression time by 13.8% at level 1 and 12.7% at level 6, and
+decode time by 28.8%. At one worker level 6 took 5.5% longer and
+decode changed by under 2 ms. The [profiles](../bench/gzippy-2026-12-21/README.md#inside-level-6)
+show that single-worker and parallel gzippy spend their time in
+different match finders.
+
+The [first end-to-end comparison](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#end-to-end)
 ran six builds in rotating order for 24 rounds on eight AMD EPYC 7282 cores.
 The port built with Danger LLVM compressed Silesia at level 1 in 398 ms,
 down from 448 ms before the scheduling changes. At level 6 the median

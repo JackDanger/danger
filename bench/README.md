@@ -1,5 +1,8 @@
 # Comparing Danger, Rattle and rustc
 
+For real application timings, see [gzippy at one, four and eight workers](gzippy-2026-12-21/README.md).
+That experiment measures the scheduler changes and compares all three backends.
+
 For the headline comparison, run all four binaries on one x86-64 Linux host.
 The Apple Silicon results in [native](native/README.md) and [agent](agent/)
 are separate experiments. Rattle O3 emits x86-64, so emulation on a Mac
