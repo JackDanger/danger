@@ -96,8 +96,30 @@ leaves the question open. Ask for the actual verdict and the exact command.
 
 ## Native performance
 
-We timed four workloads on the same Mac. Each cell links to the source and
-shows median wall time across 100 runs. Lower is better.
+### What the compiler can remove
+
+Danger can see which processes use a lock and which messages a receiver
+can skip. The compiler uses those facts to reduce synchronization while
+the checker still explores the original operations.
+
+| Workload | Earlier Danger | Optimized Danger | Rust with equivalent operations | Hand-tuned Rust |
+|---|---:|---:|---:|---:|
+| [2 million increments under a single-owner mutex](bench/native/ordinary_lock.dg) | 21.01 ms | **3.56 ms** | [21.03 ms](bench/native/ordinary_lock.rs) | 3.57 ms |
+| [200,000 messages between two threads](bench/native/stream.dg) | 10.44 ms | **7.16 ms** | [7.36 ms](bench/native/stream.rs) | — |
+| [200,000 messages sent to the same worker](bench/native/inbox.dg) | 14.97 ms | **11.31 ms** | [14.22 ms](bench/native/inbox.rs) | 11.46 ms |
+
+The first loop takes the mutex once instead of two million times. That also
+lets the optimizer simplify the arithmetic. The stream receiver drains a batch
+under one lock. The last worker passes the message directly to its handler.
+Manually moving the Rust lock outside the loop or replacing its channel with
+a direct move achieved similar times. The stream result was close to Rust's
+standard channel.
+
+These are separate before-and-after comparisons on an Apple M1 Pro, with 100
+timed processes per binary. See [compiler revisions, samples and reproduction
+commands](bench/native/README.md). Lower median wall time is better.
+
+### Go, Rust and Danger on shared atomics
 
 | Work across two workers | Go | Rust | Danger |
 |---|---:|---:|---:|

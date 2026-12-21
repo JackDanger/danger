@@ -18,11 +18,24 @@ workload. It ran faster in 99 of 100 paired rounds. The direct Rust version
 had essentially the same performance. This measures self-delivery only.
 A message sent to a different thread still needs synchronization.
 
-For [two million uncontended lock acquisitions](ordinary_lock.dg), the
-compiler omitted a condition variable that no process could wait on. The
-medians were 20.68 ms before, 20.69 ms after and 20.73 ms for [Rust](ordinary_lock.rs).
-There was no measurable speedup. If any process uses `lock … until` on a mutex,
-every release of that mutex retains its notification.
+## Single-owner mutex
+
+[The counted loop](ordinary_lock.dg) acquires the same mutex on every iteration.
+Omitting unused notifications alone yielded no measurable improvement
+(20.68 ms before and 20.69 ms after). The compiler can now hold the guard
+across all two million iterations when the mutex has a unique owner.
+The optimizer can simplify the resulting arithmetic too. Startup is included.
+
+| Implementation | Median wall time | Middle 50% |
+|---|---:|---:|
+| Danger before, `13d26d9` | 21.01 ms | 20.60–21.33 ms |
+| Danger after, `1e1a578` | 3.56 ms | 3.23–3.87 ms |
+| [Rust locking each time](ordinary_lock.rs) | 21.03 ms | 20.63–21.52 ms |
+| Rust with the guard outside the loop | 3.57 ms | 3.28–3.77 ms |
+
+Danger beat the previous compiler in all 100 rounds and the manually tuned
+Rust version in 48. This optimization does not apply to a contended mutex.
+See the [samples](lock.csv) or run `python3 bench/native/run.py --task ordinary_lock`.
 
 ## Reproduce
 

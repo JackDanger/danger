@@ -52,6 +52,19 @@ is a `const bool` read from a cargo feature, so each list of variants is its own
 | `start p[k];` | opens the process's gate | sets its started flag; starting it twice is an assertion failure |
 | `spec` | absent | a separate model with one process per action, explored by `--spec NAME` |
 
+### Keeping a private lock across iterations
+
+For a range `0..N` with a literal or parameter bound and a single lock block
+as its body, the compiler can keep the guard for the whole nonempty loop.
+There must be one unindexed process using the mutex, no predicate waits on
+it and no unwind mode or owner marked `may_panic`. Each iteration reborrows
+the data in a fresh scope. The checker retains the original lock operations.
+
+[Locks.antt](proofs/src/Locks.antt) proves that release and reacquisition by
+the owner are enabled and restore the ownership map (`private_backedge_enabled`
+and `reacquire_unchanged`). Updates to other locks commute. The compiler checks
+the ownership restriction on the native syntax tree, independent of model sizes.
+
 ### Choosing a native mailbox
 
 The native compiler checks the entire program for sends. If every send literally

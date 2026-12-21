@@ -39,6 +39,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 build(task, mode, [*rust, "--cfg", mode, "-o"])
         else:
             build(task, "rust", [*rust, "-o"])
+            if task == "ordinary_lock":
+                build(task, "hoisted", [*rust, "--cfg", "hoisted", "-o"])
 
     order = list(programs)
     rng = random.Random(42)
