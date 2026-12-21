@@ -4,6 +4,7 @@ mod doctor;
 pub(crate) mod examples;
 mod help;
 pub(crate) mod projects;
+pub(crate) mod toolchain;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -78,7 +79,7 @@ fn unknown_command(name: &str, help: bool) -> String {
         return format!("expected a command before the path. Try `{command}`.");
     }
     let mut suggestion = None;
-    for candidate in completions::commands().chain(["backends"]) {
+    for candidate in completions::commands().chain(["backends", "toolchain"]) {
         // Accept a single missing, added or changed character or a transposition.
         if !name.is_ascii() || name.len().abs_diff(candidate.len()) > 1 {
             continue;
@@ -185,7 +186,12 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         None
     };
     if let Some(name) = page {
-        let text = help::page(projects::alias(name)).ok_or_else(|| unknown_command(name, true))?;
+        let resolved = projects::alias(name);
+        let text = if resolved == "toolchain" {
+            toolchain::HELP
+        } else {
+            help::page(resolved).ok_or_else(|| unknown_command(name, true))?
+        };
         if name.is_empty() {
             println!("{}\n", crate::version())
         }
@@ -197,6 +203,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         "completions" => completions::run(options)?,
         "doctor" => return doctor::run(options).map(Some),
         "example" => examples::run(options)?,
+        "toolchain" => return toolchain::run(options).map(Some),
         "demo" => match options {
             [] => return crate::demo::run(false).map(Some),
             [option] if option == "--trace" => return crate::demo::run(true).map(Some),

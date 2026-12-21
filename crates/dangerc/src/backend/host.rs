@@ -224,6 +224,58 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
         Ok(summary)
     }
 
+    fn from_toolchain(root: &Path, work: &Path) -> Result<Self, String> {
+        let compiler = root.join("bin/rattle");
+        if !executable(&compiler) {
+            return Err(format!(
+                "no executable at {}.\n  Set DANGER_TOOLCHAIN to a toolchain directory containing bin/rattle, or unset it.",
+                compiler.display()
+            ));
+        }
+        let has_sources = root.join("rattle/library/core/src/lib.rt").is_file();
+        let has_prebuilt_mir = root.join("mir").is_dir();
+        let mut environment = vec![
+            ("RATTLE", compiler),
+            ("RATTLE_SOURCES", root.join("rattle")),
+            (
+                "RATTLE_LIBRARY",
+                if has_sources {
+                    PathBuf::new()
+                } else {
+                    root.join("no-bazel-library")
+                },
+            ),
+            (
+                "MIR_CACHE",
+                if has_prebuilt_mir {
+                    root.join("mir")
+                } else {
+                    work.join("mir")
+                },
+            ),
+            ("RATTLE_PROOFS_ROOT", root.join("proofs")),
+            ("RATTLE_VERDICTS", work.join("verdicts")),
+            ("DANGER_BUILD_DIR", work.join("build")),
+        ];
+        let bundled_mir_llvm = root.join("mir-llvm");
+        if bundled_mir_llvm.join("target/release/mir-llvm").is_file()
+            || configured("MIR_LLVM").is_none()
+        {
+            environment.push(("MIR_LLVM", bundled_mir_llvm));
+        }
+        Ok(Self::local(root, environment))
+    }
+
+    fn discover_user_toolchain(home_dir: Option<&Path>, work: &Path, target: &str) -> Result<Option<Self>, String> {
+        let Some(home_dir) = home_dir else {
+            return Ok(None);
+        };
+        let Some(root) = crate::cli::toolchain::installed_dir_in(home_dir, target) else {
+            return Ok(None);
+        };
+        Self::from_toolchain(&root, work).map(Some)
+    }
+
     pub(crate) fn choose() -> Result<Self, String> {
         if let Ok(shell) = env::var("DANGER_BUILD_HOST") {
             if !shell.trim().is_empty() {
@@ -237,26 +289,25 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
         }
         let home = crate::home::Home::find()?;
         if let Some(root) = home.toolchain {
-            let compiler = root.join("bin/rattle");
-            if !executable(&compiler) {
-                return Err(format!("no executable at {}.\n  Set DANGER_TOOLCHAIN to a toolchain directory containing bin/rattle, or unset it.", compiler.display()));
-            }
-            let environment = vec![
-                ("RATTLE", compiler),
-                ("RATTLE_SOURCES", root.join("rattle")),
-                ("RATTLE_LIBRARY", root.join("no-bazel-library")),
-                ("MIR_LLVM", root.join("mir-llvm")),
-                ("MIR_CACHE", root.join("mir")),
-                ("RATTLE_PROOFS_ROOT", root.join("proofs")),
-                ("RATTLE_VERDICTS", home.work.join("verdicts")),
-                ("DANGER_BUILD_DIR", home.work.join("build")),
-            ];
-            return Ok(Self::local(&root, environment));
+            return Self::from_toolchain(&root, &home.work);
         }
 
         // A bootstrapped checkout is also usable directly. Accept the repository
         // root or its rattle/ subdirectory, and allow the fast-loop compiler.
         let fork = configured("DANGER_FORK_ROOT");
+        if fork.is_none()
+            && configured("RATTLE").is_none()
+            && configured("RATTLE_SOURCES").is_none()
+        {
+            let user_home = crate::cli::toolchain::user_home_dir();
+            if let Some(host) = Self::discover_user_toolchain(
+                user_home.as_deref(),
+                &home.work,
+                crate::cli::toolchain::host_target(),
+            )? {
+                return Ok(host);
+            }
+        }
         let in_repo_sources = home.root.join("rattle/rattle");
         let in_repo_compiler = || {
             [
@@ -290,7 +341,7 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
                     .map(Path::to_owned)
             });
         let Some(mut sources) = sources else {
-            return Err("Rattle is not configured. The standard Danger install includes the Rust backend.\n  Locally, set RATTLE and RATTLE_SOURCES to a Rattle binary and checkout's rattle directory.\n  For a remote Linux host, set DANGER_BUILD_HOST='ssh HOST bash -s'.\n  Run `danger doctor` for setup details.".into());
+            return Err("Rattle is not configured. The standard Danger install includes the Rust backend.\n  Install a prebuilt toolchain with `danger toolchain install`, or set RATTLE and RATTLE_SOURCES.\n  For a remote Linux host, set DANGER_BUILD_HOST='ssh HOST bash -s'.\n  Run `danger doctor` for setup details.".into());
         };
         if sources.join("rattle/library/core/src/lib.rt").is_file() {
             sources.push("rattle");
@@ -472,6 +523,9 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
 #[cfg(all(test, unix))]
 mod tests {
     use super::BuildHost;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
 
     fn fake_host(shell: &str) -> BuildHost {
         BuildHost {
@@ -480,6 +534,14 @@ mod tests {
             place: "on test host".into(),
             locations: None,
         }
+    }
+
+    fn make_exec(path: &Path) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(path, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
@@ -500,5 +562,72 @@ mod tests {
         let err = host.probe(Some(super::super::Backend::Rattle)).unwrap_err();
         assert!(err.contains("cannot run on macOS"), "got: {err}");
         assert!(err.contains("DANGER_BUILD_HOST"), "got: {err}");
+    }
+
+    #[test]
+    fn discover_user_toolchain_auto_discovers_source_bearing_toolchain() {
+        let root = std::env::temp_dir().join(format!(
+            "danger-host-discover-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let target = "x86_64-unknown-linux-gnu";
+        let work = root.join("work");
+        assert!(BuildHost::discover_user_toolchain(Some(&root), &work, target)
+            .unwrap()
+            .is_none());
+
+        let tc = root.join(".danger/toolchain").join(target);
+        make_exec(&tc.join("bin/rattle"));
+        fs::create_dir_all(tc.join("rattle/library/core/src")).unwrap();
+        fs::write(tc.join("rattle/library/core/src/lib.rt"), "// core\n").unwrap();
+        make_exec(&tc.join("mir-llvm/target/release/mir-llvm"));
+        make_exec(&tc.join("mir-llvm/compile.sh"));
+
+        let host = BuildHost::discover_user_toolchain(Some(&root), &work, target)
+            .unwrap()
+            .expect("expected user toolchain to be discovered");
+        let env_val = |k: &str| {
+            host.environment
+                .iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(env_val("RATTLE"), Some(tc.join("bin/rattle")));
+        assert_eq!(env_val("RATTLE_SOURCES"), Some(tc.join("rattle")));
+        assert_eq!(env_val("RATTLE_LIBRARY"), Some(PathBuf::new()));
+        assert_eq!(env_val("MIR_CACHE"), Some(work.join("mir")));
+        assert_eq!(env_val("MIR_LLVM"), Some(tc.join("mir-llvm")));
+        assert!(host
+            .description(Some(super::super::Backend::Llvm))
+            .unwrap()
+            .ends_with("bin/rattle"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn from_toolchain_preserves_prebuilt_mir_layout_without_sources() {
+        let root = std::env::temp_dir().join(format!(
+            "danger-host-prebuilt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let work = root.join("work");
+        let tc = root.join("tc");
+        make_exec(&tc.join("bin/rattle"));
+        fs::create_dir_all(tc.join("mir")).unwrap();
+
+        let host = BuildHost::from_toolchain(&tc, &work).unwrap();
+        let env_val = |k: &str| {
+            host.environment
+                .iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(env_val("RATTLE_LIBRARY"), Some(tc.join("no-bazel-library")));
+        assert_eq!(env_val("MIR_CACHE"), Some(tc.join("mir")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
