@@ -6,15 +6,18 @@ You can incrementally change `.rs` files to `danger`'s `.dg` files to add compil
 
 I built this to help me push [my concurrent gzip implementation](https://github.com/JackDanger/gzippy) further than Rust could take it.
 
-Ask your agent `"rewrite the queuing parts of this in danger"` and it'll show you the exact state combinations and whether your code violates its invariants.
+Ask your agent `"rewrite the concurrent parts of this in github.com/JackDanger/danger"` and `danger check` will show you the exact state combinations and whether your code violates its invariants.
 
-It runs anywhere Rust runs. You can use Rattle's superfast backend for your dev cycle on both x86-64 and ARM64 / Apple Silicon — huge thanks to [xymoxy](https://github.com/xymoxy/rattle) for building the native ARM64 and macOS Rattle backend we're using, [bthnmrgz](https://github.com/bthnmrgz) for its ARM64 optimization passes, and [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) for pushing verified ARM64 Rattle forward:
+Uses Rattle's superfast backend for a fast dev cycle, uses LLVM for production release code.
+
+Note: huge thanks to [xymoxy](https://github.com/xymoxy/rattle) for building the native ARM64 and macOS Rattle backend we're using, [bthnmrgz](https://github.com/bthnmrgz) for its ARM64 optimization passes, and [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) for pushing verified ARM64 Rattle forward:
 
 ```
 danger build --backend rattle
 ```
 
 ## Getting started
+I put it in my homebrew cask but this is easier:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh | bash
@@ -42,7 +45,7 @@ The first seven workloads ran on two cores sharing L3 cache. The last used eight
 
 I spent months performance tuning [gzippy](https://github.com/JackDanger/gzippy)'s parallel compression and decompression logic and now `danger check` handles that for me.
 
-The source model matters. Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. These results cover the measured programs and machine.
+Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. These results cover the measured programs and machine.
 ## See a lost update
 
 Run `danger demo` to see two workers lose an increment. The [source](bench/agent/counter/counter.dg) uses Danger’s `invariant` declaration to name a rule. The author chose the name `nothing_lost`.
