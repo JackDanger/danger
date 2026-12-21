@@ -45,6 +45,9 @@ impl RemoteBuild {
         // No exec here. The shell must run its EXIT cleanup even on failure.
         // Run in the job's temporary directory with stdin closed to the script.
         self.script.push_str(&format!(r#"
+# A Rattle panic uses a trap. The private build directory is discarded
+# immediately, so avoid dumping the process's memory to the host's disk.
+ulimit -c 0
 runner=()
 if [[ $(uname -m) != {target} ]]; then
   command -v qemu-{target} >/dev/null || {{ echo "Install qemu-{target} on the build host to run this target." >&2; exit 2; }}

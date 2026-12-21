@@ -392,7 +392,14 @@ fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &
     let folder = root.or_else(|| source.parent());
     let mut files = Vec::new();
     if let Some(dir) = folder.filter(|_| matches!(source.extension().and_then(|e|e.to_str()), Some("rs" | "rt"))) {
-        files = crate::cargo::direct_files(dir, source)?;
+        let sources = crate::cargo::direct_files(dir, source)?;
+        files = sources.files;
+        if let Some(main) = sources.linked_main {
+            let encoded = base64_encode(main.as_bytes());
+            script.push_str(&format!(
+                "mkdir -p \"$dir/crate/src\"\nbase64 -d > \"$dir/crate/src/main.rt\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"
+            ));
+        }
     }
     if let Some(root) = root {
         for tree in ["proofs", "specs", "lemmas"] {
@@ -411,11 +418,13 @@ fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &
         let rel = normalized.as_str();
         files.sort();
         files.dedup();
-        let encoded = pack_sources(root, &files)?;
-        script.push_str(&format!(
-            "mkdir -p \"$dir/crate\"\nbase64 -d > \"$dir/crate.tar.gz\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n\
-             tar -C \"$dir/crate\" -xzf \"$dir/crate.tar.gz\"\n"
-        ));
+        if !files.is_empty() {
+            let encoded = pack_sources(root, &files)?;
+            script.push_str(&format!(
+                "mkdir -p \"$dir/crate\"\nbase64 -d > \"$dir/crate.tar.gz\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n\
+                 tar -C \"$dir/crate\" -xzf \"$dir/crate.tar.gz\"\n"
+            ));
+        }
         Ok(format!("\"$dir/crate/\"{}", shell_quote(rel)))
     } else {
         let input = std::fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;

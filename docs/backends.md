@@ -22,7 +22,9 @@ danger doctor --backend rattle --probe
 danger run "$RATTLE_SOURCES/tests/first_programs/bank"
 ```
 
-Upstream revision `3237c1496` was tested with `.rt` and `.rs` files, Cargo binaries, and the MIR explorer. A direct development build needs no Bazel outputs or LLVM tools. The first MIR check can take longer while Danger prepares the standard library.
+Upstream revision `3237c1496` was tested with `.rt` and `.rs` files, Cargo binaries, and the MIR explorer. On that revision, running `danger run --on-host` from each of the 26 directories in [Rattle’s first programs](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/first_programs) produced byte-for-byte matches for every `expected.txt`. Twenty finished normally and six hit their expected panics. This checks native execution, including a linked entry point. It does not establish a safety verdict.
+
+A direct development build needs no Bazel outputs or LLVM tools. The first MIR check can take longer while Danger prepares the standard library.
 
 When using a source checkout, Danger compiles the library from that same checkout. An old `bazel-bin` directory can stay in place. MIR checks cache the library by the compiler binary, library source names and contents, build mode and panic strategy. To supply compatible prebuilt interfaces explicitly, set `RATTLE_LIBRARY` on the Linux host. Unset it to return to source discovery.
 
@@ -52,7 +54,7 @@ danger run hello.rs --backend rattle --on-host
 - `danger doctor` inspects local tools and configuration. Only `--probe` contacts the build host. It sends no project source.
 - `build` downloads a Linux executable. Keep connection banners off standard output. `run --on-host` executes in the build's temporary directory with standard input closed. It forwards arguments, output and exit status. It does not stage additional runtime data files.
 - For a custom local launch, set `DANGER_RUNNER` to an executable that accepts the Linux binary path followed by its arguments. For a foreign Linux architecture the built-in runner uses `qemu-aarch64` or `qemu-x86_64`.
-- Remote builds send code to the selected host. Standalone inputs include referenced modules and literal include files. Rattle projects can include `.antt` proofs. Alternate Cargo builds run build scripts and macro expanders locally, then send prepared sources, dependencies and build-script outputs. Only build projects and use hosts you trust.
+- Remote builds send code to the selected host. Standalone inputs include referenced modules and literal include files. Rattle projects can include `.antt` proofs. For a linked `src/main.rt`, both the link and the target `.rt` file must be tracked in the same Git checkout. Danger copies the entry file contents and looks for modules in the original project. Other symlinks are skipped during standalone source discovery. Alternate Cargo builds run build scripts and macro expanders locally, then send prepared sources, dependencies and build-script outputs. Only build projects and use hosts you trust.
 - Rattle supports a subset of Rust. If a crate requires an unsupported compiler feature or native dependency, `danger build --cargo` uses your usual Cargo build for Rust sources.
 
 ## Proof selection

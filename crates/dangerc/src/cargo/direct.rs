@@ -46,15 +46,20 @@ impl Sources<'_> {
         }
     }
 
-    fn scan(&mut self, file: &Path, mut dir: PathBuf) -> Result<(), String> {
+    fn scan(&mut self, file: &Path, dir: PathBuf) -> Result<(), String> {
         let path = self.root.join(file);
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        self.scan_text(file, dir, &text);
+        Ok(())
+    }
+
+    fn scan_text(&mut self, file: &Path, mut dir: PathBuf, text: &str) {
         if !text.contains("mod") && !text.contains("include") {
-            return Ok(());
+            return;
         }
-        let Ok(tokens) = Tokens::lex(&text) else {
-            return Ok(());
+        let Ok(tokens) = Tokens::lex(text) else {
+            return;
         };
         let parent = file.parent().unwrap_or(Path::new(""));
         let mut nested = Vec::new();
@@ -106,22 +111,67 @@ impl Sources<'_> {
                 explicit = None;
             }
         }
-        Ok(())
     }
 }
 
-pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) struct DirectFiles {
+    pub files: Vec<PathBuf>,
+    pub linked_main: Option<String>,
+}
+
+/// Some Rattle examples share a main.rt with another crate in the same
+/// checkout. Only accept a tracked link to a tracked .rt file. Never give
+/// tar permission to follow links or search the destination for siblings.
+fn tracked_main(root: &Path, entry: &Path) -> Option<PathBuf> {
+    if entry != root.join("src/main.rt") {
+        return None;
+    }
+    let checkout = root.ancestors().find(|dir| dir.join(".git").exists())?;
+    let target = entry.canonicalize().ok()?;
+    if !target.is_file() || target.extension()? != "rt" {
+        return None;
+    }
+    let relative = target.strip_prefix(checkout).ok()?;
+    if relative
+        .components()
+        .any(|p| p.as_os_str().as_encoded_bytes().starts_with(b"."))
+    {
+        return None;
+    }
+    let result = std::process::Command::new("git")
+        .current_dir(checkout)
+        .args([
+            "--literal-pathspecs",
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "--error-unmatch",
+            "--",
+        ])
+        .arg(entry.strip_prefix(checkout).ok()?)
+        .arg(relative)
+        .output()
+        .ok()?;
+    result.status.success().then_some(target)
+}
+
+pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<DirectFiles, String> {
     let relative = entry
         .strip_prefix(root)
         .map_err(|_| format!("{} is outside {}", entry.display(), root.display()))?;
     let mut current = root.to_owned();
+    let mut linked_main = None;
     for part in relative.components() {
         current.push(part.as_os_str());
         if current.is_symlink() {
-            return Err(format!(
-                "{} is a symlink inside the project. Use a regular entry file.",
+            let target = tracked_main(root, &current).ok_or_else(|| format!(
+                "{} is a symlink. Use a regular entry file or track both src/main.rt and its .rt target in the same Git checkout.",
                 current.display()
-            ));
+            ))?;
+            linked_main = Some(
+                std::fs::read_to_string(&target)
+                    .map_err(|e| format!("cannot read {}: {e}", target.display()))?,
+            );
         }
     }
     let mut sources = Sources {
@@ -130,14 +180,20 @@ pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<Vec<PathBuf>, St
         visited: HashSet::from([relative.to_owned()]),
         todo: vec![],
     };
-    sources.scan(
-        relative,
-        relative.parent().unwrap_or(Path::new("")).to_owned(),
-    )?;
+    let dir = relative.parent().unwrap_or(Path::new("")).to_owned();
+    if let Some(text) = &linked_main {
+        sources.files.remove(relative);
+        sources.scan_text(relative, dir, text);
+    } else {
+        sources.scan(relative, dir)?;
+    }
     while let Some((file, dir)) = sources.todo.pop() {
         sources.scan(&file, dir)?;
     }
-    Ok(sources.files.into_iter().collect())
+    Ok(DirectFiles {
+        files: sources.files.into_iter().collect(),
+        linked_main,
+    })
 }
 
 #[cfg(test)]
@@ -175,7 +231,7 @@ mod tests {
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("private.rs"), root.join("hidden.rs")).unwrap();
-        let got = direct_files(&root, &root.join("main.rs")).unwrap();
+        let got = direct_files(&root, &root.join("main.rs")).unwrap().files;
         assert_eq!(
             got,
             [

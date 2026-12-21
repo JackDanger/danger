@@ -992,3 +992,60 @@ fn rattle_next_steps_match_the_machine_and_do_not_contact_the_host() {
     }
     assert!(!stdout(cmd(&["doctor"], "wrapper")).contains("--on-host"));
 }
+
+#[cfg(unix)]
+#[test]
+fn rattle_projects_can_share_a_tracked_main_without_following_other_links() {
+    use std::os::unix::fs::symlink;
+
+    let p = Project::new("linked-entry");
+    p.file("app/src/worker.rt", "pub fn work() {}");
+    p.file("shared/main.rt", "mod worker; fn main() { worker::work() }");
+    p.file("shared/worker.rt", "private");
+    let link = p.0.join("app/src/main.rt");
+    symlink("../../shared/main.rt", &link).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&p.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let run = || {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", "cat > script; exit 19")
+            .args(["run", "app", "--on-host"])
+            .output()
+            .unwrap()
+    };
+
+    git(&["init", "-q"]);
+    git(&["add", "--", "app/src/main.rt"]);
+    assert!(error(run()).contains("symlink"));
+    assert!(!p.0.join("script").exists());
+
+    git(&["add", "--", "shared/main.rt"]);
+    let result = run();
+    assert_eq!(
+        result.status.code(),
+        Some(19),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let script = fs::read_to_string(p.0.join("script")).unwrap();
+    assert!(script.contains("base64 -d > \"$dir/crate/src/main.rt\""));
+    assert!(script.contains("tar -C \"$dir/crate\""));
+    assert!(!script.contains("/shared/"));
+    fs::remove_file(p.0.join("script")).unwrap();
+    fs::remove_file(&link).unwrap();
+    let another = Project::new("outside");
+    another.file("private.rt", "fn main() {}");
+    symlink(another.0.join("private.rt"), &link).unwrap();
+    assert!(error(run()).contains("symlink"));
+    assert!(!p.0.join("script").exists());
+}
