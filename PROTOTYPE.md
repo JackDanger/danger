@@ -169,13 +169,16 @@ variable that changed.
 
 ### Polling on x86-64
 
-When a loop consists entirely of two or more atomic load and conditional
-break pairs, native code issues two spin hints after the last unsuccessful
-check. Successful checks bypass the hint. All loads retain their original
-ordering. Disassembly of both Linux Peterson workers showed `pause` on the
-retry edge. [Stuttering.antt](proofs/src/Stuttering.antt) proves
-`pause_preserves_poll` for any sequence of exit outcomes, assuming the hint
-leaves program state unchanged. Scheduling and elapsed time can change.
+For loops made entirely of two or more atomic loads paired with conditional
+exits, the first four unsuccessful passes each issue two spin hints. Later
+retries issue seven hints, giving a remote writer more time to acquire the
+cache line. A successful check exits immediately. Single-load handoffs keep
+their tight poll. Every load retains its original ordering.
+
+[Stuttering.antt](proofs/src/Stuttering.antt) proves `backoff_preserves_poll`
+for any exit outcomes and finite delay chosen by a private retry counter,
+assuming each hint leaves program state unchanged. Scheduling and elapsed time
+can change. Disassembly of the Linux workers checks the placement of `pause`.
 
 ### Unobserved increments
 

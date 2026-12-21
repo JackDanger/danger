@@ -583,10 +583,20 @@ impl Emitter<'_> {
                 }
             }
             StmtKind::Loop { body } if polling_loop(body) => {
+                // Most probes finish quickly. A later retry can afford a longer
+                // pause while another core acquires the line. The parser
+                // reserves names beginning with __ for compiler temporaries.
+                self.line("#[cfg(target_arch = \"x86_64\")] let mut __dg_retries = 0u8;");
                 self.line("loop {");
                 self.depth += 1;
                 self.stmts(body);
-                self.line("#[cfg(target_arch = \"x86_64\")] { std::hint::spin_loop(); std::hint::spin_loop(); }");
+                self.line("#[cfg(target_arch = \"x86_64\")] {");
+                self.depth += 1;
+                let extra = "std::hint::spin_loop(); ".repeat(5);
+                self.line(&format!("if __dg_retries >= 4 {{ {extra}}} else {{ __dg_retries += 1; }}"));
+                self.line("std::hint::spin_loop(); std::hint::spin_loop();");
+                self.depth -= 1;
+                self.line("}");
                 self.depth -= 1;
                 self.line("}");
             }
