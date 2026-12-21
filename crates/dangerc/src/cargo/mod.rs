@@ -10,6 +10,7 @@ mod json;
 mod metadata;
 pub(crate) use metadata::target_directory;
 mod native;
+mod port;
 pub(crate) mod rattle;
 mod rattle_graph;
 pub use native::dispatch;
@@ -282,10 +283,19 @@ fn unit_names(graph: &Graph, packages: &[String]) -> Result<HashMap<String, Stri
         }
     }
     let mut names = HashMap::new();
+    let mut used = HashSet::new();
     for id in packages {
         let package = graph.package(id)?;
         if let Some(lib) = &package.lib {
-            let name = if count[&lib.crate_name] > 1 { format!("{}_{}", lib.crate_name, identifier(&package.version)) } else { lib.crate_name.clone() };
+            let base = if count[&lib.crate_name] > 1 { format!("{}_{}", lib.crate_name, identifier(&package.version)) } else { lib.crate_name.clone() };
+            // A local port and its transitive original may have the same
+            // name and version. Keep their directories distinct.
+            let mut name = base.clone();
+            let mut n = 2;
+            while !used.insert(name.clone()) {
+                name = format!("{base}_{n}");
+                n += 1;
+            }
             names.insert(id.clone(), name);
         }
     }
@@ -471,7 +481,8 @@ fn prepare(
         let output = outputs.get(&unit.package);
         if let Some(output) = output.filter(|output| !output.linked_libs.is_empty()) {
             return Err(format!(
-                "{}'s build script links native code ({}), and Danger's back ends link none",
+                "{}'s build script links native code ({}). Use `danger build --cargo` for native dependencies. \
+                 For Rattle or LLVM, supply a Rust implementation in [package.metadata.danger.rattle.dependencies].",
                 package.name,
                 output.linked_libs.join(", ")
             ));

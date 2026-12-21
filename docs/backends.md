@@ -92,6 +92,41 @@ danger run hello.rs --backend rattle --on-host
 - Remote builds send code to the selected host. Standalone inputs include referenced modules and literal include files. Rattle projects can include `.antt` proofs. For a linked `src/main.rt` or `src/lib.rt`, both the link and the target `.rt` file must be tracked in the same Git checkout. Danger copies the entry file contents and looks for modules in the original project. Other symlinks are skipped during standalone source discovery. Alternate Cargo builds run build scripts and macro expanders locally, then send prepared sources, dependencies and build-script outputs. When cross-building a Cargo package (for example from an ARM Mac to Linux x86-64 or AArch64), install the matching Rust target (`rustup target add x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`) so build scripts see the exact target `cfg`s. Only build projects and use hosts you trust.
 - Rattle supports a subset of Rust. If a crate requires an unsupported compiler feature or native dependency, `danger build --cargo` uses your usual Cargo build for Rust sources.
 
+## Use local dependencies for Rattle and LLVM
+
+Cargo dependencies sometimes need native libraries that these backends
+cannot link. To supply a local implementation for an application, put
+the following tables in that package's `Cargo.toml`.
+
+```toml
+[package.metadata.danger.rattle]
+cfg-features = ["portable"]
+
+[package.metadata.danger.rattle.dependencies]
+codec_sys = "ports/codec_sys/lib.rs"
+native_tracing = false
+```
+
+`danger build --backend llvm` and `--backend rattle-o3` now use the local
+`codec_sys`. They omit the direct dependency `native_tracing`. Any live
+reference to an omitted dependency still produces a compiler error.
+The CLI prints a summary of the port when it applies it.
+
+- Use the name the source imports, including renames and underscores.
+  Mappings apply only to active direct dependencies of the selected
+  package. Other consumers keep the original dependency.
+- Supply a regular `.rs`, `.rt` or `.dg` file inside the package. The
+  replacement gets the package edition, core and std. Keep its sibling
+  modules in the same directory. It has no dependencies of its own.
+- `cfg-features` adds `cfg(feature = "portable")` to this package's Rattle
+  compilation. Cargo resolves the original graph and runs its build scripts
+  as usual. Use `--features` for actual Cargo features and optional dependencies.
+- The normal Cargo build is unchanged. Rattle checks and verdicts using
+  this port cover the selected implementations. Test replacements against
+  the original libraries, especially for unsupported operations.
+
+[gzippy](gzippy-port.md#run-the-current-port) uses this to build on Linux.
+
 ## Proof selection
 
 For standalone x86-64 Linux programs, `--release` on a Rattle or LLVM backend requests a memory-safety verdict. Cargo builds, ARM64 builds and development builds require an explicit `--verdict`. A missing proof kit stops the build. Use `--unproved` only to opt out deliberately. The default Rust backend uses the standard Rust toolchain and does not issue a Rattle verdict.

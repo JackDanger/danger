@@ -258,7 +258,13 @@ impl Graph {
             }
             nodes.insert(id, Node { features: node.get("features").strings(), deps });
         }
-        Ok(Graph { packages, nodes, root, manifest, platform })
+        let mut graph = Graph { packages, nodes, root, manifest, platform };
+        if let Some(root) = metadata.get("packages").array().iter()
+            .find(|p| p.get("id").str() == Some(&graph.root))
+        {
+            super::port::apply(&mut graph, root)?;
+        }
+        Ok(graph)
     }
 
     pub fn package(&self, id: &str) -> Result<&Package, String> {
