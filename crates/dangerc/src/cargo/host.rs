@@ -4,6 +4,13 @@
 //! program that reads requests on its standard input and answers each with the macro's output as
 //! text. The expander needs no unstable interface of rustc's: the token stream crosses the pipe
 //! as source text, and the fork reads the output as it reads any source.
+//!
+//! Text has no hygiene, so the expander keeps it another way. proc-macro2's own spans are patched
+//! so that `Span::mixed_site()` is a span of its own that `resolved_at` and `located_at` carry. When
+//! the expander writes the output, each identifier with that span that could name a local variable
+//! gets a name no source can have, the same within one expansion. rustc resolves such a local at
+//! the macro's definition site, where nothing of the caller's is visible, and a fresh name does
+//! the same. A case where a fresh name can't keep the meaning is refused.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -154,11 +161,12 @@ impl Expander {
     }
 
     /// The macro's output, or why it gave none. A request's text crosses as `KIND NAME
-    /// ATTRIBUTE-BYTES ITEM-BYTES`, a newline and the two texts; the answer as `ok BYTES` or
-    /// `error BYTES`, a newline and the text.
-    pub fn expand(&mut self, kind: MacroKind, name: &str, attribute: &str, item: &str) -> Result<Result<String, String>, String> {
+    /// EXPANSION ATTRIBUTE-BYTES ITEM-BYTES`, a newline and the two texts; the answer as `ok
+    /// BYTES` or `error BYTES`, a newline and the text. `expansion` numbers the call within its
+    /// crate, and makes the names that hygiene gives unique.
+    pub fn expand(&mut self, kind: MacroKind, name: &str, expansion: usize, attribute: &str, item: &str) -> Result<Result<String, String>, String> {
         let broken = |e: std::io::Error| format!("the expander stopped: {e}");
-        write!(self.input, "{} {name} {} {}\n{attribute}{item}", kind.word(), attribute.len(), item.len()).map_err(broken)?;
+        write!(self.input, "{} {name} {expansion} {} {}\n{attribute}{item}", kind.word(), attribute.len(), item.len()).map_err(broken)?;
         self.input.flush().map_err(broken)?;
         let mut header = String::new();
         if self.output.read_line(&mut header).map_err(broken)? == 0 {
@@ -251,10 +259,167 @@ pub fn is_available() -> bool {
 }
 ";
 
+/// What `fallback.rs` of proc-macro2 1.x says, and what keeps hygiene in its place.
+const HYGIENE_PATCH: [(&str, &str); 5] = [
+    (
+        "            span: Span { lo: 0, hi: 0 },\n            lines: vec![0],",
+        "            span: Span { lo: 0, hi: 1 },\n            lines: vec![0],",
+    ),
+    (
+        "    pub(crate) fn mixed_site() -> Self {\n        Span::call_site()\n    }",
+        "    pub(crate) fn mixed_site() -> Self {\n        Span { lo: 0, hi: 1 }\n    }\n\n    pub(crate) fn is_mixed_site(&self) -> bool {\n        self.lo == 0 && self.hi == 1\n    }",
+    ),
+    (
+        "    pub(crate) fn resolved_at(&self, _other: Span) -> Span {\n        // Stable spans consist only of line/column information, so\n        // `resolved_at` and `located_at` only select which span the\n        // caller wants line/column information from.\n        *self\n    }",
+        "    pub(crate) fn resolved_at(&self, other: Span) -> Span {\n        if other.is_mixed_site() {\n            other\n        } else if self.is_mixed_site() {\n            Span::call_site()\n        } else {\n            *self\n        }\n    }",
+    ),
+    (
+        "    pub(crate) fn located_at(&self, other: Span) -> Span {\n        other\n    }",
+        "    pub(crate) fn located_at(&self, other: Span) -> Span {\n        if self.is_mixed_site() {\n            *self\n        } else if other.is_mixed_site() {\n            Span::call_site()\n        } else {\n            other\n        }\n    }",
+    ),
+    (
+        "    fn is_call_site(&self) -> bool {\n        self.lo == 0 && self.hi == 0\n    }",
+        "    fn is_call_site(&self) -> bool {\n        self.lo == 0 && self.hi <= 1\n    }",
+    ),
+];
+
+/// proc-macro2's `fallback.rs` with hygiene kept, or why it can't be.
+pub fn patch_proc_macro2(text: &str, version: &str) -> Result<String, String> {
+    let mut patched = text.to_string();
+    for (original, replacement) in HYGIENE_PATCH {
+        if patched.matches(original).count() != 1 {
+            return Err(format!(
+                "proc-macro2 {version} differs from what Danger patches to keep macro hygiene, so its macros are refused: pin a proc-macro2 1.x that Danger knows"
+            ));
+        }
+        patched = patched.replacen(original, replacement, 1);
+    }
+    Ok(patched)
+}
+
 const EXPANDER: &str = r#"use std::io::{BufRead, Read, Write};
 use std::panic;
 use std::str::FromStr;
 use std::sync::Mutex;
+
+use proc_macro::{Delimiter, Spacing, TokenStream, TokenTree};
+
+const KEYWORDS: &[&str] = &[
+    "_", "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if",
+    "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+    "trait", "true", "type", "union", "unsafe", "use", "where", "while", "yield",
+];
+
+fn is_mixed_site(span: proc_macro::Span) -> bool {
+    format!("{span:?}") == "bytes(0..1)"
+}
+
+fn is_punct(tree: Option<&TokenTree>, c: char) -> bool {
+    matches!(tree, Some(TokenTree::Punct(punct)) if punct.as_char() == c)
+}
+
+/// What one expansion's hygiene found.
+#[derive(Default)]
+struct Hygiene {
+    expansion: u64,
+    renamed: Vec<String>,
+    mixed_labels: Vec<String>,
+    call_labels: Vec<String>,
+    mixed_strings: Vec<String>,
+}
+
+/// Whether a definition-site identifier could name a local or a label, which rustc resolves at
+/// the definition site. A path's segment, a field or method after `.`, and a macro's name resolve
+/// at the call site under `mixed_site`, and keep their names.
+fn may_be_local(trees: &[TokenTree], index: usize, name: &str) -> bool {
+    let before = index.checked_sub(1).and_then(|at| trees.get(at));
+    let before_two = index.checked_sub(2).and_then(|at| trees.get(at));
+    let after = trees.get(index + 1);
+    let after_two = trees.get(index + 2);
+    let is_macro = matches!(after, Some(TokenTree::Punct(punct)) if punct.as_char() == '!' && punct.spacing() == Spacing::Alone);
+    !(KEYWORDS.contains(&name)
+        || is_punct(before, '.')
+        || (is_punct(before, ':') && is_punct(before_two, ':'))
+        || (is_punct(after, ':') && is_punct(after_two, ':'))
+        || is_macro)
+}
+
+fn render(trees: &[TokenTree], hygiene: &mut Hygiene, out: &mut String) {
+    for (index, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(group) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push_str(open);
+                out.push(' ');
+                let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+                render(&inner, hygiene, out);
+                out.push_str(close);
+                out.push(' ');
+            }
+            TokenTree::Punct(punct) => {
+                out.push(punct.as_char());
+                if punct.spacing() == Spacing::Alone {
+                    out.push(' ');
+                }
+            }
+            TokenTree::Literal(literal) => {
+                let text = literal.to_string();
+                if is_mixed_site(literal.span()) && text.contains('{') {
+                    hygiene.mixed_strings.push(text.clone());
+                }
+                out.push_str(&text);
+                out.push(' ');
+            }
+            TokenTree::Ident(ident) => {
+                let name = ident.to_string();
+                let bare = name.trim_start_matches("r#").to_string();
+                let is_mixed = is_mixed_site(ident.span());
+                if is_punct(index.checked_sub(1).and_then(|at| trees.get(at)), ''') {
+                    if is_mixed { hygiene.mixed_labels.push(bare) } else { hygiene.call_labels.push(bare) }
+                    out.push_str(&name);
+                } else if is_mixed && may_be_local(trees, index, &bare) {
+                    out.push_str(&format!("{bare}__danger_hygiene_{}", hygiene.expansion));
+                    if !hygiene.renamed.contains(&bare) {
+                        hygiene.renamed.push(bare);
+                    }
+                } else {
+                    out.push_str(&name);
+                }
+                out.push(' ');
+            }
+        }
+    }
+}
+
+/// The output as text, with hygiene kept, or why it can't be kept.
+fn write_output(tokens: TokenStream, expansion: u64) -> Result<String, String> {
+    let mut hygiene = Hygiene { expansion, ..Hygiene::default() };
+    let mut out = String::new();
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    render(&trees, &mut hygiene, &mut out);
+    for label in &hygiene.mixed_labels {
+        if hygiene.call_labels.contains(label) {
+            return Err(format!(
+                "Danger refuses this expansion: the macro writes the label or lifetime `'{label}` both at its definition site and at the call site, and text can't keep them apart as rustc's hygiene does"
+            ));
+        }
+    }
+    for text in &hygiene.mixed_strings {
+        for name in &hygiene.renamed {
+            if text.contains(&format!("{{{name}}}")) || text.contains(&format!("{{{name}:")) {
+                return Err(format!(
+                    "Danger refuses this expansion: the format string {text} names `{name}`, which the macro made at its definition site, and a string can't carry that hygiene"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
 
 static PANIC: Mutex<String> = Mutex::new(String::new());
 
@@ -265,13 +430,13 @@ fn call(kind: &str, name: &str, attribute: proc_macro::TokenStream, item: proc_m
     }
 }
 
-fn expand(kind: &str, name: &str, attribute: &[u8], item: &[u8]) -> Result<String, String> {
+fn expand(kind: &str, name: &str, expansion: u64, attribute: &[u8], item: &[u8]) -> Result<String, String> {
     let attribute = std::str::from_utf8(attribute).map_err(|_| "the attribute's text is not UTF-8".to_string())?;
     let item = std::str::from_utf8(item).map_err(|_| "the item's text is not UTF-8".to_string())?;
     let attribute = proc_macro::TokenStream::from_str(attribute).map_err(|e| format!("cannot read the attribute's tokens: {e}"))?;
     let item = proc_macro::TokenStream::from_str(item).map_err(|e| format!("cannot read the item's tokens: {e}"))?;
     match panic::catch_unwind(panic::AssertUnwindSafe(|| call(kind, name, attribute, item))) {
-        Ok(Some(tokens)) => Ok(tokens.to_string()),
+        Ok(Some(tokens)) => write_output(tokens, expansion),
         Ok(None) => Err(format!("{{crate}} has no {kind} macro `{name}`")),
         Err(_) => Err(format!("the {kind} macro `{name}` of {{crate}} panicked: {}", PANIC.lock().map(|it| it.clone()).unwrap_or_default())),
     }
@@ -300,14 +465,18 @@ fn main() {
             return;
         }
         let words: Vec<String> = header.split_whitespace().map(String::from).collect();
-        let [kind, name, attribute_length, item_length] = words.as_slice() else { return };
-        let (Ok(attribute_length), Ok(item_length)) = (attribute_length.parse::<usize>(), item_length.parse::<usize>()) else { return };
+        let [kind, name, expansion, attribute_length, item_length] = words.as_slice() else { return };
+        let (Ok(expansion), Ok(attribute_length), Ok(item_length)) =
+            (expansion.parse::<u64>(), attribute_length.parse::<usize>(), item_length.parse::<usize>())
+        else {
+            return;
+        };
         let mut attribute = vec![0; attribute_length];
         let mut item = vec![0; item_length];
         if input.read_exact(&mut attribute).is_err() || input.read_exact(&mut item).is_err() {
             return;
         }
-        let (status, text) = match expand(kind, name, &attribute, &item) {
+        let (status, text) = match expand(kind, name, expansion, &attribute, &item) {
             Ok(text) => ("ok", text),
             Err(text) => ("error", text),
         };
@@ -365,7 +534,7 @@ impl HostBuild<'_> {
             features.retain(|feature| feature != "proc-macro" && feature != "nightly");
         }
         let output = self.scripts.get(id).cloned().unwrap_or_default();
-        let cfgs = if is_proc_macro2 { Vec::new() } else { output.cfgs.clone() };
+        let cfgs = if is_proc_macro2 { vec!["span_locations".to_string()] } else { output.cfgs.clone() };
         let uses_shim = macro_crates.contains_key(id)
             || (!is_proc_macro2 && self.proc_macro2.as_ref().is_some_and(|pm2| self.graph.closure(id).iter().any(|(found, _)| found == pm2)));
         let mut externs = Vec::new();
@@ -376,7 +545,7 @@ impl HostBuild<'_> {
         if uses_shim {
             externs.push(("proc_macro".to_string(), self.shim.clone().ok_or("no proc-macro2 is compiled to stand in for proc_macro")?));
         }
-        let mut key = vec![id.to_string(), lib.edition.clone(), self.rustc_version.clone()];
+        let mut key = vec![id.to_string(), lib.edition.clone(), self.rustc_version.clone(), HYGIENE_PATCH.iter().map(|(_, patched)| *patched).collect::<String>()];
         key.extend(features.iter().cloned());
         key.extend(cfgs.iter().cloned());
         key.extend(externs.iter().map(|(name, path)| format!("{name}={}", path.display())));
@@ -391,6 +560,15 @@ impl HostBuild<'_> {
                     let text = std::fs::read_to_string(&lib.root).map_err(|e| format!("cannot read {}: {e}", lib.root.display()))?;
                     let (rewritten, _) = read_exports(&text).map_err(|e| format!("{}: {e}", lib.root.display()))?;
                     std::fs::write(copy.join(relative), rewritten).map_err(|e| format!("cannot write {}: {e}", copy.join(relative).display()))?;
+                    copy.join(relative)
+                }
+                None if is_proc_macro2 => {
+                    let copy = self.sources.join(format!("{}-{}", package.name, package.version));
+                    copy_package(&package.dir, &copy)?;
+                    let fallback = copy.join("src").join("fallback.rs");
+                    let text = std::fs::read_to_string(&fallback).map_err(|e| format!("cannot read {}: {e}", fallback.display()))?;
+                    std::fs::write(&fallback, patch_proc_macro2(&text, &package.version)?).map_err(|e| format!("cannot write {}: {e}", fallback.display()))?;
+                    let relative = lib.root.strip_prefix(&package.dir).map_err(|_| format!("{}'s root is outside its folder", package.name))?;
                     copy.join(relative)
                 }
                 None => lib.root.clone(),
@@ -539,7 +717,17 @@ pub fn build(graph: &Graph, scripts: &HashMap<String, Output>, work: &Path, macr
 
 #[cfg(test)]
 mod tests {
-    use super::{read_exports, MacroDef, MacroKind};
+    use super::{patch_proc_macro2, read_exports, MacroDef, MacroKind, HYGIENE_PATCH};
+
+    #[test]
+    fn patches_proc_macro2_for_hygiene_or_refuses() {
+        let original: String = HYGIENE_PATCH.iter().map(|(original, _)| format!("{original}\n")).collect();
+        let patched = patch_proc_macro2(&original, "1.0.107").unwrap();
+        assert!(patched.contains("Span { lo: 0, hi: 1 }"));
+        assert!(patched.contains("fn is_mixed_site"));
+        assert!(patch_proc_macro2(&patched, "1.0.107").is_err());
+        assert!(patch_proc_macro2("", "9.0.0").unwrap_err().contains("refused"));
+    }
 
     #[test]
     fn reads_and_removes_the_macro_attributes() {

@@ -135,20 +135,46 @@ where it was, so the fork reports it only if it compiles that code. The rewriter
 `include_bytes!` of an `OUT_DIR` file at the copy, because the fork reads only files inside the
 crate.
 
+### Hygiene
+
+Token streams cross the pipe as text, and text has no syntax contexts. The expander keeps rustc's
+`mixed_site` hygiene by renaming:
+- **The mark.** The host's copy of proc-macro2 is compiled with `span_locations` and a five-line
+  patch to `fallback.rs` (`HYGIENE_PATCH` in `host.rs`). `Span::mixed_site()` becomes a span of its
+  own, and `resolved_at` and `located_at` carry it as rustc does. `call_site()` and every span
+  read from the input stay as they were.
+- **The renaming.** When the expander writes an output, an identifier with the definition-site
+  mark that could name a local becomes `NAME__danger_hygiene_N`. N numbers the expansion within
+  its crate, so every use in one expansion agrees and no source can name it. Under `mixed_site`,
+  rustc resolves locals and labels at the definition site, where none of the caller's are
+  visible. A fresh name has the same effect.
+- **What keeps its name.** rustc resolves these at the call site under `mixed_site`: a path's
+  segment next to `::`, a field or method after `.`, a macro's name before `!`, and keywords.
+- **No silent change.** A marked identifier that rustc would resolve at the call site and that is
+  renamed anyway, such as a type, a function or a struct field the caller names, no longer
+  resolves. The fork then reports an error, and never picks a different binding.
+
+Refused, with the reason as a `compile_error!` at the call:
+- **A label or lifetime** that the output writes both with the definition-site mark and at the
+  call site. Danger keeps labels' names, so it can't keep the two apart.
+- **A format string with the definition-site mark** whose implicit capture (`{name}` or
+  `{name:..}`) names a renamed local. A string's contents can't be renamed safely.
+- **A proc-macro2 whose `fallback.rs` differs from the patch.** All its expansions are refused.
+  1.0.106 and 1.0.107 match.
+
+`Span::def_site()` needs proc-macro2's `procmacro2_semver_exempt`, which the host build doesn't
+set. A macro that calls it fails to compile on the host, which is loud.
+
 ### What it doesn't do yet
 
-Most of these fail loudly: the fork refuses an unknown derive or attribute, or reports the
-`compile_error!`. The exceptions are marked **silent**.
+Each fails loudly: the fork refuses an unknown derive or attribute, or reports the
+`compile_error!`.
 
 - **A procedural macro that `macro_rules!` writes, or that a `macro_rules!` call's arguments
   hold**, as `bitflags! { #[derive(Serialize)] .. }` does, is not expanded. The fix is for the fork
   to call the expander itself, through the same pipe protocol, when its own expansion meets one.
-- **Hygiene (silent).** Token streams cross as text, so `Span::mixed_site()` and `def_site()` are
-  lost. A macro that relies on hygiene to keep its own local apart from the caller's can bind a
-  different variable than under rustc. Most macros use `call_site` and absolute paths, but this
-  breaks "no silent change of meaning". The fix is a shim of our own over proc-macro2 that records
-  which identifiers a macro made with `mixed_site`, so the expander can refuse an output whose names
-  collide.
+- **Over-renaming.** A macro that gives `mixed_site` to an item the caller then names, such as
+  a type, function or field, fails where rustc accepts it ("Hygiene" above).
 - **Spans.** A macro that reads locations (`Span::start`, `source_text`) gets none.
 - **Name resolution is per file, not per module.** A `use` in one module counts for the whole
   file. A name that two reachable macro crates export at the same distance is an error that asks
@@ -173,14 +199,16 @@ In the terms of [power.md](power.md):
   inputs like the source. Neither can weaken a check the fork makes of the code it is given.
 - **Fidelity to rustc.** Danger trusts the rewriter and the expander to hand the fork what rustc
   would have compiled: which calls are procedural macros, how a derive's input is configured, and
-  where output is spliced. A bug there changes meaning against rustc, never what the fork checks.
-  The hygiene gap above is the known case.
+  where output is spliced, and the renaming that keeps hygiene. A bug there changes meaning
+  against rustc, never what the fork checks. Hygiene is designed to change nothing silently, and
+  the cases it can't keep are refused.
 
 ### Expected corpus effect (an estimate)
 
 The baseline is 32 of 200 (16.0%). `scripts/corpus.sh` compiles crate by crate without Cargo, so
-it can't see this work. Measuring it needs a `--cargo` mode that builds each top-200 crate with
-`danger build --lib` as the only dependency of an empty package. That mode is not written yet.
+it can't see this work. `scripts/corpus.sh run --cargo`, written and not yet run, measures it. It
+builds each top-200 crate with `danger build --lib`, as the only dependency of an empty package,
+into `corpus/cargo/`.
 
 The table below lists procedural macros as a blocker of 49 crates, 19 of which have no other known
 blocker, and build scripts as a blocker of 5 crates, 1 of them alone. Renames and second versions
@@ -189,7 +217,8 @@ therefore 32 + 19 + 1 = 52 of 200 (26%). With the plan's assumption that a step 
 upper bound, the expected figure is 42 of 200: **about 21%, between 19% and 26%**. Leaving out the
 15 procedural macro crates, which run on the host and never compile with the fork, it is 42 of 185
 (23%). This is an estimate. It holds only once the integration build passes, and the `--cargo`
-corpus run is the measurement.
+corpus run is the measurement. That run resolves each crate afresh, so its dependencies may be
+newer than `corpus/crates.lock`'s.
 
 ## Order and estimate
 

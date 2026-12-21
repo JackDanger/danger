@@ -671,7 +671,7 @@ impl Rewriter<'_> {
         }
         let expander = self.expanders.get_mut(&found.package).ok_or("the expander did not start")?;
         self.expansions += 1;
-        expander.expand(kind, &found.definition.name, attribute, item)
+        expander.expand(kind, &found.definition.name, self.expansions, attribute, item)
     }
 
     fn attributed(&mut self, tokens: &Tokens, index: usize, imports: &Imports, folder: &Path, depth: usize) -> Result<Step, String> {
