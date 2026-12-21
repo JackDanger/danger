@@ -37,13 +37,13 @@ Rattle O3 and `rustc -O` compiled the same handwritten `.rs` for each row.
 
 | Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc |
 |---|---:|---:|---:|---:|---:|---:|
-| Shared counter | 0.79 | 57.20 | 45.77 | 1.16 | 42.89 | 42.12 |
-| Peterson’s lock | 34.04 | 39.38 | 50.98 | 19.69 | 27.81 | 34.73 |
-| Single-slot handoff | 28.11 | 28.78 | 39.21 | 23.18 | 23.24 | 36.94 |
-| Fixed-input checksum | 0.78 | 34.81 | 35.21 | 1.14 | 26.50 | 27.63 |
-| Self-delivery | 4.59 | 9.92 | 12.31 | 7.91 | 11.21 | 14.60 |
-| Two-thread stream | 1.71 | 5.00 | 5.08 | 2.67 | 4.99 | 10.76 |
-| Single-owner mutex | 0.73 | 24.83 | 25.07 | 1.12 | 22.79 | 24.31 |
+| Shared counter | _0.79_ | 57.20 | 45.77 | _1.16_ | 42.89 | 42.12 |
+| Peterson’s lock | _34.04_ | 39.38 | 50.98 | _19.69_ | 27.81 | 34.73 |
+| Single-slot handoff | _28.11_ | 28.78 | 39.21 | _23.18_ | 23.24 | 36.94 |
+| Fixed-input checksum | _0.78_ | 34.81 | 35.21 | _1.14_ | 26.50 | 27.63 |
+| Self-delivery | _4.59_ | 9.92 | 12.31 | _7.91_ | 11.21 | 14.60 |
+| Two-thread stream | _1.71_ | 5.00 | 5.08 | _2.67_ | 4.99 | 10.76 |
+| Single-owner mutex | _0.73_ | 24.83 | 25.07 | _1.12_ | 22.79 | 24.31 |
 | [Eight workers, runtime inputs](bench/agent/blocks/README.md) | — | — | — | 24.20 | 83.18 | 85.08 |
 
 
