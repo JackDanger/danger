@@ -468,6 +468,22 @@ principle 1 ([rattle-fork.md](rattle-fork.md)) keeps that tree byte-identical to
   - **M4.** A simulation from Rattle's `Weak.antt` to the model in Danger's `WeakReplay.antt`.
   - mir-llvm may lower relaxed stores to plain `str` only after M3.
 
+### Liveness
+
+A Rattle verdict states liveness. `IsCorrect` (`logic/guarantees/src/Guarantee.antt`) has
+`terminates` and `threads_return` whenever the claim's `total` is `some`: on every fair run, the
+process ends and no thread is left unreturned. Adequacy proves them over today's machine
+(`logic/sep/src/Proofs/Adequacy.antt`, `ends_fairly`, `threads_return`, `total_call_returns`), and
+x86-64 runs today's machine, so the verdict holds there.
+
+Theorem 3 is safety only: a proved program's `Weak` runs never fault and keep the trace allowed.
+Termination and returning threads are unproved under `Weak`. Until they are, a total claim must not
+carry over to a lowering that relies on `Weak`, which is mir-llvm's plain `str` for relaxed stores.
+The verdict has to refuse `total = some` for a program that calls a `relaxing` function: the check
+belongs in the prover's `check_program` (`compiler/proving/prover/src/verdict.rt`), against the same
+list that generates `core_relaxing_ids`. Not yet written. Meanwhile the explorer and Danger's
+checker refuse weak orderings that race.
+
 ### Settled by review
 
 Two independent reviews settled these points. The second, of the placement, found the
