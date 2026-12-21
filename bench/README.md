@@ -36,6 +36,11 @@ python3 compare.py build .
 python3 compare.py measure . --rounds 100 --csv comparison.csv
 ```
 
+To include Danger compiled through Rattle O3, add `--with-danger-o3` to
+both `build` and `measure`. With a quiet host, add the same flag to
+`scripts/bench-quiet.sh --compare-dir`. The parity check compares each
+Danger backend against both handwritten baselines.
+
 Each build has its own log. A failed build stops the comparison. Each round
 shuffles the binaries, checks every process's output, and records elapsed
 milliseconds including process launch. The first three rounds are warmups.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: scripts/bench-quiet.sh --compare-dir HOST_DIR [--rounds N] [TASK...]
+usage="usage: scripts/bench-quiet.sh --compare-dir HOST_DIR [--with-danger-o3] [--rounds N] [TASK...]
        scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--report-only] [BENCH.rs]...
        scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--report-only]
            --bin NAME=PATH... --case NAME='ARGS <INPUT'...
@@ -17,6 +17,7 @@ of the last run again, from target/bench-quiet, without running anything.
 
 With --compare-dir, run the binaries staged by bench/compare.py on the host. Each
 round checks every output and records fresh-process times in target/bench-quiet/compare.csv.
+Use --with-danger-o3 when the directory includes the fourth, Danger-to-Rattle build.
 
 With BENCH.rs files, each benchmark is built seven ways: Rattle O3 release, LLVM release, LLVM
 release without noalias, LLVM release with #![panic(unwind)] and --panic unwind, LLVM with checks
@@ -34,10 +35,11 @@ each binary's median with the first --bin's.
 
 DANGER_BUILD_HOST is the build host's shell, as in \`danger build\`."
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-compare_dir= rounds=11 quiet_deadline=1800 report_only=false benches=() bins=() cases=()
+compare_dir= extra_backend= columns=3 rounds=11 quiet_deadline=1800 report_only=false benches=() bins=() cases=()
 while [ $# -gt 0 ]; do
   case $1 in
     --compare-dir) compare_dir=$2; shift 2 ;;
+    --with-danger-o3) extra_backend=--with-danger-o3; columns=4; shift ;;
     --rounds) rounds=$2; shift 2 ;;
     --quiet-deadline) quiet_deadline=$2; shift 2 ;;
     --report-only) report_only=true; shift ;;
@@ -47,6 +49,10 @@ while [ $# -gt 0 ]; do
     *) benches+=("$1"); shift ;;
   esac
 done
+if [[ -n $extra_backend && -z $compare_dir ]]; then
+  echo "--with-danger-o3 needs --compare-dir" >&2
+  exit 2
+fi
 source "$root/scripts/build-host.sh"
 work="$root/target/bench-quiet"
 
@@ -130,7 +136,7 @@ compare_all() {
   warmups=3
   for round in \$(seq 1 $rounds); do
     wait_until_quiet
-    taskset -c "\$cores" python3 compare.py measure . --seed "\$((42 + round))" --defer-parity --rounds 1 --warmups "\$warmups" --csv out/round.csv $tasks >&2
+    taskset -c "\$cores" python3 compare.py measure . $extra_backend --seed "\$((42 + round))" --defer-parity --rounds 1 --warmups "\$warmups" --csv out/round.csv $tasks >&2
     if [ "\$round" = 1 ]; then head -1 out/round.csv; fi
     tail -1 out/round.csv
     warmups=0
@@ -139,8 +145,8 @@ compare_all() {
 export -f compare_all
 \${DANGER_QUIET_LANE:-timeout} 55m bash -c compare_all
 EOF
-  awk -F, -v rounds="$rounds" '
-    NR == 1 { cols = NF; if (!cols || cols % 3) exit 1 }
+  awk -F, -v rounds="$rounds" -v columns="$columns" '
+    NR == 1 { cols = NF; if (!cols || cols % columns) exit 1 }
     NF != cols { exit 1 }
     NR > 1 { for (i = 1; i <= NF; i++) if ($i !~ /^[0-9]+([.][0-9]+)?$/) exit 1 }
     END { if (NR != rounds + 1) exit 1 }

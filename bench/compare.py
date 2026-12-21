@@ -19,14 +19,17 @@ def stage(folder, tasks, cli):
     shutil.copy2(__file__, folder / "compare.py")
     shutil.copy2(ROOT / "bench/parity.py", folder)
     shutil.copy2(ROOT / "scripts/rattle-build.sh", folder)
+    shutil.copy2(ROOT / "scripts/rattle-library.sh", folder)
     for name in tasks:
         base = ROOT / "bench/agent" / name / name
         if not base.with_suffix(".rs").exists():
             base = ROOT / "bench/native" / name
         model = ROOT / "examples/peterson.dg" if name == "peterson" else base.with_suffix(".dg")
         subprocess.run([cli, "test", model], cwd=ROOT, check=True)
-        # test generates the same native source alongside the model checker.
-        shutil.copyfile(ROOT / "target/danger" / name / f"{name}.rs", folder / f"{name}_danger.rs")
+        # Ask the CLI for the generated directory. Installed CLIs and concurrent
+        # checkouts can have different cache roots and source-specific subpaths.
+        emitted = subprocess.check_output([cli, "emit", model], cwd=ROOT, text=True).rstrip("\r\n")
+        shutil.copyfile(ROOT / emitted / f"{name}.rs", folder / f"{name}_danger.rs")
         shutil.copyfile(base.with_suffix(".rs"), folder / f"{name}.rs")
 
 
