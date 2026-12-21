@@ -46,7 +46,7 @@ the library. Rattle library builds check the crate without linking.
 
 Backends  --backend NAME
   rustc       Local Rust compiler (default for Cargo, .rs and .dg)
-  rattle      Rattle native code for x86-64 Linux (default for .rt)
+  rattle      Rattle native code for Linux or Apple Silicon (default for .rt)
   rattle-o3   Optimized Rattle code (default for .rt --release)
   llvm        Rattle MIR through LLVM for x86-64 or ARM64 Linux
 
@@ -76,10 +76,12 @@ Cargo projects
 
 Rattle and LLVM
       --rattle-deps          Include local libraries listed in BUILD.bazel
-      --target ARCH          x86_64 (default) or aarch64 (LLVM)
+      --target ARCH          x86_64 or aarch64 (Rattle or LLVM)
       --verdict              Require a safety verdict (--lib checks crates)
       --trust-deps           With --verdict, allow unproved dependencies
       --unproved             Explicitly skip the safety proof
+  Local Rattle builds default to the host architecture. AArch64 needs a
+  target-aware Rattle compiler and supports --unproved builds only.
   Standalone x86-64 release builds with these backends request proofs
   by default. Cargo needs --verdict. If any dependency is trusted, the
   root crate must prove but the executable has no whole-program verdict.
@@ -105,7 +107,7 @@ Use -- before flags or paths that look like source files or projects.
   -p, --package NAME     Select a workspace member
       --variant NAME     Select a Danger variant
       --backend NAME     rustc, rattle, rattle-o3 or llvm
-      --target ARCH      Linux target for Rattle or LLVM
+      --target ARCH      x86_64 or aarch64 for Rattle or LLVM
       --rattle-deps      Include local libraries listed in BUILD.bazel
       --on-host          Run on the configured Rattle build host without
                          downloading. Uses a temporary directory, no stdin.
@@ -194,12 +196,17 @@ Model options
 const BACKENDS: &str = "Choose a compiler with danger build --backend NAME.
 
   rustc       Installed Cargo and rustc. Works on the host platform.
-  rattle      Fast development builds for x86-64 Linux.
-  rattle-o3   Rattle with -O3 for x86-64 Linux.
+  rattle      Native builds for Linux or Apple Silicon.
+  rattle-o3   Rattle native builds with -O3.
   llvm        Rattle MIR through mir-llvm for x86-64 or ARM64 Linux.
 
 The standard installer includes the CLI, checker runtime and examples.
 Cargo uses your Rust toolchain. The local .dg checker needs no Rattle.
+
+Rattle defaults to the local architecture or x86_64 for a remote host.
+AArch64 needs a Rattle compiler with --target support. On macOS it emits
+an Apple Silicon executable. On Linux it emits a Linux ARM64 executable.
+Use --unproved for AArch64. Rattle proofs currently require x86_64.
 
 Rattle setup (choose one)
   Built checkout on Linux
@@ -213,7 +220,7 @@ Rattle setup (choose one)
 Only use a host you trust. Builds send sources and, for Cargo, prepared
 dependencies. The shell reads a script on stdin. Diagnostic output belongs
 on stderr. A build host does not automatically run your executable.
-From a Mac or Windows PC, use danger run --on-host in a Rattle project.
+For a remote Rattle build, use danger run --on-host to run it there.
 To run a Linux binary locally with a wrapper, set DANGER_RUNNER to the
 wrapper executable. It receives the binary path and program arguments.
 

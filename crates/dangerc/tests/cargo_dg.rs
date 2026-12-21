@@ -134,6 +134,7 @@ fn danger_owns_build_help_and_backend_selection() {
             "--backend",
             "rustc",
             "rattle-o3",
+            "aarch64 (Rattle or LLVM)",
             "llvm",
             "--verdict",
             "--workspace",
@@ -162,9 +163,36 @@ fn danger_owns_build_help_and_backend_selection() {
             "--target=aarch64",
         ],
     ] {
-        let out = build(&args);
+        let mut proof = args.clone();
+        proof.push("--verdict");
+        let out = build(&proof);
         assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("needs --backend llvm"));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("--verdict on aarch64") && error.contains("--unproved"), "{error}");
+
+        // A native ARM64 build reaches the selected host. Capture the
+        // request so this test needs neither a cross compiler nor hardware.
+        #[cfg(unix)]
+        {
+            let mut arm_elf = [0_u8; 64];
+            arm_elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            arm_elf[18..20].copy_from_slice(&183_u16.to_le_bytes());
+            fs::write(dir.join("arm-elf"), arm_elf).unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+                .current_dir(&dir)
+                .env("DANGER_BUILD_HOST", "cat > arm-request && cat arm-elf")
+                .env("DANGER_TARGET_DIR", dir.join("cache"))
+                .arg("build")
+                .args(&args)
+                .args(["--unproved", "-o", "arm-bin"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let script = fs::read_to_string(dir.join("arm-request")).unwrap();
+            let backend = if args.contains(&"--backend=rattle-o3") { "rattle-o3" } else { "rattle" };
+            assert!(script.contains(&format!("--backend {backend} --target aarch64")));
+            assert_eq!(fs::read(dir.join("arm-bin")).unwrap(), arm_elf);
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }
