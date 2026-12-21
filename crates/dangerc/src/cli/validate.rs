@@ -31,7 +31,7 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
         }
     }
     if inv.json && (!checking || (local_rust && cmd == "test")) {
-        return Err("--json is for standalone checks and model tests. With Cargo use --message-format=json.".into());
+        return Err("--json is for checks and model tests. With Cargo use --message-format=json.".into());
     }
     if inv.json && inv.verbose {
         return Err("choose either --json or --verbose".into());

@@ -46,6 +46,8 @@ Danger reads literal `rattle_library`, `rattle_binary` and `program_test` declar
 
 A module declared with `mod name;` may link to another `.rt` file. Both paths must be tracked in the same Git checkout and belong to the same Bazel workspace. Danger copies the target’s contents under the declared module name. A linked directory, build file or included resource is refused.
 
+If a rule needs Bazel, Danger shows the unsupported setting before contacting the host. When the project declares a literal target name, the diagnostic suggests a command such as `bazel build //examples/zlib:compress`. Run it on Linux inside a trusted checkout. Danger never runs Bazel for you.
+
 These builds skip proofs. Use the project's Bazel rules for proofs, external repositories, linked entry points, dynamic targets or target-specific compiler settings. For an x86-64 release build, Danger will require explicit `--unproved` before skipping the usual proof.
 
 ### Compatibility check

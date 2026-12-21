@@ -63,6 +63,10 @@ grep -F 'danger check' library-help >/dev/null
 "$cli" c --help | grep -F -- '--rattle-deps' >/dev/null
 "$cli" new --vcs none rust-app
 "$cli" b rust-app --offline
+"$cli" c --json rust-app --locked --offline > cargo-types.json
+grep -F '"compiler":"cargo"' cargo-types.json >/dev/null
+grep -F '"outcome":"type_checked"' cargo-types.json >/dev/null
+grep -F '"verdict":null' cargo-types.json >/dev/null
 "$cli" r rust-app --offline --quiet | grep -F 'Hello, world!'
 "$cli" cargo metadata --manifest-path rust-app/Cargo.toml --no-deps --format-version 1 > metadata
 grep -F 'rust-app' metadata >/dev/null

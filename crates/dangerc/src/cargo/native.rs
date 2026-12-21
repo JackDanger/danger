@@ -289,6 +289,9 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
     let checking = matches!(cmd, "check" | "test");
     let mut danger = cmd == "emit";
     let mut force_cargo = false;
+    let mut check_json = false;
+    let mut message_format = false;
+    let mut library = false;
     // In a mixed package the bare check/test commands discover models.
     // Cargo-only options and Rust test filters unambiguously request Cargo.
     // Explicit model options still select Danger, in either argument order.
@@ -333,6 +336,15 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 danger |= Backend::parse(value)? != Backend::Rustc;
                 continue;
             }
+            // A report format alone must not select a different checker.
+            // Leave args intact so a source or model still sees --json.
+            "--json" if cmd == "check" && inline.is_none() => {
+                if check_json {
+                    return Err("pass --json only once".into());
+                }
+                check_json = true;
+                continue;
+            }
             "--cargo" if inline.is_none() => {
                 force_cargo = true;
                 continue;
@@ -346,6 +358,15 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 break;
             }
             _ if takes_value(flag) => {
+                if cmd == "check"
+                    && inline.is_none()
+                    && iter.peek().is_some_and(|next| *next == "--json")
+                {
+                    return Err(format!(
+                        "{flag} needs a value before --json. See `danger check --help`."
+                    ));
+                }
+                message_format |= flag == "--message-format";
                 cargo_only |= !matches!(
                     flag,
                     "--manifest-path" | "--bin" | "--package" | "-p" | "--features" | "-F"
@@ -376,6 +397,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 continue;
             }
             _ => {
+                library |= flag == "--lib";
                 cargo_only |=
                     !matches!(flag, "--lib" | "--verbose" | "-v" | "--no-default-features");
             }
@@ -439,6 +461,18 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
             v == "-q" || v == "--quiet" || v.as_encoded_bytes().starts_with(b"--message-format")
         });
     forwarded.insert(0, command);
+    if check_json {
+        if message_format {
+            return Err("choose --json for one Danger result or --message-format=json for Cargo’s message stream".into());
+        }
+        let manifest = selected.ok_or("no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or project directory. See `danger check --help`.")?;
+        let output = Command::new("cargo").args(&forwarded).output().map_err(|e| {
+            format!("cannot run cargo: {e}. Install Rust from https://rustup.rs and put cargo on PATH.")
+        })?;
+        return Ok(Some(crate::cli::report::cargo_check(
+            manifest, library, output,
+        )));
+    }
     if explain {
         if let Some(model) = selected.and_then(|p| sibling_model(p)) {
             return mixed_cargo(&forwarded, &model).map(Some);

@@ -104,6 +104,47 @@ fn identifier(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+const USE_BAZEL: &str = "Use Bazel for this target";
+
+/// A hint for the requested project, even if a dependency failed. Only
+/// recognize a literal name after the initial loads. This never resolves
+/// dependencies or executes Starlark. Restrict every printed shell word.
+fn build_label(workspace: &Path, project: &Path, library: bool) -> Option<String> {
+    let mut package = Vec::new();
+    for part in project.strip_prefix(workspace).ok()?.iter() {
+        let name = part.to_str()?;
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return None;
+        }
+        package.push(name);
+    }
+    let text = std::fs::read_to_string(project.join("BUILD.bazel")).ok()?;
+    let mut input = Reader(&text);
+    loop {
+        let rule = input.word().ok()?;
+        input.expect('(').ok()?;
+        match rule {
+            "load" => {
+                input.strings(')').ok()?;
+            }
+            "rattle_library" if library => break,
+            "rattle_binary" if !library => break,
+            _ => return None,
+        }
+    }
+    if input.word().ok()? != "name" || !input.take('=') {
+        return None;
+    }
+    let target = input.string().ok()?;
+    if !identifier(target) || !(input.take(',') || input.take(')')) {
+        return None;
+    }
+    Some(format!("//{}:{target}", package.join("/")))
+}
+
 fn declaration(text: &str, library: bool) -> Result<(&str, Vec<&str>), String> {
     let mut input = Reader(text);
     let mut found = None;
@@ -118,21 +159,13 @@ fn declaration(text: &str, library: bool) -> Result<(&str, Vec<&str>), String> {
                     | ["//tests:defs.bzl", "program_test" | "verdict_test"]
                     | ["//bazel:proofs.bzl", "rattle_logic"]
                     | ["@rules_shell//shell:sh_test.bzl", "sh_test"] => {}
-                    _ => {
-                        return Err(format!(
-                            "unsupported Bazel load {args:?}. Use Bazel for this target"
-                        ))
-                    }
+                    _ => return Err(format!("unsupported Bazel load {args:?}. {USE_BAZEL}")),
                 }
                 continue;
             }
             "sh_test" | "verdict_test" | "rattle_logic" => true,
             "rattle_library" | "rattle_binary" | "program_test" => false,
-            _ => {
-                return Err(format!(
-                    "unsupported Bazel rule `{rule}`. Use Bazel for this target"
-                ))
-            }
+            _ => return Err(format!("unsupported Bazel rule `{rule}`. {USE_BAZEL}")),
         };
         let mut name = None;
         let mut deps = Vec::new();
@@ -164,11 +197,7 @@ fn declaration(text: &str, library: bool) -> Result<(&str, Vec<&str>), String> {
                         return Err(format!("expected True or False for `{key}`"));
                     }
                 }
-                _ => {
-                    return Err(format!(
-                        "unsupported {rule} attribute `{key}`. Use Bazel for this target"
-                    ))
-                }
+                _ => return Err(format!("unsupported {rule} attribute `{key}`. {USE_BAZEL}")),
             }
             if !input.take(',') {
                 input.expect(')')?;
@@ -226,7 +255,9 @@ fn visit(
         return Err(format!("Rattle dependency cycle at {}", root.display()));
     }
     if active.len() > 64 {
-        return Err("Rattle dependencies are nested too deeply. Use Bazel for this target".into());
+        return Err(format!(
+            "Rattle dependencies are nested too deeply. {USE_BAZEL}"
+        ));
     }
     let build = root.join("BUILD.bazel");
     let src = root.join("src");
@@ -239,7 +270,7 @@ fn visit(
     }
     if !regular(&src, true)? || !regular(&entry, false)? {
         return Err(format!(
-            "no crate entry at {}. Use Bazel for aliases and generated targets in {}.",
+            "no crate entry at {}. Check for aliases or generated targets in {}. {USE_BAZEL}",
             entry.display(),
             build.display()
         ));
@@ -340,7 +371,15 @@ pub(super) fn discover(project: &Path, entry: &Path) -> Result<Option<Vec<Unit>>
     for workspace in project.ancestors() {
         if regular(&workspace.join("MODULE.bazel"), false)? {
             let mut units = Vec::new();
-            visit(workspace, project, library, &mut HashSet::new(), &mut units)?;
+            if let Err(error) = visit(workspace, project, library, &mut HashSet::new(), &mut units)
+            {
+                if let Some(reason) = error.strip_suffix(USE_BAZEL) {
+                    if let Some(label) = build_label(workspace, project, library) {
+                        return Err(format!("{reason}From this Bazel workspace on Linux, try `bazel build {label}`."));
+                    }
+                }
+                return Err(error);
+            }
             return Ok(Some(units));
         }
     }
@@ -377,6 +416,47 @@ mod tests {
     impl Drop for Project {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn unsupported_rules_point_to_the_requested_target_not_the_failing_dependency() {
+        let p = Project::new("build-hint");
+        let dep = p.add(
+            "dep",
+            "lib.rt",
+            r#"
+            load("//bazel:rules.bzl", "rattle_library")
+            load("//local:cpu.bzl", "CPU")
+            rattle_library(name="dep", processor=CPU)"#,
+        );
+        let app = p.add(
+            "apps/fast-cli",
+            "main.rt",
+            r#"
+            # rattle_binary(name="stale")
+            rattle_binary(name="driver", deps=["//dep"])"#,
+        );
+        for (root, source, target) in [
+            (&app, "src/main.rt", "//apps/fast-cli:driver"),
+            (&dep, "src/lib.rt", "//dep:dep"),
+        ] {
+            let error = discover(root, &root.join(source)).unwrap_err();
+            assert!(error.contains("unsupported Bazel load"), "{error}");
+            assert!(
+                error.contains(&format!("`bazel build {target}`")),
+                "{error}"
+            );
+        }
+        for (package, rule) in [
+            ("unsafe$name", "rattle_library(name='a')"),
+            ("expr", "rattle_library(name='a' + suffix)"),
+            ("variable", "rattle_library(name=NAME)"),
+            ("multiline", "rattle_library(name='a\\nb')"),
+            ("shell", "rattle_library(name='$(cmd)')"),
+        ] {
+            let path = p.add(package, "lib.rt", rule);
+            assert_eq!(build_label(&p.0, &path, true), None);
         }
     }
 

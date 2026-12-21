@@ -159,8 +159,8 @@ pub(crate) fn type_check(
     source: &std::path::Path,
     output: std::process::Output,
 ) -> ExitCode {
-    let (outcome, code, error) = if output.status.success() {
-        ("type_checked", 0, None)
+    let error = if output.status.success() {
+        None
     } else {
         let message = if backend == crate::Backend::Rustc {
             super::projects::standalone_error(
@@ -171,11 +171,67 @@ pub(crate) fn type_check(
         } else {
             format!("Rattle library check failed ({})", output.status)
         };
-        ("error", 2, Some(message))
+        Some(message)
+    };
+    let code = if error.is_some() { 2 } else { 0 };
+    type_result(
+        &inv.file,
+        backend.name(),
+        Some(library),
+        &inv.variants,
+        output,
+        code,
+        error,
+    )
+}
+
+/// Cargo may check many kinds of targets in one invocation. Only --lib
+/// selects a library unambiguously. Keep the actual Cargo exit code.
+pub(crate) fn cargo_check(
+    manifest: &std::path::Path,
+    library: bool,
+    output: std::process::Output,
+) -> ExitCode {
+    let code = output
+        .status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(2);
+    let error =
+        (!output.status.success()).then(|| format!("cargo check failed ({})", output.status));
+    type_result(
+        manifest,
+        "cargo",
+        library.then_some(true),
+        &[],
+        output,
+        code,
+        error,
+    )
+}
+
+fn type_result(
+    input: &std::path::Path,
+    compiler: &str,
+    library: Option<bool>,
+    variants: &[String],
+    output: std::process::Output,
+    code: u8,
+    error: Option<String>,
+) -> ExitCode {
+    let outcome = if output.status.success() {
+        "type_checked"
+    } else {
+        "error"
+    };
+    let library = match library {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
     };
     println!(
         "{{\"version\":1,\"command\":\"check\",\"kind\":\"type_check\",\"input\":{},\"compiler\":{},\"library\":{},\"variants\":[{}],\"outcome\":{},\"verdict\":null,\"states\":null,\"exit_code\":{},\"stdout\":{},\"stderr\":{},\"error\":{}}}",
-        quoted(&inv.file.to_string_lossy()), quoted(backend.name()), library, list(&inv.variants),
+        quoted(&input.to_string_lossy()), quoted(compiler), library, list(variants),
         quoted(outcome), code, quoted(&String::from_utf8_lossy(&output.stdout)),
         quoted(&String::from_utf8_lossy(&output.stderr)), string(error.as_deref())
     );

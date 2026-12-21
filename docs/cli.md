@@ -99,7 +99,11 @@ For an ordinary Rust executable, request MIR explicitly with `danger check --exp
 
 ## Consume results from an agent or CI
 
-For ordinary Cargo projects, `danger check --message-format=json` preserves Cargo’s stream of messages. Standalone type checks and model commands with `--json` write a single object on standard output. Capture standard error separately for compiler diagnostics. The following example uses `jq` to require every expected verdict, including slow cases.
+Run `danger check --json` for one result on standard output. The report format leaves the choice of checker unchanged. Use `danger check --cargo --json` to type-check Rust in a mixed package. For Cargo’s own stream of structured messages, use `danger check --message-format=json` instead.
+
+`danger check --workspace --all-targets --json` checks a whole Cargo workspace. It keeps Cargo’s exit code, usually 101 for a compiler error, and captures its output in `stdout` and `stderr`. A successful type check reports `type_checked`. It gives no schedule verdict.
+
+Model commands with `--json` also write one object. Capture standard error separately for setup diagnostics. The following example uses `jq` to require every expected verdict, including slow cases.
 
 ```sh
 danger test counter.dg --json > results.json &&
@@ -111,6 +115,7 @@ danger test counter.dg --json > results.json &&
 | `test --list --json` | `planned`, `skipped`, `deferred` and `cases[]`. No checks run. |
 | `test --json` | `passed`, `failed`, `skipped`, `deferred`, `complete` and `results[]`. Each result includes `expected`, `matched`, `outcome`, `verdict`, `states`, `elapsed_ms` and `replay`. |
 | Model `check --json` | `outcome`, `verdict`, `states`, `exit_code`, `stdout` and `stderr`. Setup failures have an `error` field. |
+| Cargo `check --json` | `kind: "type_check"`, `compiler: "cargo"` and `input` naming the manifest. `library` is true for `--lib` and null otherwise because Cargo can select many targets. Both `verdict` and `states` are null. |
 | Standalone type check, e.g. `danger check lib.rs --json` or `danger check math --lib --json` | `kind: "type_check"`, `compiler`, `library`, `outcome`, `exit_code`, `stdout` and `stderr`. Success is `type_checked`. Both `verdict` and `states` are null. |
 | `doctor --json` | The CLI version, `ok` and `checks[]`. Use `--backend NAME` to require a particular compiler. |
 

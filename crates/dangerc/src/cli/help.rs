@@ -141,11 +141,11 @@ Model options
   --fine            Explore smaller steps
   --max-states N    Limit exploration. An incomplete search is not a pass.
   --no-liveness     Skip liveness checks for a model
-  --json            Emit a single result for a model or standalone type check
+  --json            Emit one result for a model, Cargo or standalone type check
   -v, --verbose     Show compiler timings
 
 Examples
-  danger check --workspace --all-targets
+  danger check --workspace --all-targets --json
   danger check lib.rs --json
   danger check --explorer mir --bin server --max-states 50000
   danger check counter.dg --variant racy
@@ -156,6 +156,7 @@ Examples
 Mixed packages use MIR by default. --explorer local (alias prototype)
 checks the selected file by itself, without Cargo features or dependencies.
 
+Use danger check --message-format=json for Cargo’s message stream.
 A Rust type check alone gives no concurrency verdict. Use danger test
 to compare the results of several variants with their expect lines.";
 

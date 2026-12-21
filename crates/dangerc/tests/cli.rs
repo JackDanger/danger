@@ -1149,7 +1149,8 @@ fn model_plans_retain_dependency_options_and_pure_rust_errors_offer_cargo_action
     let p = Project::new("replay-policy");
     p.file("Cargo.toml", APP);
     p.file("src/main.rs", RUST);
-    assert!(error(p.run(&["check", "--json"])).contains("--message-format=json"));
+    assert!(error(p.run(&["check", "--json", "--message-format=json"]))
+        .contains("--message-format=json"));
     assert!(error(p.run(&["test", "--list"])).contains("danger test -- --list"));
     p.file(
         "src/model.dg",
@@ -1788,4 +1789,99 @@ fn linked_dependencies_must_stay_tracked_inside_the_same_workspace() {
             .count(),
         0
     );
+}
+
+#[test]
+fn cargo_json_preserves_package_selection_and_exit_status_without_a_schedule_verdict() {
+    let p = Project::new("cargo-report");
+    p.file(
+        "my work/Cargo.toml",
+        "[workspace]\nmembers=['a','b']\nresolver='2'\n",
+    );
+    p.file("my work/a/Cargo.toml", APP);
+    p.file("my work/a/src/lib.rs", "pub fn value() -> u32 { 42 }");
+    p.file(
+        "my work/b/Cargo.toml",
+        &APP.replace("tiny-app", "other-app"),
+    );
+    p.file("my work/b/src/main.rs", "fn main() { let n: bool = 42; }");
+    let report = stdout(p.run(&["c", "--json", "my work", "--lib", "-ptiny-app", "--offline"]));
+    assert_eq!(report.lines().count(), 1);
+    for field in [
+        r#""kind":"type_check""#,
+        r#""compiler":"cargo""#,
+        r#""library":true"#,
+        r#""outcome":"type_checked""#,
+        r#""verdict":null,"states":null"#,
+        r#""exit_code":0"#,
+        "Cargo.toml",
+    ] {
+        assert!(report.contains(field), "{report}");
+    }
+    let bad = p.run(&[
+        "check",
+        "--manifest-path=my work/Cargo.toml",
+        "--workspace",
+        "--locked",
+        "--json",
+    ]);
+    assert_eq!(bad.status.code(), Some(101), "{bad:?}");
+    let report = String::from_utf8(bad.stdout).unwrap();
+    assert_eq!(report.lines().count(), 1);
+    for field in [
+        r#""exit_code":101"#,
+        r#""outcome":"error""#,
+        r#""library":null"#,
+        "E0308",
+        "main.rs:1:",
+    ] {
+        assert!(report.contains(field), "{report}");
+    }
+    let raw = stdout(p.run(&[
+        "check",
+        "my work",
+        "-p",
+        "tiny-app",
+        "--message-format=json",
+    ]));
+    assert!(raw.contains(r#""reason":"build-finished""#), "{raw}");
+    assert!(!raw.contains("type_checked"));
+}
+
+#[test]
+fn json_changes_the_report_without_changing_the_checker_in_mixed_packages() {
+    let p = Project::new("mixed-report");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file(
+        "src/model.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    for args in [
+        vec!["check", "--json", "--cargo"],
+        vec!["check", "--cargo", "--json"],
+        vec!["check", "--all-targets", "--json"],
+    ] {
+        let report = stdout(p.run(&args));
+        assert!(report.contains(r#""compiler":"cargo""#), "{report}");
+        assert!(report.contains(r#""verdict":null"#));
+    }
+    let report = stdout(p.run(&["check", "--json", "--explorer=local", "--module=model"]));
+    assert!(report.contains(r#""outcome":"pass""#), "{report}");
+    assert!(!report.contains("type_checked"));
+    for flags in [
+        vec!["check", "--json", "--json"],
+        vec!["check", "--bin", "--json"],
+        vec!["check", "--jobs", "--json"],
+        vec!["check", "--manifest-path", "--json"],
+        vec!["check", "--json", "--explorer=local", "--locked"],
+        vec!["check", "--message-format", "short", "--json"],
+        vec!["c", "--json", "--cargo", "--module", "model"],
+    ] {
+        let out = p.run(&flags);
+        assert_eq!(out.status.code(), Some(2));
+        let report = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(report.lines().count(), 1);
+        assert!(report.contains(r#""outcome":"error""#), "{report}");
+    }
 }
