@@ -479,10 +479,20 @@ x86-64 runs today's machine, so the verdict holds there.
 Theorem 3 is safety only: a proved program's `Weak` runs never fault and keep the trace allowed.
 Termination and returning threads are unproved under `Weak`. Until they are, a total claim must not
 carry over to a lowering that relies on `Weak`, which is mir-llvm's plain `str` for relaxed stores.
-The verdict has to refuse `total = some` for a program that calls a `relaxing` function: the check
-belongs in the prover's `check_program` (`compiler/proving/prover/src/verdict.rt`), against the same
-list that generates `core_relaxing_ids`. Not yet written. Meanwhile the explorer and Danger's
-checker refuse weak orderings that race.
+So the verdict refuses `total = some` for a program that can call a `relaxing` function. Fork
+5b7e041a1 on `wip/weak-adequacy`, written and not yet built, adds the check to the prover's
+`check_program` and `check_assuming` (`compiler/proving/prover/src/verdict.rt`):
+- It acts only when `main` claims to end: the main crate's theorem records `main`'s
+  `may_be_total`, which is what makes `main-guarantee`'s `total` `some`.
+- It walks the linked MIR from `main`. A function leads to what its body names. A trait impl is
+  reached through its own id or its trait's, so a generic or `dyn` call counts.
+- Reaching one of `core_relaxing_ids`' 62 functions refuses the verdict and names the function.
+  These are the relaxed loads, stores, swaps, exchanges and `fetch_add`s, and the four fences.
+- `relaxing_functions` builds their ids from the same paths. The FNV-1a ids of those paths equal
+  the list's numbers.
+
+A partial `main` still gets its verdict. Meanwhile the explorer and Danger's checker refuse weak
+orderings that race.
 
 ### Settled by review
 
