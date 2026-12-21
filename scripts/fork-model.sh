@@ -12,17 +12,17 @@ properties and fairness ask for, and \`rattle interpret --explore\` judges it wi
 A verdict agrees when it is the \`expect\` line's; an explorer search that stopped at its bound is
 INCOMPLETE, which agrees with nothing. The examples default to examples/*.dg.
   DANGER_BUILD_HOST  the build host's shell, as in \`danger build\`
-  RATTLE             the fork's compiler on the host (default ~/f2/rattle/build/fast/rattle)
+  RATTLE             the fork's compiler on the host (default DANGER_FORK_ROOT/rattle/rattle/build/fast/rattle)
   RATTLE_SOURCES     the fork's rattle/ directory on the host, whose library the model builds use
-                     (default ~/f2/rattle)
-  FORK_MODEL_DIR     the host directory it works in (default ~/fork-model)
+                     (default DANGER_FORK_ROOT/rattle/rattle)
+  FORK_MODEL_DIR     the host directory it works in (default DANGER_FORK_ROOT/fork-model)
   PREEMPTIONS        the explorer's --preemptions (default 2)
   MAX_STATES         the explorer's --max-states (default 200000)
   EXPLORE_LIMIT      seconds each exploration may take (default 900)
   CHECK_LIMIT        seconds each \`danger check\` may take (default 600)
   EXTRA_OPTIONS      more explorer options for every run, such as --sequential
-The whole job on the host runs under ~/bin/lane when the host has it: an exploration of 100000
-states can pass the 2 GB that ~/bin/light allows."
+The whole job on the host runs as \`DANGER_LANE 4h bash ...\` (default timeout); give the job a
+lane with more than 2 GB if the host has lanes, since an exploration of 100000 states can pass that."
 
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
 examples=()
@@ -33,10 +33,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#examples[@]} -gt 0 ] || examples=("$root"/examples/*.dg)
-host=${DANGER_BUILD_HOST:-"ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\""}
-rattle=${RATTLE:-'$HOME/f2/rattle/build/fast/rattle'}
-sources=${RATTLE_SOURCES:-'$HOME/f2/rattle'}
-remote=${FORK_MODEL_DIR:-'$HOME/fork-model'}
+source "$root/scripts/build-host.sh"
+rattle=${RATTLE:-$remote_root/rattle/rattle/build/fast/rattle}
+sources=${RATTLE_SOURCES:-$remote_root/rattle/rattle}
+remote=${FORK_MODEL_DIR:-$remote_root/fork-model}
 preemptions=${PREEMPTIONS:-2}
 max_states=${MAX_STATES:-200000}
 explore_limit=${EXPLORE_LIMIT:-900}
@@ -139,7 +139,7 @@ done
 EOF
 )
 { printf 'cat > %s/run.sh << '"'"'__RUN__'"'"'\n%s\n__RUN__\n' "$remote" "$run_script"
-  printf 'if [ -x ~/bin/lane ]; then ~/bin/lane 4h bash %s/run.sh; else bash %s/run.sh; fi > %s/run.log 2>&1\n' "$remote" "$remote" "$remote"
+  printf '"${DANGER_LANE:-timeout}" 4h bash %s/run.sh > %s/run.log 2>&1\n' "$remote" "$remote"
   printf 'builtin cd %s && tar -c out run.log\n' "$remote"; } \
   | timeout 5h sh -c "$host" | tar -C "$work" -x || { echo "the model checks on the build host failed" >&2; exit 1; }
 wait

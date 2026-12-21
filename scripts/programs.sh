@@ -10,11 +10,12 @@ end and print the same standard output and exit status as the rustc build.
 The programs are bench/*.rs, the fork's tools/mir-llvm/tests/programs/*.rs, and each test of the
 fork whose src/ holds only main.rs and whose BUILD.bazel depends only on the standard library,
 outside tests/errors. The fork is read at REF (default fork/danger) in DIR (default
-/home/bixby/danger-work/rattle). DANGER_BUILD_HOST is the build host's shell, as in \`danger build\`."
+\$RATTLE_CHECKOUT), a clone of the fork. DANGER_BUILD_HOST is the build host's shell, as in
+\`danger build\`, and the runs take DANGER_LIMIT there (default timeout)."
 
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-host=${DANGER_BUILD_HOST:-"ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\""}
-fork=/home/bixby/danger-work/rattle ref=fork/danger
+source "$root/scripts/build-host.sh"
+fork=${RATTLE_CHECKOUT:-} ref=fork/danger
 while [ $# -gt 0 ]; do
   case $1 in
     --fork) fork=$2; shift 2 ;;
@@ -23,6 +24,7 @@ while [ $# -gt 0 ]; do
     *) echo "$usage" >&2; exit 2 ;;
   esac
 done
+[ -n "$fork" ] || { echo "error: programs.sh reads the fork's tests from a clone of it: pass --fork DIR or set RATTLE_CHECKOUT" >&2; exit 2; }
 
 work="$root/target/programs"
 mkdir -p "$work"
@@ -50,7 +52,8 @@ echo "$count programs" >&2
 
 remote=$(cat <<EOF
 set -uo pipefail
-dir=\$(mktemp -d "\$HOME/dg/programs.XXXXXX")
+mkdir -p "$remote_root"
+dir=\$(mktemp -d "$remote_root/programs.XXXXXX")
 base64 -d << 'PAYLOAD' | tar -C "\$dir" -xz
 $(tar -C "$work/send" -cz . | base64)
 PAYLOAD
@@ -84,7 +87,7 @@ run_one() {
 export -f run_one
 export dir
 mkdir -p "\$dir/out"
-light 120m bash -c 'for file in "\$dir"/programs/*.rs; do run_one "\$file"; done'
+\${DANGER_LIMIT:-timeout} 120m bash -c 'for file in "\$dir"/programs/*.rs; do run_one "\$file"; done'
 find "\$dir" -delete
 EOF
 )

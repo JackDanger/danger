@@ -10,11 +10,11 @@ observable output. A variant is a bug whose output may differ from run to run, s
 output differs in its numbers alone agrees in shape. Each variant runs three times
 (VARIANT_ROUNDS), and two builds agree when some run of each does. The examples default to examples/*.dg.
   DANGER_BUILD_HOST  the build host's shell, as in \`danger build\`
-  RATTLE             the fork's compiler on the host (default ~/f2/rattle/build/fast/rattle)
+  RATTLE             the fork's compiler on the host (default DANGER_FORK_ROOT/rattle/rattle/build/fast/rattle)
   RATTLE_SOURCES     the fork's rattle/ directory on the host, whose library both builds compile
-                     from source (default ~/f2/rattle)
-  FORK_NATIVE_DIR    the host directory it works in (default ~/fork-native)
-The whole job on the host runs under ~/bin/lane when the host has it."
+                     from source (default DANGER_FORK_ROOT/rattle/rattle)
+  FORK_NATIVE_DIR    the host directory it works in (default DANGER_FORK_ROOT/fork-native)
+The whole job on the host runs as \`DANGER_LANE 3h bash ...\` (default timeout)."
 
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
 examples=()
@@ -25,10 +25,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#examples[@]} -gt 0 ] || examples=("$root"/examples/*.dg)
-host=${DANGER_BUILD_HOST:-"ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\""}
-rattle=${RATTLE:-'$HOME/f2/rattle/build/fast/rattle'}
-sources=${RATTLE_SOURCES:-'$HOME/f2/rattle'}
-remote=${FORK_NATIVE_DIR:-'$HOME/fork-native'}
+source "$root/scripts/build-host.sh"
+rattle=${RATTLE:-$remote_root/rattle/rattle/build/fast/rattle}
+sources=${RATTLE_SOURCES:-$remote_root/rattle/rattle}
+remote=${FORK_NATIVE_DIR:-$remote_root/fork-native}
 run_limit=${RUN_LIMIT:-60}
 variant_rounds=${VARIANT_ROUNDS:-3}
 
@@ -84,7 +84,7 @@ done
 EOF
 )
 { printf 'cat > %s/run.sh << '"'"'__RUN__'"'"'\n%s\n__RUN__\n' "$remote" "$run_script"
-  printf 'if [ -x ~/bin/lane ]; then ~/bin/lane 3h bash %s/run.sh; else bash %s/run.sh; fi > %s/run.log 2>&1\n' "$remote" "$remote" "$remote"
+  printf '"${DANGER_LANE:-timeout}" 3h bash %s/run.sh > %s/run.log 2>&1\n' "$remote" "$remote"
   printf 'builtin cd %s && tar -c out\n' "$remote"; } \
   | timeout 4h sh -c "$host" | tar -C "$work" -x || { echo "the builds on the build host failed" >&2; exit 1; }
 

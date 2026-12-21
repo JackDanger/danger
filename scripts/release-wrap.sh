@@ -10,7 +10,7 @@ release on the build host, against the release proof kit. Each run's output must
 [ $# -eq 0 ] || { echo "$usage" >&2; exit 2; }
 
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-host=${DANGER_BUILD_HOST:-"ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\""}
+source "$root/scripts/build-host.sh"
 work=$(mktemp -d)
 trap 'find "$work" -type f -delete; find "$work" -depth -type d -empty -delete' EXIT
 
@@ -18,7 +18,7 @@ rustc --edition 2021 -O -C overflow-checks=off -C debug-assertions=off -o "$work
 "$work/release_wrap" > "$work/expected"
 
 {
-  printf '%s\n' 'set -euo pipefail' 'dir=$(mktemp -d "$HOME/dg/build/release-wrap.XXXXXX")' \
+  printf '%s\n' 'set -euo pipefail' 'mkdir -p "'"$remote_root"'/build"' 'dir=$(mktemp -d "'"$remote_root"'/build/release-wrap.XXXXXX")' \
     "trap 'find \"\$dir\" -type f -delete; find \"\$dir\" -depth -type d -empty -delete' EXIT"
   printf '%s\n' "cat > \"\$dir/rattle-verdict.sh\" <<'END_OF_TEXT'"
   cat "$root/scripts/rattle-verdict.sh"

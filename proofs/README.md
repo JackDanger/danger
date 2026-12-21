@@ -8,9 +8,9 @@ declaration name.
 ANTT_HOME=/path/to/rattle/antt ANTT=/path/to/antt proofs/check.sh
 ```
 
-The build host has both:
-- `ANTT_HOME=~/rattle/antt`;
-- `ANTT=~/rattle/rattle/build/cargo/release/antt`.
+A checkout of the fork has both, once its bootstrap has run:
+- `ANTT_HOME=FORK/antt`;
+- `ANTT=FORK/rattle/build/cargo/release/antt`.
 
 `check.sh` checks every declaration with `--no-cache`, so nothing is taken on trust from an
 earlier run.

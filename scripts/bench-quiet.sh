@@ -5,8 +5,9 @@ usage="usage: scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--
        scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--report-only]
            --bin NAME=PATH... --case NAME='ARGS <INPUT'...
 
-Measures on a quiet build host, and only there. The runs take \`lane --all\`, so that no other
-build runs, on the performance cores, CPUs 0-15, which \`light\` keeps free. Before each of N
+Measures on a quiet build host, and only there. The runs take DANGER_QUIET_LANE (default timeout),
+a command that keeps every other build off the host, on CPUs 0-15, which the host keeps free of
+other work, and the builds take DANGER_LANE (default timeout). Before each of N
 interleaved rounds (default 11) it waits until no other thread that last ran on CPUs 0-15 used
 more than 5% of a CPU over 5 s. If that takes longer than the deadline (default 1800 s in all),
 it fails and reports nothing, since only quiet numbers are kept. It prints each build's median,
@@ -14,8 +15,8 @@ minimum and maximum time and the spread, (max - min) / median. --report-only pri
 of the last run again, from target/bench-quiet, without running anything.
 
 With BENCH.rs files, each benchmark is built six ways: Rattle O3 release, LLVM release, LLVM
-release without noalias, LLVM with checks on, rustc -O and rustc -O with checks on. Builds take
-an ordinary lane, and the runs one thread per physical performance core. The time is the one
+release without noalias, LLVM with checks on, rustc -O and rustc -O with checks on. The runs take
+one thread per physical core among CPUs 0-15. The time is the one
 the program reports, and every build has to print the same output, apart from its timing lines.
 The benchmarks default to bench/*.rs, built with scripts/rattle-build.sh and its defaults.
 
@@ -39,7 +40,7 @@ while [ $# -gt 0 ]; do
     *) benches+=("$1"); shift ;;
   esac
 done
-host=${DANGER_BUILD_HOST:-"ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\""}
+source "$root/scripts/build-host.sh"
 work="$root/target/bench-quiet"
 
 if [ ${#bins[@]} -gt 0 ] || [ ${#cases[@]} -gt 0 ]; then
@@ -58,8 +59,8 @@ else
   mode=rs
   [ ${#benches[@]} -gt 0 ] || benches=("$root"/bench/*.rs)
 fi
-remote_dir='$HOME/dg/bench-quiet'
-[ $mode = bin ] && remote_dir='$HOME/dg/bench-quiet-bin'
+remote_dir="$remote_root/bench-quiet"
+[ $mode = bin ] && remote_dir="$remote_root/bench-quiet-bin"
 
 quiet_functions=$(cat <<'EOF'
 performance_threads() {
@@ -155,8 +156,8 @@ measure_all() {
 export -f build_all measure_all
 export names builds quiet_deadline
 find bin out -type f -delete
-lane 60m bash -c build_all > out/build.log 2>&1 || { tail -n 30 out/build.log >&2; exit 1; }
-lane --all 2h bash -c measure_all >&2 || exit 1
+\${DANGER_LANE:-timeout} 60m bash -c build_all > out/build.log 2>&1 || { tail -n 30 out/build.log >&2; exit 1; }
+\${DANGER_QUIET_LANE:-timeout} 2h bash -c measure_all >&2 || exit 1
 tar -c out
 EOF
   )
@@ -209,7 +210,7 @@ measure_bins() {
 export -f measure_bins
 export quiet_deadline
 declare -p bin_names bin_paths case_names case_arguments case_inputs > out/spec
-lane --all 3h bash -c 'source out/spec; measure_bins' >&2 || exit 1
+\${DANGER_QUIET_LANE:-timeout} 3h bash -c 'source out/spec; measure_bins' >&2 || exit 1
 tar -c out
 EOF
   )

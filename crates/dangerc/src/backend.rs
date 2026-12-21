@@ -3,10 +3,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-/// The build host's shell when `DANGER_BUILD_HOST` is unset: it reads a bash script on standard
-/// input, as the user that owns the Rattle fork's build.
-pub const DEFAULT_BUILD_HOST: &str = r#"ssh -o BatchMode=yes diligence "pct exec 222 -- su - builder -c 'bash -s'""#;
-
 const BUILD_SCRIPT: &str = include_str!("../../../scripts/rattle-build.sh");
 const VERDICT_SCRIPT: &str = include_str!("../../../scripts/rattle-verdict.sh");
 const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
@@ -155,7 +151,7 @@ impl Build<'_> {
         let name = self.crate_name;
         let build_dir = format!("$builds/{name}-{}-{}{}{proof}.XXXXXX", self.backend.name(), self.target.name(), release.replace(" --", "-"));
         let mut script = format!(
-            "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/dg/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"{build_dir}\")\n\
+            "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"{build_dir}\")\n\
              trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
              cat > \"$dir/rattle-build.sh\" <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
              cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n\
@@ -200,8 +196,8 @@ impl Build<'_> {
     }
 }
 
-/// The shell a fork build runs in: the shell `DANGER_BUILD_HOST` names; the toolchain that
-/// `install.sh` unpacked, run here; or, in a checkout with neither, the default build host.
+/// The shell a fork build runs in: the shell `DANGER_BUILD_HOST` names, or else the toolchain that
+/// `install.sh` unpacked, run here.
 struct BuildHost {
     shell: String,
     environment: Vec<(String, PathBuf)>,
@@ -220,20 +216,11 @@ impl BuildHost {
             });
         }
         let home = crate::home::Home::find()?;
-        if home.toolchain.is_none() && !home.checkout {
-            return Err("this danger has no fork toolchain beside it, so it cannot build with the rattle, rattle-o3 or llvm back end. \
-                 The fork's compiler runs on x86-64 Linux only, and the archive for this machine leaves it out. \
-                 Build with --backend rustc, or set DANGER_BUILD_HOST to a shell on an x86-64 host that has the toolchain."
-                .to_string());
-        }
         let Some(toolchain) = home.toolchain else {
-            return Ok(BuildHost {
-                shell: DEFAULT_BUILD_HOST.to_string(),
-                environment: Vec::new(),
-                place: "on the default build host".to_string(),
-                advice: "This checkout has no fork toolchain. Install one with install.sh and set DANGER_TOOLCHAIN to its lib/danger/toolchain, \
-                         set DANGER_BUILD_HOST to a shell on a host that has one, or build with --backend rustc.",
-            });
+            return Err("no fork toolchain found, so this danger cannot build with the rattle, rattle-o3 or llvm back end. \
+                 Install one with install.sh and set DANGER_TOOLCHAIN to its lib/danger/toolchain, set DANGER_BUILD_HOST \
+                 to a shell command that runs bash on a host that has one, or build with --backend rustc."
+                .to_string());
         };
         if !toolchain.join("bin").join("rattle").is_file() {
             return Err(format!("the toolchain {} has no bin/rattle; reinstall it with install.sh", toolchain.display()));

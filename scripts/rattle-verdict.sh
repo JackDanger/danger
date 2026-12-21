@@ -19,21 +19,24 @@ compile, which it would make a stub, fails the build. Its alias facts come from 
 
 Every step reads the kit that scripts/rattle-proof-kit.sh pins, never the shared checkout. It runs
 from the kit's src/ with the logic's roots as Bazel gives them, and starts with an empty cache of
-its own. The script runs under ~/bin/light where the host has it, beside any lane job, in 2 GiB of
-memory with no swap and 10 minutes, and elsewhere under a 10-minute timeout: each example's verdict
-takes 5 to 8 s and fits.
+its own. The script reruns itself as \`DANGER_LIMIT 10m bash ...\`: each example's verdict takes 5 to
+8 s and fits in 2 GiB.
   RATTLE_PROOFS   the kit (default RATTLE_PROOFS_ROOT/current, or with --release
                   RATTLE_PROOFS_ROOT/current-release, whose standard library Bazel proved without
                   debug assertions)
+  DANGER_FORK_ROOT
+                  where the defaults below are (default ~/danger-fork)
   RATTLE_PROOFS_ROOT
-                  where the kits are (default ~/dg/proofs; install.sh's toolchain has them in
-                  lib/danger/toolchain/proofs)
+                  where the kits are (default DANGER_FORK_ROOT/proofs; install.sh's toolchain has
+                  them in lib/danger/toolchain/proofs)
   CLANG           the clang that compiles an --llvm build (default clang-19)
-  MIR_LLVM        tools/mir-llvm, built, for --llvm (default ~/dg/mir-llvm)
+  MIR_LLVM        tools/mir-llvm, built, for --llvm (default DANGER_FORK_ROOT/mir-llvm)
   RATTLE_KEEP_IR  when set, an --llvm build also writes mir-llvm's LLVM IR to OUTPUT.ll
   RATTLE_VERDICTS where an --llvm build keeps, by the SHA-256 of the verified MIR, that MIR, the
                   verdict's axioms and the provenance: the program, kit, and every tool's SHA-256
-                  (default ~/dg/verdicts)"
+                  (default DANGER_FORK_ROOT/verdicts)
+  DANGER_LIMIT    a command that runs the rest of its arguments within the time limit its first
+                  gives, and within whatever memory limit the host sets (default timeout)"
 
 arguments=("$@") level=() llvm= target_cpu= options_in=() positional=()
 while [ $# -gt 0 ]; do
@@ -52,17 +55,15 @@ done
 [ -n "$llvm" ] || [ -z "$target_cpu" ] || { echo "$usage" >&2; exit 2; }
 
 if [ -z "${RATTLE_VERDICT_SCOPED:-}" ]; then
-  if [ -x "$HOME/bin/light" ]; then
-    exec env RATTLE_VERDICT_SCOPED=1 "$HOME/bin/light" 10m bash "$0" "${arguments[@]}"
-  fi
-  exec env RATTLE_VERDICT_SCOPED=1 timeout 10m bash "$0" "${arguments[@]}"
+  exec env RATTLE_VERDICT_SCOPED=1 "${DANGER_LIMIT:-timeout}" 10m bash "$0" "${arguments[@]}"
 fi
 
 source_file=$(realpath "${positional[0]}") output=$(realpath "${positional[1]}")
 name=$(basename "$source_file" .rs)
 default_kit=current
 [[ " ${options_in[*]} " == *" release "* ]] && default_kit=current-release
-kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$HOME/dg/proofs}/$default_kit}
+fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
+kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/$default_kit}
 [ -s "$kit/linux_logic.list" ] || { echo "no proof kit at $kit: a verdict needs one. Install the toolchain with install.sh, or on the fork's build host run scripts/rattle-proof-kit.sh, with --release-library for a release kit. To build without a verdict, pass --unproved to danger build." >&2; exit 1; }
 kit=$(realpath "$kit")
 rattle=$kit/rattle
@@ -113,13 +114,13 @@ if [ -z "$llvm" ]; then
 fi
 
 sha256=$(sha256sum "$work/verdict" | cut -d' ' -f1)
-records=${RATTLE_VERDICTS:-$HOME/dg/verdicts}
+records=${RATTLE_VERDICTS:-$fork_root/verdicts}
 crate_list=$(IFS=,; echo "${crates[*]}")
 in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" --output "$work/$name.rtm" \
   "${all_interfaces[@]}" "$source_file"
 references=(--references "$work/$name.rtm.references")
 for crate in "${crates[@]}"; do references+=(--references "$kit/references/$crate.rtm.references"); done
-mir_llvm=${MIR_LLVM:-$HOME/dg/mir-llvm}
+mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
 clang=${CLANG:-clang-19}
 command -v "$clang" > /dev/null || { echo "an --llvm build needs $clang on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
 MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=$clang "$mir_llvm/compile.sh" --verified "$work/verdict" \

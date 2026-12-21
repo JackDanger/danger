@@ -9,18 +9,19 @@ Measures how much of crates.io Danger's Rust dialect compiles.
 lock  resolves the top N crates on crates.io by recent downloads (default 200), with their
       dependencies for x86-64 Linux, into corpus/crates.lock, pinned by name, version and sha256.
       It reads only crates.io's API and index, never a crate's source.
-run   compiles every crate in the lock on the build host, as the builder user, with the fork's
+run   compiles every crate in the lock on the build host, under DANGER_LIMIT (default timeout), with the fork's
       Rust dialect, unproved, and writes corpus/results.jsonl and corpus/report.md. With --fast N,
       only the crates ranked N or higher and their dependencies, into target/corpus/ instead.
       Each .crate is checked against the lock's sha256 and extracted into a fresh folder. Nothing
       in a crate runs: no build script, no procedural macro, no test, no Cargo.
-  --sources DIR   the fork's rattle/ folder on the host (default \$RATTLE_SOURCES or ~/dg/rattle/rattle)
+  --sources DIR   the fork's rattle/ folder on the host (default \$RATTLE_SOURCES, or
+                  DANGER_FORK_ROOT/rattle/rattle)
   --compiler PATH the compiler on the host (default DIR/build/fast/rattle, the fast loop's)
   --baseline RESULTS  an earlier run's results.jsonl, for the report to show the change
 DANGER_BUILD_HOST is the build host's shell, as in \`danger build\`."
 
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-host=${DANGER_BUILD_HOST:-"ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\""}
+case ${1:-} in run) source "$root/scripts/build-host.sh" ;; esac
 cache_limit_kb=$((10 * 1024 * 1024))
 
 host_path() {
@@ -47,7 +48,7 @@ case $command in
     echo "corpus/crates.lock: $(grep -vc '^#' "$root/corpus/crates.lock") crate versions"
     ;;
   run)
-    baseline=() fast=0 jobs=4 sources='${RATTLE_SOURCES:-$HOME/dg/rattle/rattle}' compiler=
+    baseline=() fast=0 jobs=4 sources="\${RATTLE_SOURCES:-$remote_root/rattle/rattle}" compiler=
     while [ $# -gt 0 ]; do
       case $1 in
         --fast) fast=$2; shift 2 ;;
@@ -76,7 +77,7 @@ for old in \$(ls -1d "\$base"/runs/* 2>/dev/null | head -n -2); do find "\$old" 
 work=\$(mktemp -d "\$base/runs/XXXXXX")
 sum=\$(sha256sum < $compiler | cut -c1-16)
 echo "compiler \$sum" >&2
-light 60m python3 -I "\$tool/scripts/corpus/run.py" --lock "\$tool/corpus/crates.lock" --compiler $compiler --sources $sources \
+\${DANGER_LIMIT:-timeout} 60m python3 -I "\$tool/scripts/corpus/run.py" --lock "\$tool/corpus/crates.lock" --compiler $compiler --sources $sources \
   --work "\$work" --cache "\$base/cache" --fast $fast --jobs $jobs
 find "\$tool" -delete
 EOF

@@ -9,8 +9,6 @@ pub struct Home {
     pub work: PathBuf,
     /// The fork's toolchain that `install.sh` unpacked, when there is one.
     pub toolchain: Option<PathBuf>,
-    /// Whether `root` is a checkout of the Danger repository rather than an installed copy.
-    pub checkout: bool,
 }
 
 fn runtime_in(dir: &Path) -> bool {
@@ -61,17 +59,16 @@ impl Home {
                 }
             }
         };
-        let in_checkout = checkout(&root);
         let work = match std::env::var_os("DANGER_TARGET_DIR").filter(|d| !d.is_empty()) {
             Some(dir) => PathBuf::from(dir),
-            None if in_checkout => root.join("target"),
+            None if checkout(&root) => root.join("target"),
             None => cache_dir().ok_or("neither DANGER_TARGET_DIR nor HOME is set, so danger has nowhere to write the code it generates")?,
         };
         let toolchain = match std::env::var_os("DANGER_TOOLCHAIN").filter(|d| !d.is_empty()) {
             Some(dir) => Some(PathBuf::from(dir)),
             None => Some(root.join("toolchain")).filter(|dir| dir.join("bin").join("rattle").is_file()),
         };
-        Ok(Home { root, work, toolchain, checkout: in_checkout })
+        Ok(Home { root, work, toolchain })
     }
 
     pub fn runtime(&self) -> PathBuf {

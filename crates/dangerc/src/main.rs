@@ -48,10 +48,8 @@ const USAGE: &str = "usage:
         llvm       the fork's MIR, through tools/mir-llvm and clang-19; --target aarch64 too
       The rattle, rattle-o3 and llvm back ends run the fork's toolchain. Where install.sh
       unpacked one beside this danger, they run it here. Otherwise DANGER_BUILD_HOST is a shell
-      command that runs the bash script on its standard input on a host that has one, and a
-      checkout's default is:
-        {build_host}
-      scripts/rattle-build.sh --help lists the paths it uses.
+      command that runs the bash script on its standard input on a host that has one, such as
+      ssh HOST bash -s. scripts/rattle-build.sh --help lists the paths it uses there.
       --verdict has Rattle prove the program safe on the build host, with the trusted compiler and
       the proved standard library that scripts/rattle-proof-kit.sh pins there, and fails the build
       if the proof fails. For rattle and rattle-o3 the executable is the one the verdict compiles.
@@ -68,10 +66,11 @@ Environment:
   DANGER_HOME        the directory holding crates/danger-rt (default: found beside this danger)
   DANGER_TARGET_DIR  where generated code and builds go (default: target/ in a checkout,
                      otherwise $XDG_CACHE_HOME/danger or ~/.cache/danger)
-  DANGER_TOOLCHAIN   the fork's toolchain (default: DANGER_HOME/toolchain, when present)";
+  DANGER_TOOLCHAIN   the fork's toolchain (default: DANGER_HOME/toolchain, when present)
+  DANGER_BUILD_HOST  a shell command that runs the fork's builds elsewhere (default: none)";
 
 fn usage() -> String {
-    USAGE.replace("{build_host}", backend::DEFAULT_BUILD_HOST)
+    USAGE.to_string()
 }
 
 struct Invocation {

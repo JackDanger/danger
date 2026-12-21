@@ -321,16 +321,15 @@ scripts/backends.sh --rounds 11 --variant crossbeam_fix examples/mpmc_queue.dg  
 | `llvm` | `rattle mir`, then the fork's `tools/mir-llvm`, `clang-19 -O3` and `lld`; x86-64 or AArch64 | the build host |
 
 A `danger` installed from the x86-64 archive runs these back ends here, with the toolchain beside
-it, and sets the paths below to that toolchain's. In a checkout, the Rattle back ends run on the
-build host, CT 222 on diligence, which keeps `build/rattle`.
-`danger build` pipes a bash script to `DANGER_BUILD_HOST`, a shell command that runs its standard
-input there, and reads the executable back from its standard output. The default is
-`ssh -o BatchMode=yes diligence "pct exec 222 -- su - builder -c 'bash -s'"`; on the host itself,
-set it to `bash -s`. The script runs [scripts/rattle-build.sh](scripts/rattle-build.sh), whose
-`--help` lists the host's paths: a worktree of the fork at `~/dg/rattle`, with its compiler in
-`rattle/build/rattle` and its library in `rattle/bazel-bin/library`, and a copy of the fork's
-`tools/mir-llvm` at `~/dg/mir-llvm`. The fork's `tools/mir-llvm/library.sh` keeps the library, in
-debug and release modes, under `~/dg/mir`.
+it, and sets the paths below to that toolchain's. Without one, the Rattle back ends run on a build
+host that has the fork's toolchain: `danger build` pipes a bash script to `DANGER_BUILD_HOST`, a
+shell command that runs its standard input there, such as `ssh HOST bash -s`, and reads the
+executable back from its standard output. On the host itself, set it to `bash -s`. The script runs
+[scripts/rattle-build.sh](scripts/rattle-build.sh), whose `--help` lists the paths it reads on the
+host. Each defaults to a place under `DANGER_FORK_ROOT` (default `~/danger-fork`): a worktree of the
+fork at `rattle`, with its compiler in `rattle/rattle/build/rattle` and its library in
+`rattle/rattle/bazel-bin/library`, a copy of the fork's `tools/mir-llvm` at `mir-llvm`, and the
+library that `tools/mir-llvm/library.sh` keeps, in debug and release modes, under `mir`.
 
 `scripts/backends.sh` runs every build on the build host, AArch64 under `qemu-aarch64`, and
 compares each one's exit status and sorted standard output with the rustc build's. All six
@@ -374,13 +373,13 @@ out. It says only that the program is safe, not that it is right: it may still p
 ```
 
 - **How:** [scripts/rattle-verdict.sh](scripts/rattle-verdict.sh) runs Bazel's steps for a
-  program, `bodies`, `theorem` and `verdict`, under the host's `light` lock: a verdict fits in
-  2 GB, so it never waits for a lane. A `.rs` file has no contracts; its `proofs/Lib.antt` only
+  program, `bodies`, `theorem` and `verdict`, within 10 minutes under `DANGER_LIMIT`
+  (default `timeout`): a verdict fits in 2 GB. A `.rs` file has no contracts; its `proofs/Lib.antt` only
   makes Rattle's `auto` the default tactic, which closes the range goals of the shifts that
   `--release` masks.
 - **Against what:** [scripts/rattle-proof-kit.sh](scripts/rattle-proof-kit.sh), run on the host
   after Bazel has proved the library, pins that compiler, the library's contracts and theorems
-  and the checked logic in `~/dg/proofs/<hash>`, as hard links to Bazel's outputs. A kit must
+  and the checked logic in `DANGER_FORK_ROOT/proofs/<hash>`, as hard links to Bazel's outputs. A kit must
   prove a trivial program and refuse a read out of bounds before it becomes `current`. A release
   build is proved against `current-release`: the library that Bazel proved with the fork's
   `--//bazel:library_debug_assertions=false` (`rattle-proof-kit.sh --release-library`), so its
@@ -404,8 +403,8 @@ out. It says only that the program is safe, not that it is right: it may still p
   function mir-llvm would stub fails the build. Its alias facts come from `.references` that the
   kit's compiler writes for the program and, in the kit, for the library, whose sources a kit
   accepts only if they rebuild the proved interfaces and bodies byte for byte. Each build keeps the
-  verified MIR, its axioms and every tool's SHA-256 in `~/dg/verdicts/<SHA-256 of the MIR>` on the
-  host. 3 to 6 s of proof and 2 s of compiling; at load 10, 11 interleaved rounds, medians:
+  verified MIR, its axioms and every tool's SHA-256 in `DANGER_FORK_ROOT/verdicts/<SHA-256 of the
+  MIR>` on the host. 3 to 6 s of proof and 2 s of compiling; at load 10, 11 interleaved rounds, medians:
   `alias_kernel` 308.8 ms with a verdict, 309.6 ms without, 689.9 ms under `rustc -O`;
   `mpmc_handwritten` 536.0, 533.6 and 572.1 ms. What it trusts beyond a Rattle verdict is in
   [docs/power.md](docs/power.md), "No guarantee lost".

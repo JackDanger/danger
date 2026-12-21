@@ -33,9 +33,10 @@ that both kits hold the same compiler, that the compiler has the model lowering 
 and that Bazel's library is the one the debug kit proved. Unless --no-smoke, it then unpacks the
 x86-64 archive and checks that \`danger check\` fails examples/peterson.dg with the variant bug
 and passes it without, and that \`danger build --backend rattle-o3 --release\` proves and builds it.
-  RATTLE_PROOFS_ROOT  where the kits are (default ~/dg/proofs)
+  DANGER_FORK_ROOT    where the defaults below are (default ~/danger-fork)
+  RATTLE_PROOFS_ROOT  where the kits are (default DANGER_FORK_ROOT/proofs)
   RATTLE_SOURCES      the fork's rattle/ directory, for tools/mir-llvm, the library's sources and
-                      the notices (default ~/rattle/rattle)
+                      the notices (default DANGER_FORK_ROOT/rattle/rattle)
   RATTLE_LIBRARY      the standard library that Bazel proved (default RATTLE_SOURCES/bazel-bin/library)
   AARCH64_LINKER      the linker cargo uses for AArch64 (default aarch64-linux-gnu-gcc)
   SOURCE_DATE_EPOCH   the time stamped on every file in the archives (default: the last commit's)"
@@ -60,8 +61,9 @@ for tool in cargo rustup sha256sum tar gzip; do
 done
 
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-proofs=${RATTLE_PROOFS_ROOT:-$HOME/dg/proofs}
-sources=${RATTLE_SOURCES:-$HOME/rattle/rattle}
+fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
+proofs=${RATTLE_PROOFS_ROOT:-$fork_root/proofs}
+sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
 bazel_library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
 aarch64_linker=${AARCH64_LINKER:-aarch64-linux-gnu-gcc}
 output=$(realpath -m "${output:-$root/target/release/$version}")

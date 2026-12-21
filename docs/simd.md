@@ -277,7 +277,7 @@ times. `bench/simd_memchr.rs` is `iter().position` over 1 MiB, 1,000 times. Run 
 `scripts/bench-quiet.sh bench/simd_*.rs`; a `core::arch` CRC-32 joins them with M1b.
 
 Medians of 11 quiet rounds on the performance cores, `x86-64-v3`, release builds, before any of
-this plan (the host's `~/dg` compiler and mir-llvm, 2026-12-20):
+this plan (the build host's compiler and mir-llvm, 2026-12-20):
 
 | Kernel | Rattle O3 | LLVM | LLVM, no `noalias` | `rustc -O` |
 |---|---|---|---|---|
