@@ -180,6 +180,26 @@ for any exit outcomes and finite delay chosen by a private retry counter,
 assuming each hint leaves program state unchanged. Scheduling and elapsed time
 can change. Disassembly of the Linux workers checks the placement of `pause`.
 
+### A single reusable slot
+
+A native release build can carry the ready flag and payload in a single
+sequentially consistent atomic. The compiler requires two unindexed workers,
+one writer of a half-open unsigned range and one reader. The writer must
+wait for an empty slot before storing the range element and publishing it.
+The reader must wait for publication and load the payload before it clears
+the flag. Additional shared accesses, another process, weak orderings or
+an unsupported iterator keep the original code. Debug builds, the model
+checker and an explicitly selected publish-before-write branch retain the
+separate flag and payload.
+
+Zero denotes empty. A published word holds the range element plus one.
+[SingleSlot.antt](proofs/src/SingleSlot.antt) proves `encoding_fits` for a
+representable exclusive endpoint and `every_observation_matches` for finite
+sequences of probes, publications and acknowledgements. The earlier hidden
+payload write is unobservable while the flag is down. Only the reader can
+acknowledge, so a successful probe also supplies a stable payload. The
+source analysis that establishes these preconditions is tested separately.
+
 ### Unobserved increments
 
 For a single worker declaration with a finite leading loop of discarded

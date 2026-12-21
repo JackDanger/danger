@@ -760,3 +760,43 @@ fn completions_are_static_and_cover_each_backend_and_explorer() {
     }
     assert!(error(p.run(&["completions", "nope"])).contains("bash"));
 }
+
+#[test]
+fn native_slot_transfers_zero_and_the_largest_encodable_byte() {
+    let p = Project::new("single-slot");
+    p.file(
+        "bytes.dg",
+        r#"
+        param LIMIT: u8 = 255;
+        model { LIMIT = 3; }
+        shared valid: bool = false;
+        shared byte: u8 = 0;
+        proc reader {
+            let mut sum: u64 = 0;
+            for expected in 0..LIMIT {
+                loop { let set = load valid; if set { break; } }
+                let got = load byte;
+                aux { assert!(got == expected); }
+                sum += got as u64;
+                store valid = false;
+            }
+            log!("sum {sum}");
+        }
+        proc writer {
+            for x in 0..LIMIT {
+                loop { let set = load valid; if !set { break; } }
+                store byte = x;
+                store valid = true;
+            }
+        }
+        expect [] => pass;
+        "#,
+    );
+    let dir = stdout(p.run(&["emit", "bytes.dg"]));
+    let source = fs::read_to_string(p.0.join(dir.trim()).join("bytes.rs")).unwrap();
+    assert!(source.contains("__dg_word"));
+    let normal = stdout(p.run(&["run", "bytes.dg"]));
+    let packed = stdout(p.run(&["run", "bytes.dg", "--release"]));
+    assert_eq!(normal.trim(), "sum 32385");
+    assert_eq!(packed, normal);
+}

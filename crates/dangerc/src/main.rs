@@ -12,6 +12,7 @@ mod model;
 mod fold;
 mod native;
 mod reduction;
+mod single_slot;
 mod ops;
 mod parser;
 mod sema;

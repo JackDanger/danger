@@ -234,6 +234,7 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
         params.push_str(", __gates: &'static danger_rt::native::Gates");
         args.push_str(", gates");
     }
+    let channel = crate::single_slot::find(program);
     let aligned: Vec<String> = program.shared.iter().filter(|s| s.align.is_some()).map(|s| s.name.clone()).collect();
     for proc in &program.procs {
         if specialize(proc) {
@@ -258,7 +259,7 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
             out.push_str("    let __inbox: &mut std::collections::VecDeque<(usize, __Message)> = Box::leak(Box::new(std::collections::VecDeque::new()));\n");
         }
         let mut emitter = Emitter {
-            out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, fresh: 0,
+            out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, channel, fresh: 0,
         };
         if let Some(code) = producers.get(&proc.name) {
             emitter.line(code);
@@ -339,6 +340,7 @@ struct Emitter<'a> {
     exclusive: &'a BTreeSet<String>,
     batched: &'a BTreeSet<String>,
     delivery: Delivery,
+    channel: Option<crate::single_slot::Channel<'a>>,
     fresh: usize,
 }
 
@@ -407,6 +409,43 @@ impl Emitter<'_> {
         self.stmts(body);
         self.depth -= 1;
         self.line("}");
+    }
+
+    fn single_slot(&mut self, stmt: &Stmt, var: &str, iter: &[Token], body: &[Stmt]) -> bool {
+        let Some(c) = self.channel else { return false };
+        let sending = std::ptr::eq(stmt, c.send);
+        if !sending && !std::ptr::eq(stmt, c.receive) { return false; }
+
+        let gate = c.disabled_by.map(|v| format!(" && !{v}")).unwrap_or_default();
+        let head = format!("for {var} in {}", render(iter));
+        let slot = self.place(c.payload);
+        let sc = "std::sync::atomic::Ordering::SeqCst";
+        self.line(&format!("if !cfg!(debug_assertions){gate} {{"));
+        self.depth += 1;
+        self.line(&format!("{head} {{"));
+        self.depth += 1;
+        if sending {
+            self.line(&format!("while {slot}.load({sc}) != 0 {{}}"));
+            self.line(&format!("{slot}.store({var} + 1, {sc});"));
+        } else {
+            self.line(&format!("let {} = loop {{", c.binding));
+            self.depth += 1;
+            self.line(&format!("let __dg_word = {slot}.load({sc});"));
+            self.line("if __dg_word != 0 { break __dg_word - 1; }");
+            self.depth -= 1;
+            self.line("};");
+            self.stmts(c.work);
+            self.line(&format!("{slot}.store(0, {sc});"));
+        }
+        self.depth -= 1;
+        self.line("}");
+        self.depth -= 1;
+        self.line("} else {");
+        self.depth += 1;
+        self.block(&head, body);
+        self.depth -= 1;
+        self.line("}");
+        true
     }
 
     // Keep the guard across backedges only for a plain, single-owner
@@ -617,7 +656,7 @@ impl Emitter<'_> {
                 }
             }
             StmtKind::For { var, iter, body } => {
-                if !self.locked_range(var, iter, body) {
+                if !self.single_slot(s, var, iter, body) && !self.locked_range(var, iter, body) {
                     self.block(&format!("for {var} in {}", render(iter)), body);
                 }
             }

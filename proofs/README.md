@@ -67,3 +67,7 @@ With these, RC11's theorem gives that a program with no reported race within the
 returns 1, and exactly one write of 1 exists to each location. That fixes reads-from, and each
 location's coherence order is its initial write followed by the one store. So the outcome is
 allowed exactly when this candidate is consistent.
+
+## Single-slot publication
+
+[SingleSlot.antt](src/SingleSlot.antt) checks the packed protocol described in [the native compiler design](../PROTOTYPE.md#a-single-reusable-slot). It requires one producer and one consumer, a hidden write before publication and a payload below a representable exclusive endpoint.

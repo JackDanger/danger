@@ -1005,3 +1005,60 @@ fn interleaving_matches_scalar_execution_including_partial_groups() {
         assert!(!compiles(&changed).0.contains("__dg_states"));
     }
 }
+
+#[test]
+fn pack_only_a_closed_single_writer_single_reader_slot() {
+    let source = r#"
+        param END: u32 = 7;
+        shared available: bool = false;
+        shared data: u32 = 0;
+        proc sink {
+            let mut total: u32 = 0;
+            for j in 0..END {
+                loop { let seen = load available; if seen { break; } }
+                let got = load data;
+                total += got;
+                store available = false;
+            }
+            log!("total {total}");
+        }
+        proc sender {
+            for n in 0..END {
+                loop { let busy = load available; if !busy { break; } }
+                store data = n;
+                store available = true;
+            }
+        }
+    "#;
+    let (native, checker) = compiles(source);
+    assert!(native.contains("__g.data.store(n + 1, std::sync::atomic::Ordering::SeqCst)"));
+    assert!(native.contains("if __dg_word != 0 { break __dg_word - 1; }"));
+    assert!(native.contains("__g.data.store(0, std::sync::atomic::Ordering::SeqCst)"));
+    assert!(native.contains("__g.available.store(false,"));
+    assert!(!checker.contains("__dg_word"));
+    for fallback in [
+        format!("{source} proc observer {{ let old = load data; }}"),
+        source.replace("store data = n;", "store data = n + 1;"),
+        source.replace("total += got;", "let second = load data; total += second;"),
+        source.replace("store available = false;", "store available = true;"),
+        source.replace("store data = n;\n                store available = true;", "store available = true; store data = n;"),
+        source.replace("if !busy", "if busy"),
+        source.replace("available: bool = false", "available: bool = true"),
+        source.replace("sender {", "sender[k in 0..2] {"),
+        source.replace("0..END", "0..END + 0"),
+        source.replace("u32", "i32"),
+    ] {
+        let (rs, _) = compiles(&fallback);
+        assert!(!rs.contains("__dg_word"), "{fallback}");
+    }
+}
+
+#[test]
+fn keep_the_broken_publication_order_in_its_own_variant() {
+    let source = include_str!("../../../bench/agent/handoff/handoff.dg");
+    let (rs, _) = compiles(source);
+    assert_eq!(rs.matches("if !cfg!(debug_assertions) && !publish_early").count(), 2);
+    assert!(rs.contains("__dg_word"));
+    assert!(rs.contains("if publish_early {"));
+    assert!(rs.contains("if ! publish_early {"));
+}
