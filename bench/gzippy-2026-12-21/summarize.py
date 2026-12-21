@@ -124,9 +124,41 @@ def profiles():
         raise ValueError(f"Missing cycle profiles: {sorted(expected)}")
 
 
+def build_times(path):
+    """Validate the alternating pairs and the executable from every invocation."""
+    tools = ("cargo", "danger")
+    rounds = {"clean": 4, "steady": 60}
+    samples = defaultdict(dict)
+    binaries = set()
+    with path.open(newline="") as data:
+        for row in csv.DictReader(data):
+            kind, tool = row["kind"], row["tool"]
+            i, pos = int(row["round"]), int(row["position"])
+            ms, size = float(row["wall_ms"]), int(row["size"])
+            order = tools if i % 2 else tools[::-1]
+            if (kind not in rounds or not 1 <= i <= rounds[kind] or pos not in (1, 2)
+                    or order[pos - 1] != tool or i in samples[kind, tool]
+                    or not math.isfinite(ms) or ms <= 0 or size <= 0
+                    or not re.fullmatch("[a-f0-9]{64}", row["sha256"])):
+                raise ValueError(f"Invalid or duplicate build: {row}")
+            samples[kind, tool][i] = ms
+            binaries.add((row["sha256"], size))
+    if len(binaries) != 1:
+        raise ValueError("Expected a single executable hash and size across builds")
+    print("M1 Pro executable SHA-256 and bytes", *binaries.pop())
+    for kind, count in rounds.items():
+        cargo, danger = (samples[kind, t] for t in tools)
+        if len(cargo) != count or len(danger) != count:
+            raise ValueError(f"Incomplete {kind} build comparison")
+        diff = median(danger[i] - cargo[i] for i in cargo)
+        print(f"{kind}, {count} pairs, median ms: Cargo {median(cargo.values()):,.2f}, "
+              f"Danger {median(danger.values()):,.2f}, paired difference {diff:+,.2f}")
+
+
 if __name__ == "__main__":
     for n in (1, 4, 8):
         report(n)
     counters()
     profiles()
     pointer_probe()
+    build_times(HERE / "build-macos.csv")

@@ -6,6 +6,73 @@ for the reference decode** than the same branch before the scheduler
 rewrite. That last result is specific to the gzip stream and worker count.
 At one worker the decode times were within 2 ms of one another.
 
+## Cargo versus Danger
+
+On the [same gzippy commit](https://github.com/JackDanger/gzippy/tree/6117fc04),
+`cargo build --release` and `danger build --release` both use Cargo
+and rustc. Both include the scheduling improvements. On the M1 Pro,
+independent builds produced the same executable byte for byte.
+The [Linux comparison](https://github.com/JackDanger/gzippy/blob/6117fc04/danger/measurements/scheduler/README.md#end-to-end)
+also found identical executables with the default commands.
+
+### Running gzippy on Linux
+
+In [24 rounds with eight workers](workers-8.csv), how much did
+switching the backend change elapsed time? The percentages compare
+median times with Cargo on the updated source. Negative means faster.
+
+| Operation | Rattle O3 time vs Cargo | Danger LLVM time vs Cargo | LLVM wins |
+|---|---:|---:|---:|
+| Compression, level 1 | −2.9% | −7.2% | 19/24 |
+| Compression, level 6 | +33.6% | +3.9% | 3/24 |
+| Reference decode | −18.1% | −29.4% | 24/24 |
+
+The alternate builds used `--backend rattle-o3` or `--backend llvm`,
+the port's replacement libraries and `--unproved`. The LLVM build also
+targets x86-64-v3. In an [earlier run](https://github.com/JackDanger/gzippy/blob/6117fc04/danger/measurements/scheduler/README.md#end-to-end)
+that targeted x86-64-v3 with rustc too, the reference decode took
+221.10 ms with rustc and 186.54 ms with Danger LLVM, a 15.6% saving.
+
+### Building gzippy on macOS
+
+| [Median command time](build-macos.csv) | Cargo | Default Danger | Pairs |
+|---|---:|---:|---:|
+| Clean release build | 59.2 s | 57.8 s | 4 |
+| Unchanged release build | 66.4 ms | 69.0 ms | 60 |
+
+All 128 commands yielded the same 1,727,696-byte executable.
+Clean times ranged from 56.1 to 64.3 seconds for Cargo and 53.0 to 60.8
+for Danger. Four pairs on a shared Mac give little evidence of a clean
+build advantage. On unchanged builds Danger took a median of 2.7 ms
+longer within pairs.
+
+I timed the commands below on an Apple M1 Pro with Danger 0.1.22,
+Cargo 1.100.1 and rustc 1.100.1. The build used the release profile
+in gzippy's manifest and dependencies already downloaded on the Mac.
+
+```sh
+cargo build --release --locked --offline --bin gzippy
+danger build --release --locked --offline --bin gzippy
+```
+
+Each clean run started with an empty temporary `CARGO_TARGET_DIR`.
+For unchanged builds, I ran `cargo build --release` and
+`danger build --release` with the last target directory still warm.
+All runs set `CARGO_NET_OFFLINE=true`. I alternated which tool ran first
+in each pair, timed each process, then hashed the executable outside
+the timed interval. The Mac was shared with other workloads.
+
+The clean-build timer polled for process exit at intervals of up to
+50 ms. I discarded the initial unchanged-build timings because the
+polling delay was large relative to those runs. The replacement batch
+and all gzippy runtime measurements used a blocking wait.
+
+To isolate command startup I temporarily pointed `cargo` in the test
+process's `PATH` at `/usr/bin/true`. Over 100 alternating pairs, launching
+this stub via Danger took a median of 2.3 ms longer than launching
+it directly. This separate control runs no compiler. The table above
+uses real Cargo throughout.
+
 ## Median wall time in milliseconds
 
 The last two columns compare Danger LLVM with the earlier gzippy branch.

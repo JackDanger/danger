@@ -8,7 +8,7 @@ I built this to help me push [my concurrent gzip implementation](https://github.
 
 Ask your agent `"rewrite the concurrent parts of this in github.com/JackDanger/danger"` and `danger check` will show you the exact state combinations and whether your code violates its invariants.
 
-Uses Rattle's superfast backend for a fast dev cycle, uses LLVM for production release code.
+In a Cargo project, `danger build` and `danger build --release` use Cargo and rustc by default. To try another [backend](docs/backends.md), choose `--backend rattle` for development or `--release --backend llvm` for an optimized Linux binary.
 
 Note: huge thanks to [xymoxy](https://github.com/xymoxy/rattle) for building the native ARM64 and macOS Rattle backend we're using, [bthnmrgz](https://github.com/bthnmrgz) for its ARM64 optimization passes, and [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) for pushing verified ARM64 Rattle forward:
 
@@ -48,15 +48,15 @@ Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), 
 
 In [gzippy](docs/gzippy-port.md#run-the-current-port), a compressor worker can check whether its own ring slot is free. Previously all workers watched one shared counter. The [proof](https://github.com/JackDanger/gzippy/blob/danger/proofs/src/Ring.antt) shows that both checks grant the same reuse permissions.
 
-| [24 rounds on eight AMD cores](bench/gzippy-2026-12-21/README.md), median ms | Before (rustc) | Port (rustc) | Port (Rattle O3) | Port (Danger LLVM) |
-|---|---:|---:|---:|---:|
-| Compression, level 1 | 463.83 | 430.74 | 418.08 | **399.86** |
-| Compression, level 6 | 1,027.21 | **863.62** | 1,153.75 | 897.07 |
-| Decompression | 261.40 | 263.40 | 215.62 | **186.00** |
+| [24 rounds on eight AMD cores](bench/gzippy-2026-12-21/README.md), median ms | Before (rustc) | Port (Cargo or default Danger) | Port (Rattle O3) | Port (Danger LLVM) | LLVM time vs Cargo on the port |
+|---|---:|---:|---:|---:|---:|
+| Compression, level 1 | 463.83 | 430.74 | 418.08 | **399.86** | −7.2% |
+| Compression, level 6 | 1,027.21 | **863.62** | 1,153.75 | 897.07 | +3.9% |
+| Decompression | 261.40 | 263.40 | 215.62 | **186.00** | −29.4% |
 
-The port built with Danger LLVM cut compression time by 13.8% at level 1 and 12.7% at level 6. The new scheduler with rustc, the default for `danger build --release`, saved 15.9% at level 6. With one worker the LLVM port took 5.5% longer at level 6 than the earlier gzippy.
+[Cargo and default Danger](bench/gzippy-2026-12-21/README.md#cargo-versus-danger) produced the same gzippy executable. The new scheduler alone saved 15.9% at level 6 with rustc. Danger LLVM was fastest at level 1 and on the reference decode.
 
-The eight-worker LLVM build decoded the reference gzip in 28.8% less time. In an earlier run, a [second encoding of the same bytes](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#five-more-gzip-streams) took 3.1% longer. The Linux Rattle and LLVM builds use the port’s replacement libraries and `--unproved`. The scheduler proofs cover specific decisions in the code.
+Compared with gzippy before the scheduler change, the eight-worker LLVM build cut time by 13.8% at level 1, 12.7% at level 6 and 28.8% on the reference decode. With one worker, level 6 took 5.5% longer. In an earlier run, a [second encoding of the same bytes](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#five-more-gzip-streams) took 3.1% longer to decode. The Linux Rattle and LLVM builds use the port’s replacement libraries and `--unproved`. The scheduler proofs cover specific decisions in the code.
 
 Two compiler changes also sped up gzippy without changing its source.
 
