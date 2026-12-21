@@ -55,7 +55,8 @@ fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool
 pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, String> {
     let modules = cargo::model_modules(manifest.parent().unwrap_or(Path::new(".")))?;
     if modules.is_empty() {
-        return Err(format!("{} has no .dg models under src/. Use `danger test --cargo` for Rust tests or `danger check --explorer mir` to explore a binary.", manifest.display()));
+        let action = if inv.list { "`danger test -- --list` to list Rust tests" } else { "`danger test --cargo` for Rust tests" };
+        return Err(format!("{} has no .dg models under src/. Use {action} or `danger check --explorer mir` to explore a binary.", manifest.display()));
     }
     let selected = inv.module.as_deref().map(cargo::module_name);
     if let Some(name) = &selected {

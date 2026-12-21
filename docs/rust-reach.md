@@ -96,22 +96,25 @@ mir-llvm replaces that call, so MIR, the borrow checker and the proofs are uncha
 
 ## Cargo, build scripts and procedural macros
 
-`danger build` and `danger run` take a `Cargo.toml`, or a folder that has one, and build the
-package with every crate it depends on. This is steps 9 and 12 of the plan below, as designed and
-written on `wip/cargo` (danger) and `wip/cargo` (the fork, `979fd8498`). It has not been built yet.
+`danger build` and `danger run` use Cargo for ordinary Rust workspaces.
+With a Rattle or LLVM backend they accept a `Cargo.toml` or project directory.
+The following steps describe those alternate builds.
 
 ### What runs where
 
 | Part | Done by | Where |
 |---|---|---|
-| Resolution and features | `cargo metadata --filter-platform x86_64-unknown-linux-gnu`, over the vendored sources | Here |
-| Sources | `cargo vendor --versioned-dirs`, which checks each crate against `Cargo.lock`'s sha256s; with no lock, Cargo resolves one first | Here, in `target/danger-cargo/vendor` |
+| Resolution and features | `cargo metadata --filter-platform x86_64-unknown-linux-gnu` | Here |
+| Sources | Cargo resolves the source paths and fetches missing packages according to the selected dependency options | Cargo’s cache and local package paths |
 | Build scripts | `cargo check`, which compiles and runs every build script with Cargo's environment (`OUT_DIR`, `DEP_*`, the profile) and reports what each printed | Here |
 | Procedural macros | rustc compiles each macro crate into an expander, which the rewriter calls | Here |
 | Every crate of the program | The fork: `rattle build` for `rattle` and `rattle-o3`, or `interface` and `mir` per crate and mir-llvm for `llvm` | The build host, through `scripts/cargo-build.sh` |
 
-Cargo does the resolving, vendoring and build-script running. Danger doesn't reimplement any of
-them; it reads their JSON. `--backend rustc` is plain `cargo build`, the baseline to compare with.
+Use `--locked` to require an existing up-to-date lockfile, `--offline` to prevent
+Cargo downloads or `--frozen` for both. The host runs `cargo check` with the
+lockfile from metadata. Danger stages the selected crates for the compiler
+without creating a second dependency tree. The remote compiler still
+needs its configured connection when Cargo works offline.
 
 ### What Cargo's choices become
 
@@ -273,7 +276,7 @@ Columns:
 | 6 | `union`. A new definition kind with every field at offset 0, which the layout code already does for enum payloads. Reading a field is `unsafe`, as in Rust, and a field with a destructor must be `ManuallyDrop`. A read is a reinterpretation of bytes, so it is proved by hand. Unblocks `memchr`, and through it the regex stack. | `memchr` | 26 / 10 | 4 | 67 | 42.0% | 29% |
 | 7 | C variadic declarations. `fn open(path: *const c_char, flags: c_int, ...)` lowers to a `varargs` call on LLVM. On Rattle's back ends, a call passes integer and pointer arguments by the System V convention, with `%al` set to 0, the count of vector registers it uses. A float argument is refused there. | `libc` | 18 / 6 | 3 | 70 | 45.5% | 31% |
 | 8 | The cheap corpus causes: `serde_core`'s modules inside a macro, `Drop` bounds, `include!`, `log`'s `Location`, the syntax gaps (bare 2015 trait objects, an impl for a `dyn`), `u128` const generics, `repr(C)` and `repr(u8)` on enums, and `repr(packed)`. Also a `final` std method that a crate overrides, which is refused with a message naming the method, never silently rerouted. | `same-file` | 54 / 21 together | 22 | 92 | 60.0% | 38% |
-| 9 | Procedural macros and vendoring, written as "Cargo, build scripts and procedural macros" above, and not yet built. `cargo vendor` pins sources by `Cargo.lock`'s sha256s. Each macro runs on the host in an expander that rustc compiles, unsandboxed as under Cargo; expanders and their libraries are cached by an input hash. | `thiserror` | 49 / 19 | 20 | 112 | 73.5% | 45% |
+| 9 | Procedural macros and Cargo dependency resolution. Each macro runs on the host in an expander that rustc compiles, unsandboxed as under Cargo. Expanders and their libraries are cached by an input hash. | `thiserror` | 49 / 19 | 20 | 112 | 73.5% | 45% |
 | 10 | Trait resolution gaps, fixed one typeck message at a time | | 38 / 10 | 10 | 122 | 91.5% | 54% |
 | 11 | Constants that depend on generic parameters, as functions of the parameter at monomorphization, as `constants_as_methods` already does | | 16 / 8 | 5 | 127 | 97.5% | 57% |
 | 12 | Build scripts, run by `cargo check` and written with step 9. Their probes ask the host's rustc, so the code they pick is the code rustc builds; the fork refuses what it lacks. Their `OUT_DIR` files, `cargo:rustc-cfg` and `cargo:rustc-env` lines are kept. One that links native code is refused. | | 5 / 1 | 5 | 132 | 100.0% | 58% |

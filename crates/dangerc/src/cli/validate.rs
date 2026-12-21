@@ -47,7 +47,9 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
         return Err("--fine applies only to check and test".into());
     }
     if inv.edition.is_some() && !rust {
-        return Err("--edition is for standalone .rs files. Cargo uses the edition in Cargo.toml.".into());
+        return Err(
+            "--edition is for standalone .rs files. Cargo uses the edition in Cargo.toml.".into(),
+        );
     }
     if inv.output.is_some() && !compile {
         return Err("--output applies only to build and run".into());
@@ -69,13 +71,11 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     if inv.lib && !(cargo || (local_rust && cmd == "check")) {
         return Err("--lib applies to Cargo projects and standalone Rust type checks".into());
     }
-    if !cargo
-        && (inv.bin.is_some()
-            || inv.module.is_some()
-            || !inv.selection.features.is_empty()
-            || inv.selection.no_default_features)
+    if !cargo && (inv.bin.is_some() || inv.module.is_some() || inv.selection != Default::default())
     {
-        return Err("--bin, --module and Cargo feature options need a Cargo.toml".into());
+        return Err(
+            "--bin, --module, Cargo features and dependency options need a Cargo.toml".into(),
+        );
     }
     if inv.module.is_some() && !checking {
         return Err("--module selects a model for check or test".into());
@@ -114,12 +114,9 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     }
     if cargo
         && inv.explorer == Some(Explorer::Prototype)
-        && (inv.lib
-            || inv.bin.is_some()
-            || !inv.selection.features.is_empty()
-            || inv.selection.no_default_features)
+        && (inv.lib || inv.bin.is_some() || inv.selection != Default::default())
     {
-        return Err("--explorer local checks standalone .dg files. Cargo targets and features need --explorer mir.".into());
+        return Err("--explorer local checks standalone .dg files. Cargo targets, features and dependency options need --explorer mir.".into());
     }
     if ((!cargo && !rust && inv.explorer.is_none()) || inv.explorer == Some(Explorer::Prototype))
         && cmd == "test"

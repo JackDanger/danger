@@ -313,7 +313,7 @@ struct Foo { spec: bool }
         ["check", "--locked", "--module=model"],
         ["check", "--module=model", "--locked"],
     ] {
-        assert!(error(p.run(&args)).contains("--locked"));
+        assert!(error(p.run(&args)).contains("Rattle"));
     }
     assert!(error(p.run(&["check", "--backend=rustc"])).contains("--explorer"));
     assert!(error(p.run(&["check"])).contains("Rattle"));
@@ -710,7 +710,8 @@ echo 'RESULT: PASS, 10 states'
     let json = stdout(result);
     assert!(json.contains("\"passed\":2,\"failed\":0"), "{json}");
     let calls = fs::read_to_string(p.0.join("calls")).unwrap();
-    for task in ["vendor", "metadata", "check"] {
+    assert!(!calls.lines().any(|s| s == "vendor"), "{calls}");
+    for task in ["metadata", "check"] {
         assert_eq!(calls.lines().filter(|s| *s == task).count(), 1, "{calls}");
     }
 }
@@ -1048,4 +1049,131 @@ fn rattle_projects_can_share_a_tracked_main_without_following_other_links() {
     symlink(another.0.join("private.rt"), &link).unwrap();
     assert!(error(run()).contains("symlink"));
     assert!(!p.0.join("script").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn alternative_cargo_builds_obey_lock_and_feature_options_without_vendoring() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("cargo-policy");
+    p.file("Cargo.toml", &format!("{APP}\n[features]\nextra=[]\n"));
+    p.file(
+        "src/main.rs",
+        "#[cfg(not(feature=\"extra\"))]\ncompile_error!(\"missing extra\");\nfn main() {}",
+    );
+    p.file(
+        "tools/cargo",
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$trace"
+exec "$real_cargo" "$@"
+"#,
+    );
+    fs::set_permissions(p.0.join("tools/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![p.0.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let run = |options: &[&str]| {
+        p.cmd()
+            .env("PATH", std::env::join_paths(&paths).unwrap())
+            .env("real_cargo", env!("CARGO"))
+            .env("trace", p.0.join("trace"))
+            .env("DANGER_BUILD_HOST", "cat >/dev/null; echo ready > sent")
+            .args(["run", "--backend=rattle", "--on-host", "--all-features"])
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    let fail = error(run(&["--frozen"]));
+    assert!(
+        fail.contains("--locked") && fail.contains("Cargo.lock"),
+        "{fail}"
+    );
+    assert!(!p.0.join("sent").exists() && !p.0.join("Cargo.lock").exists());
+    stdout(run(&["--offline"]));
+    let lock = fs::read(p.0.join("Cargo.lock")).unwrap();
+    fs::remove_file(p.0.join("trace")).unwrap();
+    stdout(run(&["--frozen"]));
+    assert_eq!(fs::read(p.0.join("Cargo.lock")).unwrap(), lock);
+    let calls = fs::read_to_string(p.0.join("trace")).unwrap();
+    assert_eq!(calls.lines().count(), 2, "{calls}");
+    for line in calls.lines() {
+        assert!(
+            line.starts_with("metadata ") || line.starts_with("check "),
+            "{line}"
+        );
+        for flag in ["--locked", "--offline", "--all-features"] {
+            assert_eq!(
+                line.split_whitespace().filter(|v| *v == flag).count(),
+                1,
+                "{line}"
+            );
+        }
+    }
+    assert!(p.0.join("sent").exists());
+}
+
+#[test]
+fn model_plans_retain_dependency_options_and_pure_rust_errors_offer_cargo_actions() {
+    let p = Project::new("replay-policy");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    assert!(error(p.run(&["check", "--json"])).contains("--message-format=json"));
+    assert!(error(p.run(&["test", "--list"])).contains("danger test -- --list"));
+    p.file(
+        "src/model.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    let result = stdout(p.run(&["test", "--list", "--json", "--frozen", "--all-features"]));
+    for flag in ["--locked", "--offline", "--all-features"] {
+        assert!(result.contains(flag), "{result}");
+    }
+    assert!(!p.0.join("Cargo.lock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_crates_do_not_hide_real_dependency_and_build_script_errors() {
+    let p = Project::new("mixed-failures");
+    p.file(
+        "Cargo.toml",
+        &format!("{APP}\n[dependencies]\nother={{path='other'}}\n"),
+    );
+    p.file("other/Cargo.toml", &APP.replace("tiny-app", "other"));
+    p.file(
+        "other/src/lib.rs",
+        "pub fn answer() { missing_dependency_function(); }",
+    );
+    // rustc cannot load this .dg module. Rattle can, once its inputs are ready.
+    p.file("src/main.rs", "mod model; fn main() {}");
+    p.file(
+        "src/model.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    let run = || {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", "cat >/dev/null; echo ready > sent")
+            .args(["run", "--backend=rattle", "--on-host", "--offline"])
+            .output()
+            .unwrap()
+    };
+    let msg = error(run());
+    assert!(
+        msg.contains("E0425") && msg.contains("missing_dependency_function"),
+        "{msg}"
+    );
+    assert!(!p.0.join("sent").exists());
+    p.file("other/src/lib.rs", "pub fn answer() {}");
+    p.file("build.rs", "fn main() { missing_build_function(); }");
+    let msg = error(run());
+    assert!(
+        msg.contains("E0425") && msg.contains("missing_build_function"),
+        "{msg}"
+    );
+    assert!(!p.0.join("sent").exists());
+    p.file("build.rs", "fn main() { panic!(\"bad generator\"); }");
+    let msg = error(run());
+    assert!(msg.contains("bad generator"), "{msg}");
+    assert!(!p.0.join("sent").exists());
+    p.file("build.rs", "fn main() {}");
+    stdout(run());
+    assert!(p.0.join("sent").exists());
 }

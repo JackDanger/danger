@@ -38,13 +38,13 @@ pub fn run(
 ) -> Result<HashMap<String, Output>, String> {
     let mut command = Command::new("cargo");
     command
-        .args(["check", "--message-format=json-render-diagnostics", "--offline", "--locked", "--manifest-path"])
+        .args(["check", "--message-format=json", "--manifest-path"])
         .arg(&graph.manifest)
-        .arg("--config")
-        .arg(&graph.config)
         .arg("--target-dir")
         .arg(work.join("check"))
-        .args(selection.arguments())
+        // The host may need platform-specific crates outside the Linux
+        // graph. Let Cargo fetch them unless the caller requested offline.
+        .args(Selection { locked: true, ..selection.clone() }.arguments())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     match bin {
@@ -67,7 +67,12 @@ pub fn run(
         text
     });
     let mut outputs = HashMap::new();
-    let mut non_root_error = false;
+    // json-render-diagnostics removes compiler-message records from stdout.
+    // Keep the actual package IDs so that only expected mixed-root failures
+    // are eligible for the fallback to Rattle.
+    let mut root_error = false;
+    let mut other_error = false;
+    let mut rendered = String::new();
     for line in BufReader::new(stdout).lines() {
         let line = line.map_err(|e| format!("cannot read cargo check's output: {e}"))?;
         let Ok(message) = Json::parse(&line) else { continue };
@@ -75,18 +80,35 @@ pub fn run(
             Some("build-script-executed") => {
                 outputs.entry(message.get("package_id").text().to_string()).or_insert_with(|| read_output(&message));
             }
-            Some("compiler-message") if message.get("message").get("level").str() == Some("error")
-                && message.get("package_id").str() != Some(graph.root.as_str()) => {
-                non_root_error = true;
+            Some("compiler-message") => {
+                let diagnostic = message.get("message");
+                let level = diagnostic.get("level").str();
+                if matches!(level, Some("error" | "ice" | "failure-note")) {
+                    if let Some(text) = diagnostic.get("rendered").str().or_else(|| diagnostic.get("message").str()) {
+                        rendered.push_str(text);
+                        if !text.ends_with('\n') { rendered.push('\n'); }
+                    }
+                }
+                if matches!(level, Some("error" | "ice")) {
+                    if level == Some("error")
+                        && message.get("package_id").str() == Some(graph.root.as_str())
+                        && message.get("target").get("kind").array().iter().any(|kind|
+                            matches!(kind.str(), Some("bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib")))
+                    {
+                        root_error = true;
+                    } else {
+                        other_error = true;
+                    }
+                }
             }
             _ => {}
         }
     }
     let status = child.wait().map_err(|e| format!("cargo check failed: {e}"))?;
     let errors = errors.join().unwrap_or_default();
-    if !status.success() && !(allow_root_error && !non_root_error) {
+    if !status.success() && !(allow_root_error && root_error && !other_error && status.code() == Some(101)) {
         return Err(format!(
-            "cargo check failed, so rustc rejects this package and its build scripts may not have run; Danger reads a subset of what rustc accepts:\n{errors}"
+            "Cargo could not prepare this package for Rattle.\n{rendered}{errors}"
         ));
     }
     Ok(outputs)

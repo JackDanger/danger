@@ -140,6 +140,13 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--lib" => invocation.lib = true,
             "--features" => invocation.selection.features.push(args.next().ok_or("--features takes a list")?),
             "--no-default-features" => invocation.selection.no_default_features = true,
+            "--all-features" => invocation.selection.all_features = true,
+            "--locked" => invocation.selection.locked = true,
+            "--offline" => invocation.selection.offline = true,
+            "--frozen" => {
+                invocation.selection.locked = true;
+                invocation.selection.offline = true;
+            }
             "--" => invocation.passthrough.extend(args.by_ref()),
             other => {
                 return Err(format!("unknown option `{other}`. See `danger {} --help`.",invocation.command))

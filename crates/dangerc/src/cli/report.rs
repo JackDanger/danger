@@ -236,9 +236,7 @@ impl<'a> Report<'a> {
         if inv.lib {
             args.push("--lib".into());
         }
-        if inv.selection.no_default_features {
-            args.push("--no-default-features".into());
-        }
+        args.extend(inv.selection.arguments());
         for (flag, value) in [
             ("--module", module),
             ("--model", case.model.as_deref()),
@@ -248,9 +246,6 @@ impl<'a> Report<'a> {
             if let Some(value) = value {
                 args.extend([flag.into(), value.into()]);
             }
-        }
-        for feature in &inv.selection.features {
-            args.extend(["--features".into(), feature.clone()]);
         }
         for variant in &case.variants {
             args.extend(["--variant".into(), variant.clone()]);

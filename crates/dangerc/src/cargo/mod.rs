@@ -1,4 +1,4 @@
-//! `danger build` of a Cargo package: Cargo resolves, vendors and runs build scripts, the host
+//! `danger build` of a Cargo package: Cargo resolves dependencies and runs build scripts, the host
 //! runs procedural macros, and the fork compiles every crate on the build host.
 //! `docs/rust-reach.md`, "Cargo, build scripts and procedural macros", gives the design.
 
@@ -672,7 +672,7 @@ pub enum Product {
 }
 
 pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -> Result<Product, String> {
-    // Fail before vendoring a workspace or running any build scripts.
+    // Fail before resolving a workspace or running any build scripts.
     if request.backend == Backend::Rustc {
         return Ok(with_cargo(request)?.map_or(Product::Library, Product::Executable));
     }
@@ -682,7 +682,7 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
     let graph = Graph::load(&request.manifest, &work, &request.selection)?;
     let root_pkg = graph.package(&graph.root)?;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
-    if verbose { eprintln!("danger: cargo vendor and metadata {:.1} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len()); }
+    if verbose { eprintln!("danger: cargo metadata {:.2} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len()); }
     let (units, macros) = units(&graph, request)?;
     let started = Instant::now();
     let bin_name = if request.lib { None } else { units.last().map(|unit| unit.target.name.clone()) };

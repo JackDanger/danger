@@ -36,6 +36,8 @@ danger run --bin worker -- --help
 
 In a mixed package, use `danger check --cargo` or `danger test --cargo` to select Cargo explicitly. Cargo-only flags such as `--workspace` and `--locked`, and Rust test filters, also select Cargo. For a workspace member's model, pass `-p NAME --module MODULE`. With an explicit model option, Danger reports incompatible flags.
 
+For alternate Cargo builds and MIR checks, `--locked` requires an up-to-date lockfile, `--offline` keeps Cargo offline and `--frozen` combines them. Select features with `-F`, `--no-default-features` or `--all-features`. For example, `danger build --backend rattle --locked --all-features` uses Cargo’s source cache and stages the crates the compiler needs. A configured remote backend still connects to its build host.
+
 ```sh
 danger check lib.rs --edition 2024
 danger run hello.rs -- 'two words'

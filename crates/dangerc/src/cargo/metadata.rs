@@ -1,6 +1,6 @@
-//! The package graph, as Cargo resolves it. `cargo vendor` copies every registry and git source
-//! into the build's folder, checked against `Cargo.lock`'s sha256s, and `cargo metadata` reads the
-//! graph from there with the features Cargo enables, for x86-64 Linux.
+//! Read the resolved package graph and source paths from Cargo. Use Cargo's
+//! own registry, git and path sources without creating a second vendor tree.
+//! Only files needed by the alternate backend are staged for the build host.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -58,15 +58,16 @@ pub struct Graph {
     pub nodes: HashMap<String, Node>,
     pub root: String,
     pub manifest: PathBuf,
-    /// The `--config` file that points Cargo at the vendored sources.
-    pub config: PathBuf,
 }
 
 /// What `cargo` is asked to resolve.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     pub features: Vec<String>,
     pub no_default_features: bool,
+    pub all_features: bool,
+    pub locked: bool,
+    pub offline: bool,
 }
 
 impl Selection {
@@ -78,6 +79,15 @@ impl Selection {
         }
         if self.no_default_features {
             arguments.push("--no-default-features".to_string());
+        }
+        if self.all_features {
+            arguments.push("--all-features".to_string());
+        }
+        if self.locked {
+            arguments.push("--locked".to_string());
+        }
+        if self.offline {
+            arguments.push("--offline".to_string());
         }
         arguments
     }
@@ -95,7 +105,7 @@ fn run(command: &mut Command, what: &str) -> Result<String, String> {
 fn workspace(manifest: &Path) -> Result<Json, String> {
     let text = run(
         Command::new("cargo")
-            .args(["metadata", "--format-version=1", "--no-deps", "--manifest-path"])
+            .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--locked", "--manifest-path"])
             .arg(manifest),
         "cargo metadata",
     )?;
@@ -136,36 +146,28 @@ pub(super) fn ensure_shared_roots(manifest: &Path) -> Result<(), String> {
 }
 
 impl Graph {
-    /// Vendors the manifest's dependencies into `work/vendor` and reads the graph. With no
-    /// `Cargo.lock`, Cargo resolves one first, as `cargo build` would.
+    /// Only resolve the selected platform. Use the same lockfile for build
+    /// scripts. Preserve the existing policy of keeping an existing lock
+    /// pinned for alternate backends even if --locked was omitted.
     pub fn load(manifest: &Path, work: &Path, selection: &Selection) -> Result<Graph, String> {
         let manifest = manifest.canonicalize().map_err(|e| format!("cannot find {}: {e}", manifest.display()))?;
-        std::fs::create_dir_all(work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
-        let vendor = work.join("vendor");
-        let locked = manifest.parent().is_some_and(|dir| dir.join("Cargo.lock").exists());
-        let mut command = Command::new("cargo");
-        command.args(["vendor", "--quiet", "--versioned-dirs", "--manifest-path"]).arg(&manifest);
-        if locked {
-            command.arg("--locked");
-        }
-        command.arg(&vendor);
-        let config = run(&mut command, "cargo vendor")?;
-        let config_path = work.join("vendor.toml");
-        std::fs::write(&config_path, config).map_err(|e| format!("cannot write {}: {e}", config_path.display()))?;
-
         let mut command = Command::new("cargo");
         command
-            .args(["metadata", "--format-version", "1", "--offline", "--locked", "--filter-platform", PLATFORM, "--manifest-path"])
+            .args(["metadata", "--format-version", "1", "--filter-platform", PLATFORM, "--manifest-path"])
             .arg(&manifest)
-            .arg("--config")
-            .arg(&config_path)
+            // Share Cargo's rustc target-info cache with the subsequent
+            // check. Otherwise each metadata call re-probes the compiler.
+            .env("CARGO_TARGET_DIR", work.join("check"))
             .args(selection.arguments());
+        if !selection.locked && manifest.parent().is_some_and(|dir| dir.join("Cargo.lock").exists()) {
+            command.arg("--locked");
+        }
         let text = run(&mut command, "cargo metadata")?;
         let metadata = Json::parse(&text).map_err(|e| format!("cannot read cargo metadata's output: {e}"))?;
-        Graph::read(&metadata, manifest, config_path)
+        Graph::read(&metadata, manifest)
     }
 
-    fn read(metadata: &Json, manifest: PathBuf, config: PathBuf) -> Result<Graph, String> {
+    fn read(metadata: &Json, manifest: PathBuf) -> Result<Graph, String> {
         let mut packages = BTreeMap::new();
         for package in metadata.get("packages").array() {
             let package = read_package(package)?;
@@ -189,7 +191,7 @@ impl Graph {
             }
             nodes.insert(id, Node { features: node.get("features").strings(), deps });
         }
-        Ok(Graph { packages, nodes, root, manifest, config })
+        Ok(Graph { packages, nodes, root, manifest })
     }
 
     pub fn package(&self, id: &str) -> Result<&Package, String> {
@@ -320,7 +322,7 @@ mod tests {
                 {"name": "der_ive", "pkg": "der 1.0.0", "dep_kinds": [{"kind": "dev", "target": null}]}]},
               {"id": "log 0.4.0", "features": ["std"], "deps": []},
               {"id": "der 1.0.0", "features": [], "deps": []}]}}"#;
-        let graph = Graph::read(&Json::parse(text).unwrap(), PathBuf::from("/w/app/Cargo.toml"), PathBuf::from("/w/vendor.toml")).unwrap();
+        let graph = Graph::read(&Json::parse(text).unwrap(), PathBuf::from("/w/app/Cargo.toml")).unwrap();
         let deps = graph.normal_deps("app 0.1.0");
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].extern_name, "log2");

@@ -61,10 +61,15 @@ Cargo projects
       --lib                  Build the library
   -F, --features LIST        Enable package features
       --no-default-features  Disable default features
+      --all-features         Enable all package features
+      --locked               Require an up-to-date Cargo.lock
+      --offline              Keep Cargo offline
+      --frozen               Combine --locked and --offline
       --manifest-path PATH   Choose a Cargo.toml
   Ordinary Rust builds support all cargo build options, including
   --workspace, --locked, --offline, --target TRIPLE and --target-dir DIR.
   Run danger cargo build --help for all options in your Cargo version.
+  --offline controls Cargo. Rattle still uses the configured build host.
 
 Rattle and LLVM
       --target ARCH          x86_64 (default) or aarch64 (LLVM)

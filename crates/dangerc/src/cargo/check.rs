@@ -30,7 +30,12 @@ pub(crate) fn check(
         return Err(format!("{} contains no .dg models under src/. Pass a .dg file or select a package with -p NAME.", manifest.display()));
     }
     if rust && request.explorer != Some(Explorer::Mir) {
-        return Err("no .dg models found. Cargo packages use the MIR explorer for Rust binaries. Add --explorer mir, or --cargo for a Rust type check.".into());
+        let rust_check = if request.json {
+            "`danger check --message-format=json` for Cargo diagnostics"
+        } else {
+            "`danger check --cargo` for a Rust type check"
+        };
+        return Err(format!("no .dg models found. Cargo packages use the MIR explorer for Rust binaries. Try `danger check --explorer mir` or {rust_check}."));
     }
     if rust && request.lib {
         return Err(
