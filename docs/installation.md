@@ -2,9 +2,9 @@
 
 The [Bash installer](../install.sh) downloads one checksummed archive from
 [GitHub Releases](https://github.com/JackDanger/danger/releases), checks it
-against the pinned manifest, runs the included native counter and prints a command you can use immediately.
-Try `danger demo` to check both the safe and broken counter. Use `danger
---version` to confirm the release and host architecture.
+against the pinned manifest, runs the included native counter and prints a
+command you can use immediately. Try `danger demo` to check both the safe and
+broken counter. Use `danger --version` to confirm the release and architecture.
 
 On macOS and Linux, the default install links into an existing writable
 `~/.local/bin` on your PATH when the name is available. Otherwise it
@@ -17,6 +17,38 @@ on macOS or Linux, the installer invokes rustup with its minimal stable profile.
 Set `DANGER_NO_RUSTUP=1` to opt out and `DANGER_NO_PATH=1` to skip profile
 edits. The CLI archives use the rustc backend. The separate Rattle and LLVM
 tools require their own [backend setup](backends.md).
+
+## Homebrew
+
+The [Homebrew workflow](https://github.com/JackDanger/danger/actions/workflows/homebrew.yml)
+tests each release before publishing to the [JackDanger tap](https://github.com/JackDanger/homebrew-tap).
+If the tap lacks `Formula/danger.rb`, use the shell installer above.
+
+On macOS or Linux, add the tap once. On Homebrew versions that require
+explicit trust, review the formula and trust just that formula.
+
+```sh
+brew tap jackdanger/tap
+brew trust --formula jackdanger/tap/danger
+brew install danger
+danger demo
+```
+
+The formula installs the native CLI, runtime and examples, with Rust as a
+dependency. If you also used the shell installer, `command -v danger` shows
+which installation your shell finds first. Run `"$(brew --prefix danger)/bin/danger" --version`
+to inspect the Homebrew copy directly.
+
+### Publishing the formula
+
+The release workflow builds the archives. After a successful release,
+the Homebrew workflow tests the generated formula in a temporary tap
+and uploads it as the `homebrew-formula` artifact. The final step updates
+only `Formula/danger.rb`. The `FORMULA_PR_TOKEN` secret in `JackDanger/danger`
+needs access to **JackDanger/homebrew-tap** with Contents read and write.
+To retry publication for the latest release after correcting permissions,
+run `gh workflow run homebrew.yml --ref main -f preview=false`. The default
+manual run previews the formula without publishing.
 
 ## Development checkout
 
