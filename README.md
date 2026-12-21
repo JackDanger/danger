@@ -48,20 +48,20 @@ Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), 
 
 In [gzippy](docs/gzippy-port.md#run-the-current-port), a compressor worker can check whether its own ring slot is free. Previously all workers watched one shared counter. The [proof](https://github.com/JackDanger/gzippy/blob/danger/proofs/src/Ring.antt) shows that both checks grant the same reuse permissions.
 
-| Eight workers on AMD, median ms | Before | Updated |
-|---|---:|---:|
-| Compression, level 1 | 434.70 | 410.98 |
-| Compression, level 6 | 994.45 | 891.21 |
-| Decompression | 263.84 | 264.54 |
+| [24 rounds on eight AMD cores](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#end-to-end), median ms | Before (rustc) | Port (rustc) | Port (Rattle O3) | Port (Danger LLVM) |
+|---|---:|---:|---:|---:|
+| Compression, level 1 | 447.72 | 411.06 | 423.88 | **397.93** |
+| Compression, level 6 | 1,009.82 | **870.43** | 1,167.57 | 892.34 |
+| Decompression | 263.73 | 267.74 | 217.47 | **186.54** |
 
-The scheduling changes saved 103 ms at level 6 and left decode time nearly unchanged. Both builds used rustc.
+The port built with Danger LLVM cut compression time by 11.1% at level 1 and 11.6% at level 6. The fastest level 6 build used the new scheduler and rustc, the default for `danger build --release`. Switching the port from rustc to LLVM cost 2.5% at that level.
+
+The LLVM build decoded one reference stream in 29.3% less time than the original gzippy. [Results vary by input](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#direct-cli-builds). The Linux Rattle and LLVM builds use the port’s replacement libraries and `--unproved`. The scheduler proofs cover specific decisions in the code.
 
 Two compiler changes also sped up gzippy without changing its source.
 
 - On the portable build, Danger LLVM used the [known length of array iterators](docs/llvm-backend.md#fixed-size-array-loops) to unroll a hot loop. Level 1 fell from 449 to 399 ms, winning 19 of 20 runs against the previous compiler.
 - On x86-64, [narrow additions](docs/llvm-backend.md#narrow-integer-offsets) cut decode from 399 to 189 ms on one stream. A second encoding of the same file took 171 ms either way.
-
-In [24 rounds on eight AMD cores](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#direct-cli-builds), Danger LLVM took 3.9% less time than default rustc at level 1 and 2.3% more at level 6. It decoded the reference file in 184 ms, compared with 219 ms for Rattle, 211 ms for CPU-tuned rustc and 257 ms for default rustc. On a second encoding of the same input the advantage over default rustc shrank to 2.8%.
 
 Reusing [empty heap segments](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#why-the-parquet-gap-shrank) cut the time to decode a compressed Parquet file from 686 to 599 ms. Rustc took 594 ms. The allocator reused more memory between bursts, increasing median peak memory in that test from 192 to 215 MiB.
 

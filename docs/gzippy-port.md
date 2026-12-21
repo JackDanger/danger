@@ -55,12 +55,17 @@ ring width. Neither check covers the entire codec, I/O or native memory ordering
 
 ### What got faster
 
-On eight AMD EPYC 7282 cores, the same Silesia input compressed at level 6 in
-891.21 ms after the scheduling changes, down from 994.45 ms. It won all
-12 paired runs. Decode medians were 264.54 and 263.84 ms, respectively.
+The [end-to-end comparison](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#end-to-end)
+ran six builds in rotating order for 24 rounds on eight AMD EPYC 7282 cores.
+The port built with Danger LLVM compressed Silesia at level 1 in 398 ms,
+down from 448 ms before the scheduling changes. At level 6 the median
+fell from 1,010 to 892 ms. Decoding the reference gzip took 187 ms,
+down from 264 ms. All builds produced the same bytes in each workload.
+
+The fastest level 6 build used the new scheduler and rustc at 870 ms.
 The updated code built through Cargo and through `danger build` produced
-identical binaries. The [results and raw samples](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md)
-also include an Intel repeat.
+identical binaries. An [earlier comparison](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#what-changed-in-gzippy)
+isolates the scheduling changes and includes an Intel repeat.
 
 We also held the portable source fixed and changed the compiler. A
 [two-element array loop](llvm-backend.md#fixed-size-array-loops)
