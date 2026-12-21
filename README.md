@@ -27,11 +27,12 @@ curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh |
 
 ## Native performance
 
-### Danger, Rattle and rustc on x86-64 Linux
+### Danger vs Rattle vs rustc
 
-Median elapsed milliseconds for a complete process, including startup. Lower is
-better. Danger compiled the checked `.dg` model through its rustc backend.
-Rattle O3 and rustc -O compiled the same handwritten `.rs` for each row.
+Runtime benchmarks of a compiled program. Lower is better.
+
+Danger compiled the checked `.dg` model through its rustc backend.
+Rattle O3 and `rustc -O` compiled the same handwritten `.rs` for each row.
 
 | Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc |
 |---|---:|---:|---:|---:|---:|---:|
@@ -44,16 +45,11 @@ Rattle O3 and rustc -O compiled the same handwritten `.rs` for each row.
 | Single-owner mutex | 0.73 | 24.83 | 25.07 | 1.12 | 22.79 | 24.31 |
 | [Eight workers, runtime inputs](bench/agent/blocks/README.md) | — | — | — | 24.20 | 83.18 | 85.08 |
 
-The same 21 binaries ran for 101 shuffled rounds on each shared host, an
-Intel i9-14900K and an AMD EPYC 7282. Danger had the lowest median in each
-row. The AMD handoff difference was only 0.3%, effectively a tie.
 ## See a lost update
 
 Run `danger demo` after [installation](docs/installation.md) to check both
-versions of the [shared counter](bench/agent/counter/counter.dg). To see
-the failing schedule, use the command the demo prints. With the default
-shell installer on macOS or Linux, the following deliberately exits with
-status 1.
+versions of the [shared counter](bench/agent/counter/counter.dg).
+
 
 ```sh
 counter="$HOME/.danger/current/lib/danger/examples/counter.dg"
