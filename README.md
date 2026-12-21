@@ -42,16 +42,18 @@ Rattle O3 and rustc -O compiled the same handwritten `.rs` for each row.
 | Self-delivery | 4.59 | 9.92 | 12.31 | 7.91 | 11.21 | 14.60 |
 | Two-thread stream | 1.71 | 5.00 | 5.08 | 2.67 | 4.99 | 10.76 |
 | Single-owner mutex | 0.73 | 24.83 | 25.07 | 1.12 | 22.79 | 24.31 |
+| [Eight workers, runtime inputs](bench/agent/blocks/README.md) | — | — | — | 24.20 | 83.18 | 85.08 |
 
 The same 21 binaries ran for 101 shuffled rounds on each shared host, an
 Intel i9-14900K and an AMD EPYC 7282. Danger had the lowest median in each
 row. The AMD handoff difference was only 0.3%, effectively a tie.
 ## See a lost update
 
-The [installer](docs/installation.md) runs a compiled demo and prints the
-location of the [shared counter](bench/agent/counter/counter.dg). In a new
-terminal on macOS or Linux, try the broken variant. It deliberately exits
-with status 1.
+Run `danger demo` after [installation](docs/installation.md) to check both
+versions of the [shared counter](bench/agent/counter/counter.dg). To see
+the failing schedule, use the command the demo prints. With the default
+shell installer on macOS or Linux, the following deliberately exits with
+status 1.
 
 ```sh
 counter="$HOME/.danger/current/lib/danger/examples/counter.dg"

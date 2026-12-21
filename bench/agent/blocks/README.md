@@ -8,17 +8,23 @@ physical cores of a shared AMD EPYC 7282 at idle scheduling priority.
 
 | Compiler path | One core, ms | Eight cores, ms | Speedup | Active CPUs |
 |---|---:|---:|---:|---:|
-| Danger → rustc | 648.18 | 84.94 | 7.63× | 7.76 |
-| Danger → Rattle O3 | 647.10 | 82.96 | 7.80× | 7.87 |
-| Rattle O3 | 646.96 | 82.88 | 7.81× | 7.87 |
-| rustc -O | 648.11 | 84.47 | 7.67× | 7.78 |
+| Danger → rustc | 188.29 | 24.20 | 7.78× | 7.26 |
+| Danger → Rattle O3 | 191.45 | 22.63 | 8.46× | 7.51 |
+| Rattle O3 | 646.96 | 83.18 | 7.78× | 7.87 |
+| rustc -O | 651.31 | 85.08 | 7.66× | 7.75 |
 
-Each cell is a median. Speedup divides the two elapsed medians. Active CPUs
-is the median of child user plus system CPU time divided by elapsed time
-in each eight-core run, including launch. The default Danger path trailed
-Rattle by 2.49% and rustc by 0.55%. The Rattle-backed Danger build trailed
-standalone Rattle by 0.10%. This small difference changed sign across runs.
-Both Danger paths failed the strict median check.
+The one-core comparison uses nine rounds and the eight-core comparison
+uses 101. Speedup divides the elapsed medians. Active CPUs is the median
+of child user plus system time divided by elapsed time on eight cores.
+The measurements include process startup. Shared-host timing noise and
+CPU frequency can move the ratio above eight.
+
+At `cede633`, the Danger compiler interleaves independent integer folds
+in groups of eight. It retains the atomic claim for each block. The work
+runs at runtime and both input programs are unchanged from `5fbfd74`.
+The handwritten Rust processes one block at a time. Rust programmers
+can also implement this transformation manually. Both Danger backends
+passed the strict check in the new runs.
 
 The [model](blocks.dg) checks the sum with two workers and three short
 blocks. Adding each digest twice violates the invariant. Native validation
@@ -40,6 +46,16 @@ python3 compare.py build . --tasks blocks --with-danger-o3
 taskset -c 0,1,2,5,7,9,10,11 chrt --idle 0 python3 compare.py measure . --tasks blocks --with-danger-o3 --seed 91 --rounds 101 --csv all.csv --cpu-csv all-cpus.csv
 taskset -c 1 chrt --idle 0 python3 compare.py measure . --tasks blocks --with-danger-o3 --seed 91 --rounds 9 --warmups 1 --csv single.csv --cpu-csv single-cpus.csv
 ```
+
+New samples are [eight-core elapsed](interleaved-times.csv),
+[eight-core CPU](interleaved-cores.csv), [one-core elapsed](interleaved-single.csv)
+and [one-core CPU](interleaved-single-cpus.csv).
+
+## Before interleaving
+
+Danger through rustc took 84.94 ms on eight cores. Danger through Rattle
+O3 took 82.96 ms, standalone Rattle 82.88 ms and rustc 84.47 ms. Both
+Danger paths missed parity in this earlier run.
 
 The strict check exits nonzero on a loss after saving both files. The
 eight-core run used three warmups. See [elapsed times](all.csv) and
