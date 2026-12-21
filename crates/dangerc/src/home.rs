@@ -155,10 +155,15 @@ pub(super) fn project_cache(manifest: &Path) -> Result<(PathBuf, std::fs::File),
         .into_iter()
         .filter_map(std::env::var_os)
         .find(|v| !v.is_empty());
+    project_cache_in(manifest, custom.as_deref().map(Path::new))
+}
+
+fn project_cache_in(
+    manifest: &Path,
+    custom: Option<&Path>,
+) -> Result<(PathBuf, std::fs::File), String> {
     let dir = match custom {
-        Some(dir) => PathBuf::from(dir)
-            .join("danger-cargo")
-            .join(source_key(manifest)),
+        Some(dir) => dir.join("danger-cargo").join(source_key(manifest)),
         None => crate::cargo::target_directory(manifest)?.join("danger-cargo"),
     };
     let file = lock(&dir)?;
@@ -170,7 +175,7 @@ pub(super) fn project_cache(manifest: &Path) -> Result<(PathBuf, std::fs::File),
 
 #[cfg(test)]
 mod tests {
-    use super::project_cache;
+    use super::{project_cache_in, source_key};
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -198,24 +203,21 @@ mod tests {
         fs::write(member.join("src/lib.rs"), "").unwrap();
 
         let member_manifest = member.join("Cargo.toml").canonicalize().unwrap();
-        // Verify cargo::target_directory directly so env vars like CARGO_TARGET_DIR in the test
-        // harness don't mask workspace target discovery.
-        let target_dir = crate::cargo::target_directory(&member_manifest).unwrap();
+        // Exercise both branches even when the test runner sets a shared target.
+        // Changing the process environment would race other tests.
         let expected_target = root.canonicalize().unwrap().join("target");
-        assert_eq!(target_dir, expected_target);
+        {
+            let (cache, _lock) = project_cache_in(&member_manifest, None).unwrap();
+            assert_eq!(cache, expected_target.join("danger-cargo"));
+        }
+        {
+            let shared = root.join("custom");
+            let (cache, _lock) = project_cache_in(&member_manifest, Some(&shared)).unwrap();
+            let expected = shared.canonicalize().unwrap().join("danger-cargo");
+            assert_eq!(cache, expected.join(source_key(&member_manifest)));
+        }
         assert!(!member.join("target").exists());
         assert!(!root.join("Cargo.lock").exists());
-
-        // When neither DANGER_TARGET_DIR nor CARGO_TARGET_DIR is set, project_cache lands in the
-        // workspace target directory and never creates a member-local target directory.
-        let custom_set = ["DANGER_TARGET_DIR", "CARGO_TARGET_DIR"]
-            .into_iter()
-            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
-        if !custom_set {
-            let (cache, _lock) = project_cache(&member_manifest).unwrap();
-            assert_eq!(cache, expected_target.join("danger-cargo"));
-            assert!(!member.join("target").exists());
-        }
 
         fs::remove_dir_all(&root).unwrap();
     }

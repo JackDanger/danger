@@ -112,12 +112,13 @@ fn workspace(manifest: &Path) -> Result<Json, String> {
     Json::parse(&text)
 }
 
-/// The Cargo workspace's target directory for `manifest`, without resolving dependencies or
-/// requiring a lockfile.
+/// The workspace default when neither target environment override was selected by
+/// `project_cache`. Keep Cargo's own config files, even for workspace members.
 pub(crate) fn target_directory(manifest: &Path) -> Result<PathBuf, String> {
     let text = run(
         Command::new("cargo")
-            .args(["metadata", "--format-version=1", "--no-deps", "--manifest-path"])
+            .env_remove("CARGO_TARGET_DIR")
+            .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--locked", "--manifest-path"])
             .arg(manifest),
         "cargo metadata",
     )?;

@@ -1125,8 +1125,10 @@ mod tests {
         std::fs::write(src.join("extra.rs"), "pub const EXTRA: u32 = 7;\n").unwrap();
         std::fs::write(src.join("captures.rs"), "let _ = $x;\n").unwrap();
 
-        let mut scope = Scope::default();
-        scope.out_dir = Some((out_orig.clone(), out_copy.clone()));
+        let scope = Scope {
+            out_dir: Some((out_orig.clone(), out_copy.clone())),
+            ..Scope::default()
+        };
         let macros = HashMap::new();
         let mut expanders = HashMap::new();
         let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0 };
