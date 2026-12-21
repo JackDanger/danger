@@ -92,6 +92,28 @@ impl<M> Mailboxes<M> {
         }
     }
 
+    /// Publish a bounded contiguous prefix at a time. Construct every
+    /// message outside the mutex and reuse the old empty buffer on swap.
+    pub fn send_batch(&self, to: usize, from: usize, mut messages: impl Iterator<Item = M>) {
+        let (queue, ready) = &self.boxes[to];
+        let mut batch = VecDeque::new();
+        loop {
+            for _ in 0..256 {
+                let Some(message) = messages.next() else { break };
+                batch.push_back((from, message));
+            }
+            if batch.is_empty() { break; }
+            let mut shared = queue.lock().unwrap();
+            if shared.is_empty() {
+                std::mem::swap(&mut *shared, &mut batch);
+                drop(shared);
+                ready.notify_one();
+            } else {
+                while let Some(pair) = batch.pop_front() { shared.push_back(pair); }
+            }
+        }
+    }
+
     /// The receiver's prefix plus the locked suffix is the logical queue.
     /// Refill only after consuming the prefix. A single arrival stays on
     /// the shared allocation, avoiding buffer churn for request/reply.

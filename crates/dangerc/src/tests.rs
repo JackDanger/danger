@@ -652,7 +652,7 @@ fn pause_only_after_all_poll_exits_fail() {
     let first = "if load a { break; }";
     let both = format!("{first} if !load b {{ break; }}");
     let rs = probe(&both);
-    assert_eq!(rs.matches("spin_loop()").count(), 1);
+    assert_eq!(rs.matches("spin_loop()").count(), 2);
     assert!(rs.rfind("break;").unwrap() < rs.find("spin_loop()").unwrap());
     assert!(!probe(first).contains("spin_loop()"));
     assert!(!probe(&format!("{both} store a = true;")).contains("spin_loop()"));
@@ -690,4 +690,16 @@ fn precompute_closed_integer_folds_only() {
     }
     let wrapped = compiles(&src.replace("sum + pos", "sum.wrapping_sub(1)")).0;
     assert!(wrapped.contains("2u64 => 18446744073709551614u64"));
+}
+
+#[test]
+fn bulk_send_only_for_pure_fifo_producers() {
+    let source = include_str!("../../../bench/native/stream.dg");
+    let (rs, model) = compiles(source);
+    assert!(rs.contains("__mailboxes.send_batch("));
+    assert!(!model.contains("send_batch("));
+    for change in [source.replace("Value(i)", "Value(i + 1)"),
+                   source.replace("proc producer {", "proc producer { let extra: u64 = 1;")] {
+        assert!(!compiles(&change).0.contains("__mailboxes.send_batch("));
+    }
 }

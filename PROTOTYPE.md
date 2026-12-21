@@ -88,6 +88,16 @@ Both endpoints live until program exit so worker exit cannot disconnect the
 channel. The `no_defer` proof below applies to the (sender, payload) pair.
 This relies on the standard library implementing a blocking FIFO correctly.
 
+For a finite producer whose entire body sends the loop index in a plain
+enum constructor to one fixed FIFO, the compiler uses the shared queue.
+It constructs up to 256 messages outside the mutex and publishes that
+chunk under one lock. An empty queue swaps buffers with the producer.
+Existing messages always precede the new chunk. The receiver can run
+between chunks. This selects a native schedule with consecutive sends
+within a chunk. Computed addresses, arbitrary calls and timeouts are
+excluded. [PrivateInbox.antt](proofs/src/PrivateInbox.antt) proves the
+queue identity `publish_chunk` for any prefix held by the reader.
+
 On the shared queue path, the reader takes
 the waiting FIFO prefix under the mutex and consumes it locally. New sends
 append to the shared suffix. A sender targeting a known FIFO signals one
@@ -158,7 +168,7 @@ variable that changed.
 ### Polling on x86-64
 
 When a loop consists entirely of two or more atomic load and conditional
-break pairs, native code issues one spin hint after the last unsuccessful
+break pairs, native code issues two spin hints after the last unsuccessful
 check. Successful checks bypass the hint. All loads retain their original
 ordering. Disassembly of both Linux Peterson workers showed `pause` on the
 retry edge. [Stuttering.antt](proofs/src/Stuttering.antt) proves
@@ -185,7 +195,7 @@ about moving an increment past another worker's load.
 ### Closed scalar folds
 
 For one indexed worker declaration, the native emitter considers a leading
-call to a single unaffixed Rust function with a u64 argument and result.
+call to a single Rust function without attributes with a u64 argument and result.
 It recognizes a scalar accumulator initialized from that argument, one
 zero-based range with a literal u64 parameter as its bound, and a final
 integer expression. The evaluator supports checked unsigned arithmetic,

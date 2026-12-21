@@ -108,6 +108,37 @@ fn delivery(proc: &Proc, private: bool) -> Delivery {
     }
 }
 
+// Only a complete finite producer with a plain integer tuple constructor.
+// A call, custom iterator or computed address could wait on the recipient.
+fn bulk_producer(proc: &Proc, program: &Program, fifo: &BTreeSet<String>) -> Option<String> {
+    if proc.daemon || proc.dormant || proc.mailbox.is_some() || program.unwinds {
+        return None;
+    }
+    let [Stmt { kind: StmtKind::For { var, iter, body }, .. }] = proc.body.as_slice() else { return None };
+    let [lo, range, limit] = iter.as_slice() else { return None };
+    if lo.text != "0" || !range.is("..") ||
+        !program.params.iter().any(|p| limit.is(&p.name) && render(&p.ty) == "u64") {
+        return None;
+    }
+    let [Stmt { kind: StmtKind::Send { target, message }, .. }] = body.as_slice() else { return None };
+    let [to] = target.as_slice() else { return None };
+    if !fifo.contains(&to.text) || !program.procs.iter().any(|p| to.is(&p.name) && p.index.is_none()) {
+        return None;
+    }
+    let [ty, path, variant, open, field, close] = message.as_slice() else { return None };
+    if !path.is("::") || !open.is("(") || !field.is(var) || !close.is(")") { return None; }
+    let [item] = program.rust_items.as_slice() else { return None };
+    let [keyword, name, left, variants @ .., right] = item.body.as_slice() else { return None };
+    if !item.attrs.is_empty() || !keyword.is("enum") || !name.is(&ty.text)
+        || !left.is("{") || !right.is("}") || !crate::sugar::split_top(variants, ",").iter().any(|v|
+            matches!(v.as_slice(), [tag, l, t, r] if tag.is(&variant.text) && l.is("(") && t.is("u64") && r.is(")")))
+    {
+        return None;
+    }
+    Some(format!("__mailboxes.send_batch(pid::{}().index(), __me, ({}).map(|{}| __addressed(pid::{}(), {}).1));",
+        to.text, render(iter), var, to.text, render(message)))
+}
+
 pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
     let mut out = String::from(gen::LINT_ALLOWS);
     out.push_str("use danger_rt::{Pid, Sender};\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n");
@@ -183,7 +214,9 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
         .map(|p| p.name.clone())
         .collect();
     let mail = program.procs.iter().any(|p| p.mailbox.is_some() && delivery(p, private) != Delivery::Direct);
-    let transport = if !batched.is_empty() && program.procs.iter()
+    let producers: BTreeMap<_, _> = program.procs.iter()
+        .filter_map(|p| bulk_producer(p, program, &batched).map(|code| (&p.name, code))).collect();
+    let transport = if producers.is_empty() && !batched.is_empty() && program.procs.iter()
         .filter(|p| p.mailbox.is_some()).all(|p| batched.contains(&p.name))
     {
         "Streams"
@@ -227,7 +260,11 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
         let mut emitter = Emitter {
             out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, fresh: 0,
         };
-        emitter.stmts(&proc.body);
+        if let Some(code) = producers.get(&proc.name) {
+            emitter.line(code);
+        } else {
+            emitter.stmts(&proc.body);
+        }
         out.push_str(&emitter.out);
         out.push_str("}\n\n");
     }
@@ -549,7 +586,7 @@ impl Emitter<'_> {
                 self.line("loop {");
                 self.depth += 1;
                 self.stmts(body);
-                self.line("#[cfg(target_arch = \"x86_64\")] std::hint::spin_loop();");
+                self.line("#[cfg(target_arch = \"x86_64\")] { std::hint::spin_loop(); std::hint::spin_loop(); }");
                 self.depth -= 1;
                 self.line("}");
             }

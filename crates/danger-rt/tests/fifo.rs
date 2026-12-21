@@ -60,3 +60,16 @@ fn stream_preserves_senders_across_static_and_dynamic_routes() {
     assert_eq!(boxes.receive_fifo(0, reader), (2, 7));
     assert_eq!(boxes.receive_fifo(0, reader), (1, 8));
 }
+
+#[test]
+fn bulk_append_keeps_the_prefix_and_partial_tail() {
+    let boxes = Mailboxes::new(3);
+    let mut prefix = VecDeque::new();
+    boxes.send_fifo(0, 2, 99);
+    boxes.send_batch(0, 1, 0..0);
+    boxes.send_batch(0, 1, 0..513);
+    assert_eq!(boxes.receive_fifo(0, &mut prefix), (2, 99));
+    for i in 0..513 {
+        assert_eq!(boxes.receive_fifo(0, &mut prefix), (1, i));
+    }
+}
