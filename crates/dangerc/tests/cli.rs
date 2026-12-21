@@ -1449,3 +1449,120 @@ fn remote_diagnostics_use_the_local_path_without_disclosing_it_to_the_host() {
     assert!(json.contains("my work/odd name.rt:2:5"), "{json}");
     assert!(!json.contains("/tmp/explore-"));
 }
+
+#[cfg(unix)]
+#[test]
+fn linked_rattle_entries_keep_their_role_and_root_from_inside_src() {
+    use std::os::unix::fs::symlink;
+    let p = Project::new("linked-src");
+    p.file("math/src/worker.rt", "pub fn work() {}");
+    p.file(
+        "shared/impl.rt",
+        "mod worker; pub fn f() { worker::work() }",
+    );
+    p.file("shared/start.rt", "fn main() {}");
+    let src = p.0.join("math/src");
+    symlink("../../shared/impl.rt", src.join("lib.rt")).unwrap();
+    symlink("../../shared/start.rt", src.join("main.rt")).unwrap();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .current_dir(&p.0)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let call = |args: &[&str]| {
+        p.cmd()
+            .current_dir(&src)
+            .env("DANGER_BUILD_HOST", "cat > script; printf 'compiled\\n'")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "--", "math/src"]);
+    assert!(error(call(&["c", "lib.rt"])).contains("symlink"));
+    assert!(error(call(&["b", "main.rt"])).contains("symlink"));
+    assert!(!src.join("script").exists());
+    git(&["add", "--", "shared/impl.rt", "shared/start.rt"]);
+    for input in ["lib.rt", "./lib.rt"] {
+        let result = stdout(call(&["c", input]));
+        assert!(result.contains("Type check passed"), "{result}");
+        let script = fs::read_to_string(src.join("script")).unwrap();
+        assert!(script.contains("base64 -d > \"$dir/crate/src/lib.rt\""));
+        assert!(script.contains("tar -C \"$dir/crate\""));
+        assert!(script.contains("math-rattle-x86_64."));
+        assert!(!script.contains("impl.rt"));
+    }
+    assert!(error(call(&["b", "./main.rt"])).contains("Linux executable"));
+    let script = fs::read_to_string(src.join("script")).unwrap();
+    assert!(script.contains("base64 -d > \"$dir/crate/src/main.rt\""));
+}
+
+#[test]
+fn standalone_rust_json_separates_type_checks_from_model_verdicts() {
+    let p = Project::new("rust-check-json");
+    p.file("lib.rs", "pub fn calc() -> u8 { 21 * 2 }");
+    p.file("invalid.rs", "fn main() { let x: usize = false; }");
+    let ok = stdout(p.run(&["check", "--json", "lib.rs"]));
+    assert_eq!(ok.lines().count(), 1);
+    for field in [
+        r#""kind":"type_check""#,
+        r#""library":true"#,
+        r#""outcome":"type_checked""#,
+        r#""verdict":null"#,
+        r#""states":null"#,
+        r#""exit_code":0"#,
+    ] {
+        assert!(ok.contains(field), "{ok}");
+    }
+    let bad = p.run(&["c", "invalid.rs", "--json"]);
+    assert_eq!(bad.status.code(), Some(2));
+    let json = String::from_utf8(bad.stdout).unwrap();
+    assert_eq!(json.lines().count(), 1);
+    assert!(
+        json.contains("invalid.rs:1:") && json.contains("E0308"),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""outcome":"error""#) && json.contains(r#""verdict":null"#),
+        "{json}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn library_type_check_json_needs_a_real_receipt_and_retains_diagnostics() {
+    let p = Project::new("rt-check-json");
+    p.file("math/src/lib.rt", "pub fn calc() {}");
+    let call = |shell: &str| {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", shell)
+            .args(["c", "math", "--lib", "--json"])
+            .output()
+            .unwrap()
+    };
+    let ok = stdout(call("cat >/dev/null; echo compiled"));
+    for field in [
+        r#""compiler":"rattle""#,
+        r#""outcome":"type_checked""#,
+        r#""verdict":null"#,
+        r#""stdout":"""#,
+    ] {
+        assert!(ok.contains(field), "{ok}");
+    }
+    let broken = call("cat >/dev/null; echo other");
+    assert_eq!(broken.status.code(), Some(2));
+    assert!(String::from_utf8(broken.stdout)
+        .unwrap()
+        .contains("did not confirm"));
+    let bad = call("cat >/dev/null; echo ' --> /tmp/math-rattle-x86_64.5BcaDE/crate/src/lib.rt:1:8' >&2; exit 17");
+    assert_eq!(bad.status.code(), Some(2));
+    let json = String::from_utf8(bad.stdout).unwrap();
+    assert_eq!(json.lines().count(), 1);
+    assert!(
+        json.contains("math/src/lib.rt:1:8") && json.contains(r#""outcome":"error""#),
+        "{json}"
+    );
+}

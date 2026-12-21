@@ -138,11 +138,12 @@ Model options
   --fine            Explore smaller steps
   --max-states N    Limit exploration. An incomplete search is not a pass.
   --no-liveness     Skip liveness checks for a model
-  --json            Emit one JSON result with verdict and checker output
+  --json            Emit a single result for a model or standalone type check
   -v, --verbose     Show compiler timings
 
 Examples
   danger check --workspace --all-targets
+  danger check lib.rs --json
   danger check --explorer mir --bin server --max-states 50000
   danger check counter.dg --variant racy
   danger check src/main.rt -- --preemptions 2

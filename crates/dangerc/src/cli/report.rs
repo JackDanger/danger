@@ -151,6 +151,37 @@ impl Outcome {
     }
 }
 
+/// A successful type check must never be mistaken for a schedule verdict.
+pub(crate) fn type_check(
+    inv: &Invocation,
+    backend: crate::Backend,
+    library: bool,
+    source: &std::path::Path,
+    output: std::process::Output,
+) -> ExitCode {
+    let (outcome, code, error) = if output.status.success() {
+        ("type_checked", 0, None)
+    } else {
+        let message = if backend == crate::Backend::Rustc {
+            super::projects::standalone_error(
+                format!("rustc rejected {}", source.display()),
+                source,
+                "check",
+            )
+        } else {
+            format!("Rattle library check failed ({})", output.status)
+        };
+        ("error", 2, Some(message))
+    };
+    println!(
+        "{{\"version\":1,\"command\":\"check\",\"kind\":\"type_check\",\"input\":{},\"compiler\":{},\"library\":{},\"variants\":[{}],\"outcome\":{},\"verdict\":null,\"states\":null,\"exit_code\":{},\"stdout\":{},\"stderr\":{},\"error\":{}}}",
+        quoted(&inv.file.to_string_lossy()), quoted(backend.name()), library, list(&inv.variants),
+        quoted(outcome), code, quoted(&String::from_utf8_lossy(&output.stdout)),
+        quoted(&String::from_utf8_lossy(&output.stderr)), string(error.as_deref())
+    );
+    ExitCode::from(code)
+}
+
 pub(crate) fn check(inv: &Invocation, explorer: &str, output: ExploreOutput) -> ExitCode {
     if inv.json {
         let result = Outcome::read(&output);

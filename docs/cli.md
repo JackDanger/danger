@@ -99,7 +99,7 @@ For an ordinary Rust executable, request MIR explicitly with `danger check --exp
 
 ## Consume results from an agent or CI
 
-Model commands with `--json` write a single object on standard output. Capture standard error separately for compiler diagnostics. The following example uses `jq` to require every expected verdict, including slow cases.
+For ordinary Cargo projects, `danger check --message-format=json` preserves Cargo’s stream of messages. Standalone type checks and model commands with `--json` write a single object on standard output. Capture standard error separately for compiler diagnostics. The following example uses `jq` to require every expected verdict, including slow cases.
 
 ```sh
 danger test counter.dg --json > results.json &&
@@ -110,8 +110,11 @@ danger test counter.dg --json > results.json &&
 |---|---|
 | `test --list --json` | `planned`, `skipped`, `deferred` and `cases[]`. No checks run. |
 | `test --json` | `passed`, `failed`, `skipped`, `deferred`, `complete` and `results[]`. Each result includes `expected`, `matched`, `outcome`, `verdict`, `states`, `elapsed_ms` and `replay`. |
-| `check --json` | `outcome`, `verdict`, `states`, `exit_code`, `stdout` and `stderr`. Setup failures have an `error` field. |
+| Model `check --json` | `outcome`, `verdict`, `states`, `exit_code`, `stdout` and `stderr`. Setup failures have an `error` field. |
+| Standalone type check, e.g. `danger check lib.rs --json` or `danger check math --lib --json` | `kind: "type_check"`, `compiler`, `library`, `outcome`, `exit_code`, `stdout` and `stderr`. Success is `type_checked`. Both `verdict` and `states` are null. |
 | `doctor --json` | The CLI version, `ok` and `checks[]`. Use `--backend NAME` to require a particular compiler. |
+
+Compiler locations from a Rattle host refer to local files. If preprocessing changed a file, the diagnostic points to the prepared copy so the line and column still match.
 
 For model commands `version: 1` identifies the report format. A `replay` array is a complete argument vector for `danger check`. Pass it directly to a subprocess from the same directory. To request JSON as well, insert `--json` before the first `--` separator or at the end if there is none. For example, this replays the first deliberately broken counter case.
 

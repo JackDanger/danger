@@ -445,10 +445,10 @@ fn direct_source_of(path: &Path) -> Option<DirectSource> {
     let is_rattle = ext == "rt";
     // Preserve a tracked Rattle entry link and its original module root.
     // direct_files checks the link and its destination before staging it.
-    let abs = if is_rattle && (path.ends_with("src/main.rt") || path.ends_with("src/lib.rt")) {
-        let root = path.parent()?.parent()?;
-        let root = if root.as_os_str().is_empty() { Path::new(".") } else { root };
-        root.canonicalize().unwrap_or_else(|_| root.to_owned()).join("src").join(path.file_name()?)
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let abs = if is_rattle && (absolute.ends_with("src/main.rt") || absolute.ends_with("src/lib.rt")) {
+        let root = absolute.parent()?.parent()?;
+        root.canonicalize().unwrap_or_else(|_| root.to_owned()).join("src").join(absolute.file_name()?)
     } else {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     };
@@ -510,7 +510,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         return Err("a library has no executable entry point. Use `danger build` or run a program that calls it.".into());
     }
     if library && invocation.command == "check" && (invocation.explorer.is_some() || invocation.fine
-        || !invocation.passthrough.is_empty() || invocation.json) {
+        || !invocation.passthrough.is_empty()) {
         return Err("library checks type-check the crate. To explore schedules, check a program with a main function.".into());
     }
     if !library && invocation.command == "check" && (direct.is_rattle || invocation.explorer.is_some()) {
@@ -596,6 +596,10 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         output: &output,
     };
     let edition = invocation.edition.as_deref().unwrap_or("2021");
+    if invocation.command == "check" && invocation.json {
+        let output = build.type_check_output(edition, options)?;
+        return Ok(cli::report::type_check(invocation, backend, library, &direct.source, output));
+    }
     if library && backend != Backend::Rustc {
         build.compile_library(edition, invocation.verbose)?;
         if invocation.command == "check" {

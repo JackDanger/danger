@@ -12,6 +12,8 @@ pub enum Kind {
     /// An inner doc comment, `//!` or `/*! */`.
     InnerDoc,
     Punct(u8),
+    /// An opaque non-ASCII operator in a Rattle contract or ghost block.
+    Symbol,
     Open(u8),
     Close(u8),
 }
@@ -32,7 +34,17 @@ pub struct Tokens<'a> {
 
 impl<'a> Tokens<'a> {
     pub fn lex(text: &'a str) -> Result<Tokens<'a>, String> {
-        let list = lex(text)?;
+        Self::with_symbols(text, false)
+    }
+
+    /// Rattle mixes Rust syntax with AnTT operators (≡, ∀, →, …). Keep
+    /// them separate from identifiers and brackets during source discovery.
+    pub(super) fn rattle(text: &'a str) -> Result<Tokens<'a>, String> {
+        Self::with_symbols(text, true)
+    }
+
+    fn with_symbols(text: &'a str, rattle: bool) -> Result<Tokens<'a>, String> {
+        let list = lex(text, rattle)?;
         let mut partner = vec![usize::MAX; list.len()];
         let mut open = Vec::new();
         for (index, token) in list.iter().enumerate() {
@@ -197,7 +209,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
-fn lex(text: &str) -> Result<Vec<Token>, String> {
+fn lex(text: &str, rattle: bool) -> Result<Vec<Token>, String> {
     let mut lexer = Lexer { text, at: 0 };
     let mut list = Vec::new();
     if lexer.rest().starts_with("#!") && !lexer.rest().starts_with("#![") {
@@ -309,6 +321,7 @@ fn lex(text: &str) -> Result<Vec<Token>, String> {
                 ']' => Kind::Close(b'['),
                 '}' => Kind::Close(b'{'),
                 c if c.is_ascii_punctuation() => Kind::Punct(c as u8),
+                c if rattle && !c.is_ascii() => Kind::Symbol,
                 _ => return Err(lexer.error(&format!("an unexpected character `{c}`"))),
             }
         };

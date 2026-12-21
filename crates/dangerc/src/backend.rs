@@ -172,7 +172,7 @@ impl Build<'_> {
         format!("{}{target}{proof}", self.backend.name())
     }
 
-    fn rustc(&self, edition: &str, options: &[&str]) -> Result<(), String> {
+    fn rustc_command(&self, edition: &str, options: &[&str]) -> Command {
         let mut rustc = Command::new("rustc");
         let checks = if self.release { "off" } else { "on" };
         rustc.args(["--edition", edition, "-C", "strip=debuginfo", "--crate-name", self.crate_name]);
@@ -189,7 +189,28 @@ impl Build<'_> {
         for v in self.variants {
             rustc.arg("--cfg").arg(format!("feature=\"{v}\""));
         }
-        let status = rustc.status().map_err(|e| format!("cannot run rustc: {e}. Install Rust from https://rustup.rs and put rustc on PATH."))?;
+        rustc
+    }
+
+    fn no_rustc(e: std::io::Error) -> String {
+        format!("cannot run rustc: {e}. Install Rust from https://rustup.rs and put rustc on PATH.")
+    }
+
+    /// Only standalone checks capture diagnostics. Builds and interactive
+    /// checks keep their normal streaming behavior.
+    pub fn type_check_output(&self, edition: &str, options: &[&str]) -> Result<std::process::Output, String> {
+        self.validate()?;
+        if self.backend != Backend::Rustc {
+            return self.remote_build(edition, true)?.check_library();
+        }
+        if let Some(dir) = self.output.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        self.rustc_command(edition, options).output().map_err(Self::no_rustc)
+    }
+
+    fn rustc(&self, edition: &str, options: &[&str]) -> Result<(), String> {
+        let status = self.rustc_command(edition, options).status().map_err(Self::no_rustc)?;
         if !status.success() {
             return Err(format!("rustc rejected {}", self.source.display()));
         }

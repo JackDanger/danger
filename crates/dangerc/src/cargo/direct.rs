@@ -58,7 +58,12 @@ impl Sources<'_> {
         if !text.contains("mod") && !text.contains("include") {
             return;
         }
-        let Ok(tokens) = Tokens::lex(text) else {
+        let tokens = if file.extension().is_some_and(|ext| ext == "rt") {
+            Tokens::rattle(text)
+        } else {
+            Tokens::lex(text)
+        };
+        let Ok(tokens) = tokens else {
             return;
         };
         let parent = file.parent().unwrap_or(Path::new(""));
@@ -199,6 +204,35 @@ pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<DirectFiles, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn symbols_in_contracts_preserve_module_discovery() {
+        let dir = std::env::temp_dir().join(format!("danger-contract-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let entry = dir.join("src/lib.rt");
+        std::fs::write(
+            &entry,
+            r#"
+            #![total]
+            mod child;
+            ghost { from Rattle.demo.specs.Example use Valid };
+            pub fn answer() -> u8 ensures { result ≡ 42 → Valid result } { 42 }
+            mod more;
+            // mod hidden;
+            const TEXT: &str = "mod hidden;";
+        "#,
+        )
+        .unwrap();
+        for name in ["child", "more", "hidden"] {
+            std::fs::write(dir.join(format!("src/{name}.rt")), "").unwrap();
+        }
+        let files = direct_files(&dir, &entry).unwrap().files;
+        assert_eq!(
+            files,
+            ["src/child.rt", "src/lib.rt", "src/more.rt"].map(PathBuf::from)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn includes_reachable_nested_sources_but_not_unrelated_files() {
         let root = std::env::temp_dir().join(format!("danger-direct-{}", std::process::id()));

@@ -12,14 +12,33 @@ pub(crate) struct RemoteBuild {
 }
 
 impl RemoteBuild {
-    pub fn download(mut self, library: bool) -> Result<Vec<u8>, String> {
+    fn request_artifact(&mut self) {
         self.script
             .push_str(&format!("cat \"$dir/\"{}\n", shell_quote(&self.output)));
+    }
+
+    fn receipt(bytes: &[u8]) -> Result<(), String> {
+        if bytes != b"compiled\n" {
+            return Err("the build host did not confirm the library compiled".into());
+        }
+        Ok(())
+    }
+
+    pub fn check_library(mut self) -> Result<std::process::Output, String> {
+        self.request_artifact();
+        let mut output = self.host.run(self.script, Capture::Both)?;
+        if output.status.success() {
+            Self::receipt(&output.stdout)?;
+            output.stdout.clear();
+        }
+        Ok(output)
+    }
+
+    pub fn download(mut self, library: bool) -> Result<Vec<u8>, String> {
+        self.request_artifact();
         let bytes = self.host.build(self.script, &self.description)?;
         if library {
-            if bytes != b"compiled\n" {
-                return Err("the build host did not confirm the library compiled".into());
-            }
+            Self::receipt(&bytes)?;
         } else {
             let machine: u16 = match self.target {
                 Target::X86_64 => 62,
