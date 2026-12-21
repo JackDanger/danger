@@ -605,6 +605,18 @@ i64 rattle_end_by_signal(u64 signal) {
     for (;;) call6(SYS_exit_group, (i64)(128 + signal), 0, 0, 0, 0, 0);
 }
 
+#if defined(__APPLE__)
+extern int *__error(void);
+i64 rattle_last_os_error(void) {
+    return (i64)(*__error());
+}
+#else
+extern int *__errno_location(void) __attribute__((weak));
+i64 rattle_last_os_error(void) {
+    return __errno_location ? (i64)(*__errno_location()) : 0;
+}
+#endif
+
 enum { FUTEX_WAIT_PRIVATE = 128, FUTEX_WAKE_PRIVATE = 129 };
 
 struct timespec_ {

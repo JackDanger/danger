@@ -3070,6 +3070,12 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 self.line(&format!("{result} = call i64 @rattle_end_by_signal(i64 {signal})"));
                 Ok(Value::Scalar(Ty::Int(IntTy::I64), result))
             }
+            Intrinsic::SystemCall(name) if name == "last_os_error" => {
+                self.module.declare("declare i64 @rattle_last_os_error()");
+                let result = self.fresh();
+                self.line(&format!("{result} = call i64 @rattle_last_os_error()"));
+                Ok(Value::Scalar(Ty::Int(IntTy::I64), result))
+            }
             Intrinsic::SystemCall(name) => self.system_call(name, operands),
             Intrinsic::Offset => {
                 let pointer = self.pointer_operand(&operands[0])?;
