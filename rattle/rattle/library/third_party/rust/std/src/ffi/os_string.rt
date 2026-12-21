@@ -1,4 +1,5 @@
 // Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
 
 //! Strings as Linux has them: any bytes, which are usually UTF-8.
 
@@ -8,18 +9,50 @@ use core::marker::Model;
 use core::option::ToTarget;
 use core::str::{FromStr, from_utf8};
 use crate::borrow::{Borrow, Cow, CowStr, IntoOwned, Like, Reference};
+use crate::boxed::{Box, BoxSlice};
 use crate::ffi::AsOsStr;
 use crate::fmt::{self, Debug, Formatter};
 use crate::path::{PathBuf, RefPath};
+use crate::rc::Rc;
 use crate::string::String;
+use crate::sync::Arc;
 use crate::vec::Vec;
 use crate::write;
 
 /// Like `str`, this isn't a type.
 #[ref_form(RefOsStr)]
+#[form_in(Arc, ArcOsStr)]
+#[form_in(AsMut, AsMutOsStr)]
 #[form_in(AsRef, AsOsStr)]
+#[form_in(Box, BoxOsStr)]
 #[form_in(Cow, CowOsStr)]
+#[form_in(Rc, RcOsStr)]
 pub enum OsStr {}
+
+/// `&'a mut OsStr`
+#[derive(Drop)]
+pub struct MutOsStr<'a> {
+    pub(crate) bytes: &'a mut [u8],
+}
+
+/// `AsMut<OsStr>`
+pub trait AsMutOsStr {
+    fn as_mut(&mut self) -> MutOsStr<'_>;
+}
+
+impl AsMutOsStr for OsString {
+    #[inline]
+    fn as_mut(&mut self) -> MutOsStr<'_> {
+        MutOsStr { bytes: self.bytes.as_mut_slice() }
+    }
+}
+
+impl AsMutOsStr for MutOsStr<'_> {
+    #[inline]
+    fn as_mut(&mut self) -> MutOsStr<'_> {
+        MutOsStr { bytes: self.bytes }
+    }
+}
 
 impl<'a> RefOsStr<'a> {
     pub fn new<S: IntoOsStr<'a>>(text: S) -> RefOsStr<'a>
@@ -32,6 +65,11 @@ impl<'a> RefOsStr<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> RefOsStr<'a>
         ensures { result.bytes.now ≡ bytes.now }
     {
+        RefOsStr { bytes }
+    }
+
+    #[inline]
+    pub const unsafe fn from_encoded_bytes_unchecked(bytes: &'a [u8]) -> RefOsStr<'a> {
         RefOsStr { bytes }
     }
 }
@@ -483,3 +521,192 @@ impl Debug for OsString {
         Debug::fmt(&self.as_os_str(), f)
     }
 }
+
+// ---- `Box<OsStr>`, `Arc<OsStr>`, `Rc<OsStr>`
+
+#[derive(Drop, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoxOsStr {
+    bytes: BoxSlice<u8>,
+}
+
+impl OsString {
+    pub fn into_boxed_os_str(self) -> BoxOsStr {
+        BoxOsStr {
+            bytes: self.bytes.into_boxed_slice(),
+        }
+    }
+}
+
+impl BoxOsStr {
+    pub fn into_os_string(self) -> OsString {
+        OsString {
+            bytes: self.bytes.into_vec(),
+        }
+    }
+
+    #[inline]
+    pub fn as_os_str(&self) -> RefOsStr<'_> {
+        RefOsStr::from_bytes(self.bytes())
+    }
+
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+impl Clone for BoxOsStr {
+    fn clone(&self) -> BoxOsStr {
+        BoxOsStr::from(RefOsStr::from_bytes(self.bytes()))
+    }
+}
+
+impl Debug for BoxOsStr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&RefOsStr::from_bytes(self.bytes()), f)
+    }
+}
+
+impl AsOsStr for BoxOsStr {
+    #[inline]
+    fn as_ref(&self) -> RefOsStr<'_> {
+        RefOsStr::from_bytes(self.bytes())
+    }
+}
+
+impl<'a> DerefUnsized<'a> for BoxOsStr {
+    type Ref = RefOsStr<'a>;
+
+    #[inline]
+    fn deref(&'a self) -> RefOsStr<'a> {
+        RefOsStr::from_bytes(self.bytes())
+    }
+}
+
+impl<'q> Borrow<RefOsStr<'q>> for BoxOsStr {
+    #[inline]
+    fn borrow<'a>(&'a self) -> RefOsStr<'a>
+    where
+        RefOsStr<'q>: 'a,
+    {
+        RefOsStr::from_bytes(self.bytes())
+    }
+}
+
+impl From<RefOsStr<'_>> for BoxOsStr {
+    fn from(s: RefOsStr<'_>) -> BoxOsStr {
+        BoxOsStr {
+            bytes: Vec::from(s.as_bytes()).into_boxed_slice(),
+        }
+    }
+}
+
+impl From<OsString> for BoxOsStr {
+    fn from(s: OsString) -> BoxOsStr {
+        s.into_boxed_os_str()
+    }
+}
+
+impl From<&str> for BoxOsStr {
+    fn from(s: &str) -> BoxOsStr {
+        BoxOsStr::from(RefOsStr::new(s))
+    }
+}
+
+impl From<BoxOsStr> for OsString {
+    fn from(boxed: BoxOsStr) -> OsString {
+        boxed.into_os_string()
+    }
+}
+
+macro_rules! shared_os_str {
+    ($Shared:ident $Pointer:ident) => {
+        #[derive(Drop, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $Shared($Pointer<BoxOsStr>);
+
+        impl $Shared {
+            #[inline]
+            pub fn as_os_str(&self) -> RefOsStr<'_> {
+                RefOsStr::from_bytes(self.bytes())
+            }
+
+            #[inline]
+            fn bytes(&self) -> &[u8] {
+                self.0.as_ref().bytes()
+            }
+
+            pub fn strong_count(this: &Self) -> usize {
+                $Pointer::strong_count(&this.0)
+            }
+
+            pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+                $Pointer::ptr_eq(&this.0, &other.0)
+            }
+        }
+
+        impl Clone for $Shared {
+            fn clone(&self) -> Self {
+                $Shared(self.0.clone())
+            }
+        }
+
+        impl Debug for $Shared {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                Debug::fmt(&RefOsStr::from_bytes(self.bytes()), f)
+            }
+        }
+
+        impl AsOsStr for $Shared {
+            #[inline]
+            fn as_ref(&self) -> RefOsStr<'_> {
+                RefOsStr::from_bytes(self.bytes())
+            }
+        }
+
+        impl<'a> DerefUnsized<'a> for $Shared {
+            type Ref = RefOsStr<'a>;
+
+            #[inline]
+            fn deref(&'a self) -> RefOsStr<'a> {
+                RefOsStr::from_bytes(self.bytes())
+            }
+        }
+
+        impl<'q> Borrow<RefOsStr<'q>> for $Shared {
+            #[inline]
+            fn borrow<'a>(&'a self) -> RefOsStr<'a>
+            where
+                RefOsStr<'q>: 'a,
+            {
+                RefOsStr::from_bytes(self.bytes())
+            }
+        }
+
+        impl From<RefOsStr<'_>> for $Shared {
+            fn from(s: RefOsStr<'_>) -> Self {
+                $Shared($Pointer::new(BoxOsStr::from(s)))
+            }
+        }
+
+        impl From<OsString> for $Shared {
+            fn from(s: OsString) -> Self {
+                $Shared($Pointer::new(s.into_boxed_os_str()))
+            }
+        }
+
+        impl From<BoxOsStr> for $Shared {
+            fn from(boxed: BoxOsStr) -> Self {
+                $Shared($Pointer::new(boxed))
+            }
+        }
+
+        impl From<&str> for $Shared {
+            fn from(s: &str) -> Self {
+                $Shared::from(RefOsStr::new(s))
+            }
+        }
+    };
+}
+
+shared_os_str!(ArcOsStr Arc);
+shared_os_str!(RcOsStr Rc);

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! The dialect's `Sized` and `?Sized`, and the places where it may write `str`, `[T]` or a `dyn` bare.
 //!
@@ -14,6 +15,7 @@ use super::path::{last_segment, no_arguments};
 use super::written::Task;
 use crate::Error;
 use crate::error::{Outcome, at};
+use crate::resolver::Shape;
 use crate::scope::{Bounds, Scope, Subject, is_self, push_bound};
 use crate::terms::trait_of;
 use base::{ItemId, Span};
@@ -183,6 +185,22 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// `&'lifetime dyn bounds`, where the `dyn` doesn't take the reference's lifetime.
+    pub(crate) fn shared_dyn_at(
+        &mut self,
+        types: &mut Inference,
+        span: Span,
+        lifetime: Lifetime,
+        bounds: List<'a, Bound<'a>>,
+    ) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let object = self.resolve(types, Task::Dyn(bounds, self.owned_dyn_lifetime()))?;
+        self.wide_reference(types, span, lifetime, Access::Shared, Some(object))
+    }
+
     /// `&dyn bounds`, where the `dyn` doesn't take the reference's lifetime.
     pub(crate) fn shared_dyn(
         &mut self,
@@ -195,8 +213,7 @@ impl<'a> Scope<'a> {
         ensures has { IfOk result (Has types.new.table) }
     {
         let lifetime = self.elided(span)?;
-        let object = self.resolve(types, Task::Dyn(bounds, self.owned_dyn_lifetime()))?;
-        self.wide_reference(types, span, lifetime, Access::Shared, Some(object))
+        self.shared_dyn_at(types, span, lifetime, bounds)
     }
 
     /// `&written`, if the dialect may write it bare.
@@ -251,7 +268,7 @@ impl<'a> Scope<'a> {
         None
     }
 
-    /// `&Self`, in an impl for `str`, `[T]` or a `dyn`.
+    /// `&Self`, in an impl for `str`, `[T]`, `OsStr`/`Path`/`CStr` or a `dyn`.
     pub(crate) fn reference_to_self(
         &self,
         types: &mut Inference,
@@ -266,6 +283,16 @@ impl<'a> Scope<'a> {
         let Some(shared) = self.self_ty else {
             return Err((span, Error::MisplacedSelf));
         };
+        if let Head::Named(id) = types.head(shared) {
+            let forms = &self.definitions().forms;
+            if forms.find(forms.origin_of(id), Shape::Reference) == Some(id) {
+                return if access == Access::Shared {
+                    Ok(types.make(Head::Named(id), &[lifetime], &[]))
+                } else {
+                    Err((span, Error::Unsized))
+                };
+            }
+        }
         let element = first_child(types, shared);
         self.wide_reference(types, span, lifetime, access, element)
     }
@@ -296,8 +323,14 @@ impl<'a> Scope<'a> {
                 types, span, lifetime, access, None,
             )?)),
             Some(LangItem::DerefSlice | LangItem::DerefSliceMut) => {
-                let element = at(span, self.own_element(types))?;
+                let element = at(span, self.own_associated(types, "Elem"))?;
                 Ok(Some(self.wide_reference(types, span, lifetime, access, Some(element))?))
+            }
+            Some(LangItem::DerefUnsized) if access == Access::Shared => {
+                Ok(Some(at(span, self.own_associated(types, "Ref"))?))
+            }
+            Some(LangItem::DerefUnsizedMut) if access == Access::Unique => {
+                Ok(Some(at(span, self.own_associated(types, "Mut"))?))
             }
             _ => Ok(None),
         }
@@ -314,7 +347,7 @@ impl<'a> Scope<'a> {
         None
     }
 
-    fn own_element(&mut self, types: &mut Inference) -> Result<Ty, Error>
+    fn own_associated(&mut self, types: &mut Inference, name: &str) -> Result<Ty, Error>
         requires { IsReady self.old types.old }
         ensures keeps { Continues self.old self.new types.old types.new }
         ensures has { IfOk result (Has types.new.table) }
@@ -322,7 +355,7 @@ impl<'a> Scope<'a> {
         let Some(ty) = self.self_ty else {
             return Err(Error::UnknownName);
         };
-        let (fact, index) = self.associated_type(types, ty, true, "Elem")?;
+        let (fact, index) = self.associated_type(types, ty, true, name)?;
         Ok(self.normal_projection(types, fact, index))
     }
 
@@ -339,6 +372,12 @@ impl<'a> Scope<'a> {
         ensures keeps { Adds (items_of self.now) types.old types.new }
         ensures has { IfOk result (Has types.new.table) }
     {
+        if access == Access::Unique && element.is_none() && self.settings().unsized_syntax {
+            let id = ItemId::root("core").child("str").child("MutStr");
+            if self.items().find_known(id).is_some() {
+                return Ok(types.make(Head::Named(id), &[lifetime], &[]));
+            }
+        }
         let is_dyn = matches!(element, Some(it) if types.head(it) == Head::Dyn);
         let lang = match (access, element.is_some()) {
             (Access::Shared, _) if is_dyn => LangItem::RefDyn,

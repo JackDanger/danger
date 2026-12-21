@@ -3,10 +3,12 @@
 `scripts/corpus.sh` writes this page; do not edit it by hand. Each crate is compiled as a library,
 unproved, with its dependencies from `corpus/crates.lock`, its default features and Cargo's
 unified features, and no build script or procedural macro run.
-Compiler: the fork's dev compiler 97855ea7afeb5bad.
+Compiler: the fork's dev compiler d4477b002c9cf528.
 
-**61 of 200 crates compile (30.5%).** Counting the 38 versions that are only dependencies: 75 of 238.
-Leaving out the 15 procedural macro crates, which run at build time and never compile with Danger: 61 of 185 (33.0%). A crate's build script never runs, so the `cfg`s it would print are off.
+**71 of 200 crates compile (35.5%).** Counting the 38 versions that are only dependencies: 85 of 238.
+Leaving out the 15 procedural macro crates, which run at build time and never compile with Danger: 71 of 185 (38.4%). A crate's build script never runs, so the `cfg`s it would print are off.
+Before: 61 of 200 (30.5%).
+Newly compiling: anstyle-parse, clap_lex, find-msvc-tools, flate2, form_urlencoded, httparse, itoa, miniz_oxide, percent-encoding, rand_core.
 
 ## First causes
 
@@ -15,18 +17,19 @@ is counted under "dependency" here, and under its dependencies' causes in the ne
 
 | Cause | Tier | Crates | Examples |
 |---|---|---|---|
-| dependency |  | 81 | syn, hashbrown, getrandom, rand, thiserror |
-| unsized types (`str`, `[T]`, `dyn` as types) | large | 21 | smallvec, winnow, heck, find-msvc-tools, bytes |
+| dependency |  | 76 | syn, hashbrown, rand, thiserror, quote |
 | proc macro | large | 16 | thiserror-impl, proc-macro2, serde_derive, rustversion, yoke-derive |
-| other | other | 6 | memchr, rustix, mio, crossbeam-utils, nix |
-| trait resolution gaps | large | 5 | rand_core, futures-core, futures-sink, stable_deref_trait, futures-io |
+| unsized types (`str`, `[T]`, `dyn` as types) | large | 12 | smallvec, winnow, socket2, bytes, zerocopy |
+| other | other | 9 | memchr, rustix, heck, mio, futures-task |
+| trait resolution gaps | large | 5 | futures-core, tracing-core, futures-sink, stable_deref_trait, futures-io |
 | build script output (`OUT_DIR`) | large | 2 | cpufeatures, serde_core |
-| unsupported syntax | medium | 2 | tracing-core, num-bigint |
+| std gap: missing API | large | 2 | cc, uuid |
 | const generics wider than 64 bits | medium | 2 | time-core, deranged |
-| type checking differences | large | 1 | itoa |
-| std gap: missing API | large | 1 | socket2 |
+| module behind a macro or `#[path]` | medium | 1 | getrandom |
 | `Drop` and linearity rules | medium | 1 | writeable |
+| type checking differences | large | 1 | signal-hook-registry |
 | `repr(packed)` | medium | 1 | r-efi |
+| unsupported syntax | medium | 1 | num-bigint |
 
 ## What would unlock the most crates
 
@@ -38,17 +41,17 @@ step, and gives the running total of crates that compile.
 
 | Cause | Tier | Blocks | Unlocks alone | Greedy total | Greedy % |
 |---|---|---|---|---|---|
-| unsized types (`str`, `[T]`, `dyn` as types) | large | 69 | 36 | 97 | 48.5% |
-| proc macro | large | 49 | 23 | 121 | 60.5% |
-| trait resolution gaps | large | 35 | 8 | 136 | 68.0% |
-| other | other | 22 | 10 | 147 | 73.5% |
-| `Drop` and linearity rules | medium | 11 | 1 | 157 | 78.5% |
-| unsupported syntax | medium | 16 | 4 | 164 | 82.0% |
-| build script output (`OUT_DIR`) | large | 13 | 5 | 175 | 87.5% |
-| type checking differences | large | 13 | 2 | 183 | 91.5% |
-| std gap: missing API | large | 10 | 1 | 190 | 95.0% |
-| module behind a macro or `#[path]` | medium | 5 | 0 | 195 | 97.5% |
-| const generics wider than 64 bits | medium | 4 | 2 | 199 | 99.5% |
+| unsized types (`str`, `[T]`, `dyn` as types) | large | 48 | 24 | 95 | 47.5% |
+| proc macro | large | 49 | 23 | 118 | 59.0% |
+| other | other | 34 | 17 | 137 | 68.5% |
+| trait resolution gaps | large | 31 | 7 | 157 | 78.5% |
+| `Drop` and linearity rules | medium | 11 | 1 | 167 | 83.5% |
+| build script output (`OUT_DIR`) | large | 13 | 5 | 176 | 88.0% |
+| unsupported syntax | medium | 9 | 3 | 184 | 92.0% |
+| module behind a macro or `#[path]` | medium | 8 | 1 | 191 | 95.5% |
+| const generics wider than 64 bits | medium | 4 | 2 | 195 | 97.5% |
+| std gap: missing API | large | 3 | 2 | 198 | 99.0% |
+| type checking differences | large | 1 | 1 | 199 | 99.5% |
 | `repr(packed)` | medium | 1 | 1 | 200 | 100.0% |
 
 ## Unsupported features named in the source
@@ -75,9 +78,9 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 |---|---|---|---|---|
 | 1 | syn | 3.0.10 | dependency | needs proc-macro2, quote |
 | 2 | hashbrown | 0.17.2 | dependency | needs allocator-api2 |
-| 3 | getrandom | 0.4.4 | dependency | needs rand_core |
-| 4 | rand_core | 0.10.1 | trait resolution gaps | no bound in scope and no impl shows what this type needs |
-| 5 | rand | 0.10.5 | dependency | needs chacha20, getrandom, rand_core |
+| 3 | getrandom | 0.4.4 | module behind a macro or `#[path]` | no file was read for this module; if a macro leads to it, see docs/MACROS.md |
+| 4 | rand_core | 0.10.1 | compiles |  |
+| 5 | rand | 0.10.5 | dependency | needs chacha20, getrandom |
 | 6 | bitflags | 2.13.2 | compiles |  |
 | 7 | base64 | 0.23.1 | compiles |  |
 | 8 | thiserror | 2.0.21 | dependency | needs thiserror-impl |
@@ -93,26 +96,26 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 18 | cfg-if | 1.0.5 | compiles |  |
 | 19 | itertools | 0.16.0 | dependency | needs either |
 | 20 | digest | 0.11.3 | dependency | needs block-buffer, crypto-common, const-oid, ctutils |
-| 21 | serde_json | 1.0.157 | dependency | needs itoa, memchr, serde_core |
+| 21 | serde_json | 1.0.157 | dependency | needs memchr, serde_core |
 | 22 | block-buffer | 0.12.3 | dependency | needs hybrid-array |
-| 23 | itoa | 1.0.19 | type checking differences | expected `&[u8]`, found `&_` |
+| 23 | itoa | 1.0.19 | compiles |  |
 | 24 | serde | 1.0.230 | dependency | needs serde_core |
 | 25 | crypto-common | 0.2.2 | dependency | needs hybrid-array |
 | 26 | serde_derive | 1.0.230 | proc macro |  |
 | 27 | sha2 | 0.11.3 | dependency | needs cpufeatures, digest |
 | 28 | serde_core | 1.0.230 | build script output (`OUT_DIR`) | no macro named `include` is in scope |
 | 29 | log | 0.4.35 | compiles |  |
-| 30 | cc | 1.15.0 | dependency | needs find-msvc-tools |
-| 31 | rand_chacha | 0.10.1 | dependency | needs ppv-lite86, rand_core |
+| 30 | cc | 1.15.0 | std gap: missing API | `BoxOsStr` doesn't implement `Borrow<RefOsStr>` |
+| 31 | rand_chacha | 0.10.1 | dependency | needs ppv-lite86 |
 | 32 | once_cell | 1.21.4 | compiles |  |
 | 33 | smallvec | 1.16.7 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
 | 34 | shlex | 2.0.1 | compiles |  |
-| 35 | winnow | 1.0.5 | unsized types (`str`, `[T]`, `dyn` as types) | not supported yet: an impl for `str` or a slice, of another crate's trait or with an associated type |
+| 35 | winnow | 1.0.5 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
 | 36 | autocfg | 1.5.2 | compiles |  |
 | 37 | regex-syntax | 0.8.12 | compiles |  |
-| 38 | rustix | 1.1.6 | other | can't read /home/builder/corpus/runs/TdTcQO/src/rustix-1.1.6/rustix-1.1.6/src/backend.rt: No such file or dire |
-| 39 | heck | 0.5.0 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
-| 40 | socket2 | 0.6.7 | std gap: missing API | `&[MaybeUninit<u8>]` doesn't implement `Debug`, since `MaybeUninit<u8>` doesn't implement `Debug` |
+| 38 | rustix | 1.1.6 | other | can't read /home/builder/corpus/runs/IpsQkz/src/rustix-1.1.6/rustix-1.1.6/src/backend.rt: No such file or dire |
+| 39 | heck | 0.5.0 | other | no bound in scope has an associated type `Owned` |
+| 40 | socket2 | 0.6.7 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
 | 41 | zmij | 1.0.23 | compiles |  |
 | 42 | foldhash | 0.2.0 | compiles |  |
 | 43 | regex-automata | 0.4.19 | dependency | needs aho-corasick, memchr |
@@ -120,30 +123,30 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 45 | linux-raw-sys | 0.12.1 | compiles |  |
 | 46 | aho-corasick | 1.1.5 | dependency | needs memchr |
 | 47 | equivalent | 1.0.3 | compiles |  |
-| 48 | find-msvc-tools | 0.1.18 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 48 | find-msvc-tools | 0.1.18 | compiles |  |
 | 49 | pin-project-lite | 0.2.19 | compiles |  |
-| 50 | bytes | 1.12.2 | unsized types (`str`, `[T]`, `dyn` as types) | not supported yet: `str`, a slice or a `dyn` as an argument of this trait |
-| 51 | http | 1.6.0 | dependency | needs bytes, itoa |
+| 50 | bytes | 1.12.2 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 51 | http | 1.6.0 | dependency | needs bytes |
 | 52 | zerocopy | 0.8.66 | unsized types (`str`, `[T]`, `dyn` as types) | not supported yet: an impl for `str` or a slice, of another crate's trait or with an associated type |
 | 53 | regex | 1.13.2 | dependency | needs aho-corasick, memchr, regex-automata |
 | 54 | typenum | 1.20.1 | compiles |  |
 | 55 | num-traits | 0.2.19 | compiles |  |
 | 56 | mio | 1.2.6 | other | this type or trait has no member `last_os_error` |
-| 57 | miniz_oxide | 0.9.1 | unsized types (`str`, `[T]`, `dyn` as types) | a type parameter can't be `str`, a slice or a `dyn`, even with `?Sized`, so write that type in its place, or m |
+| 57 | miniz_oxide | 0.9.1 | compiles |  |
 | 58 | synstructure | 0.14.0 | dependency | needs proc-macro2, quote, syn |
 | 59 | futures-core | 0.3.34 | trait resolution gaps | no bound in scope and no impl shows what this type needs |
 | 60 | toml | 1.2.3+spec-1.1.0 | dependency | needs serde_core, serde_spanned, toml_datetime, toml_parser, winnow |
 | 61 | futures-util | 0.3.34 | dependency | needs futures-core, futures-macro, futures-task |
 | 62 | rustc-hash | 2.1.5 | compiles |  |
-| 63 | futures-task | 0.3.34 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 63 | futures-task | 0.3.34 | other | a borrowed value doesn't live long enough |
 | 64 | errno | 0.3.15 | compiles |  |
 | 65 | version_check | 0.9.5 | compiles |  |
-| 66 | either | 1.19.0 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 66 | either | 1.19.0 | other | this member's type isn't that of `std::io::output::Write::write_fmt` |
 | 67 | tokio | 1.54.2 | dependency | needs bytes, mio, socket2 |
 | 68 | slab | 0.4.12 | compiles |  |
 | 69 | fastrand | 2.5.0 | compiles |  |
 | 70 | anyhow | 1.0.105 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
-| 71 | percent-encoding | 2.3.2 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 71 | percent-encoding | 2.3.2 | compiles |  |
 | 72 | semver | 1.0.28 | compiles |  |
 | 73 | parking_lot_core | 0.10.0 | dependency | needs smallvec |
 | 74 | rustversion | 1.0.23 | proc macro |  |
@@ -151,7 +154,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 76 | generic-array | 1.4.5 | dependency | needs rustversion |
 | 77 | ryu | 1.0.23 | compiles |  |
 | 78 | toml_edit | 0.25.22+spec-1.1.0 | dependency | needs indexmap, toml_datetime, toml_parser, winnow |
-| 79 | hyper | 1.13.1 | dependency | needs bytes, futures-channel, futures-core, h2, http-body, http, httparse, itoa, smallvec, tokio |
+| 79 | hyper | 1.13.1 | dependency | needs bytes, futures-channel, futures-core, h2, http-body, http, smallvec, tokio |
 | 80 | parking_lot | 0.13.0 | dependency | needs lock_api, parking_lot_core |
 | 81 | tinystr | 0.8.5 | dependency | needs displaydoc, zerovec |
 | 82 | lock_api | 0.5.0 | unsized types (`str`, `[T]`, `dyn` as types) | the address, the size and the type's name of a `?Sized` value aren't supported yet |
@@ -163,7 +166,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 88 | yoke-derive | 0.8.4 | proc macro |  |
 | 89 | tracing | 0.1.45 | dependency | needs tracing-attributes, tracing-core |
 | 90 | icu_collections | 2.4.0 | dependency | needs displaydoc, potential_utf, yoke, zerofrom, zerovec |
-| 91 | tracing-core | 0.1.37 | unsupported syntax | not supported yet: an impl of a trait for a `dyn`; write it for a pointer, such as `&dyn A` or `Box<dyn A>` |
+| 91 | tracing-core | 0.1.37 | trait resolution gaps | `Self` doesn't implement `Any`, since `Self` doesn't implement `Spelled` |
 | 92 | zerovec-derive | 0.11.7 | proc macro |  |
 | 93 | futures-channel | 0.3.34 | dependency | needs futures-core |
 | 94 | crossbeam-utils | 0.8.23 | other | this type has a written `Drop`, so a field can't be moved by itself; if `drop` has no body, use a pattern that |
@@ -178,24 +181,24 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 103 | icu_normalizer_data | 2.4.0 | compiles |  |
 | 104 | rustls-webpki | 0.103.17 | dependency | needs aws-lc-rs, rustls-pki-types |
 | 105 | idna | 1.1.0 | dependency | needs idna_adapter, smallvec |
-| 106 | zeroize | 1.9.2 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 106 | zeroize | 1.9.2 | other | `zeroize` could mean more than one thing |
 | 107 | stable_deref_trait | 1.2.1 | trait resolution gaps | a supertrait, or the bound of an associated type, needs an impl of `Deref` |
 | 108 | zerofrom-derive | 0.1.8 | proc macro |  |
-| 109 | url | 2.5.9 | dependency | needs form_urlencoded, idna, percent-encoding |
+| 109 | url | 2.5.9 | dependency | needs idna |
 | 110 | strsim | 0.11.1 | compiles |  |
 | 111 | clap | 4.6.10 | dependency | needs clap_builder |
-| 112 | form_urlencoded | 1.2.3 | dependency | needs percent-encoding |
+| 112 | form_urlencoded | 1.2.3 | compiles |  |
 | 113 | pkg-config | 0.3.34 | compiles |  |
 | 114 | lazy_static | 1.5.1 | compiles |  |
 | 115 | zerofrom | 0.1.8 | dependency | needs zerofrom-derive |
 | 116 | windows_x86_64_msvc | 0.53.1 | compiles |  |
 | 117 | const-oid | 0.10.3 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
 | 118 | windows-targets | 0.53.5 | compiles |  |
-| 119 | reqwest | 0.13.5 | dependency | needs bytes, encoding_rs, futures-core, h2, http-body-util, http-body, http, hyper-rustls, hyper-util, hyper, mime, percent-encoding, rustls-pki-types, rustls-platform-verifier, rustls, sync_wrapper, tokio-rustls, tokio, tower-http, tower, url |
+| 119 | reqwest | 0.13.5 | dependency | needs bytes, encoding_rs, futures-core, h2, http-body-util, http-body, http, hyper-rustls, hyper-util, hyper, mime, rustls-pki-types, rustls-platform-verifier, rustls, sync_wrapper, tokio-rustls, tokio, tower-http, tower, url |
 | 120 | icu_locale_core | 2.4.0 | dependency | needs displaydoc, litemap, tinystr, writeable, zerovec |
 | 121 | darling_core | 0.24.1 | dependency | needs proc-macro2, quote, syn |
 | 122 | darling | 0.24.1 | dependency | needs darling_core, darling_macro |
-| 123 | uuid | 1.29.3 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 123 | uuid | 1.29.3 | std gap: missing API | `()` doesn't implement `Declaration<C>` |
 | 124 | darling_macro | 0.24.1 | proc macro |  |
 | 125 | futures-io | 0.3.34 | trait resolution gaps | no bound in scope and no impl shows what this type needs |
 | 126 | idna_adapter | 1.2.2 | dependency | needs icu_normalizer, icu_properties |
@@ -216,7 +219,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 141 | schemars | 1.2.3 | dependency | needs dyn-clone, ref-cast, schemars_derive, serde, serde_json |
 | 142 | subtle | 2.6.1 | compiles |  |
 | 143 | nix | 0.32.0 | other | this macro's arguments or its expansion have a syntax error: expected an item |
-| 144 | httparse | 1.10.1 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 144 | httparse | 1.10.1 | compiles |  |
 | 145 | cfg_aliases | 0.2.2 | compiles |  |
 | 146 | windows_x86_64_gnullvm | 0.53.1 | compiles |  |
 | 147 | windows_aarch64_gnullvm | 0.53.1 | compiles |  |
@@ -227,30 +230,30 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 152 | hmac | 0.13.0 | dependency | needs digest |
 | 153 | tower | 0.5.3 | dependency | needs futures-core, futures-util, sync_wrapper, tokio |
 | 154 | tracing-attributes | 0.1.32 | proc macro |  |
-| 155 | clap_lex | 1.1.2 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 155 | clap_lex | 1.1.2 | compiles |  |
 | 156 | rustls-pki-types | 1.16.0 | dependency | needs zeroize |
-| 157 | flate2 | 1.1.11 | dependency | needs miniz_oxide |
+| 157 | flate2 | 1.1.11 | compiles |  |
 | 158 | tokio-util | 0.7.20 | dependency | needs bytes, futures-core, futures-sink, tokio |
-| 159 | clap_builder | 4.6.10 | dependency | needs anstream, clap_lex |
+| 159 | clap_builder | 4.6.10 | dependency | needs anstream |
 | 160 | tokio-rustls | 0.26.6 | dependency | needs rustls, tokio |
 | 161 | nom | 8.0.0 | dependency | needs memchr |
 | 162 | anstyle | 1.0.15 | compiles |  |
 | 163 | ring | 0.17.14 | dependency | needs getrandom |
 | 164 | chrono | 0.4.46 | compiles |  |
-| 165 | signal-hook-registry | 1.4.9 | other | expected `;` |
+| 165 | signal-hook-registry | 1.4.9 | type checking differences | expected `*const ()`, found `extern "C" fn(i32, *mut siginfo_t, *mut c_void) -> ()` |
 | 166 | sha1 | 0.11.0 | dependency | needs cpufeatures, digest |
 | 167 | rustc_version | 0.4.1 | compiles |  |
 | 168 | fnv | 1.0.7 | compiles |  |
 | 169 | r-efi | 7.2.0 | `repr(packed)` | reference to packed field is unaligned |
-| 170 | chacha20 | 0.10.2 | dependency | needs cipher, cpufeatures, rand_core |
+| 170 | chacha20 | 0.10.2 | dependency | needs cipher, cpufeatures |
 | 171 | num-bigint | 0.5.1 | unsupported syntax | this `asm!` or `global_asm!` is malformed, or uses what isn't supported yet: a `sym` operand, a `const` that i |
 | 172 | sync_wrapper | 1.0.3 | dependency | needs futures-core |
 | 173 | unicode-width | 0.2.3 | compiles |  |
 | 174 | zerocopy-derive | 0.8.66 | proc macro |  |
 | 175 | num-integer | 0.1.47 | compiles |  |
 | 176 | adler2 | 2.0.1 | compiles |  |
-| 177 | hyper-util | 0.1.22 | dependency | needs bytes, futures-channel, futures-util, http-body, http, httparse, hyper, percent-encoding, socket2, sync_wrapper, tokio, tracing |
-| 178 | tower-http | 0.7.1 | dependency | needs bytes, http, percent-encoding |
+| 177 | hyper-util | 0.1.22 | dependency | needs bytes, futures-channel, futures-util, http-body, http, hyper, socket2, sync_wrapper, tokio, tracing |
+| 178 | tower-http | 0.7.1 | dependency | needs bytes, http |
 | 179 | atomic-waker | 1.1.2 | compiles |  |
 | 180 | time-core | 0.1.9 | const generics wider than 64 bits | not supported yet: const parameters other than `bool`, `char` and integers of up to 64 bits |
 | 181 | http-body-util | 0.1.5 | dependency | needs bytes, futures-core, http-body, http |
@@ -270,6 +273,6 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 195 | hex | 0.4.3 | compiles |  |
 | 196 | tower-layer | 0.3.3 | compiles |  |
 | 197 | async-trait | 0.1.92 | proc macro |  |
-| 198 | anstream | 1.0.1 | dependency | needs anstyle-parse |
-| 199 | anstyle-parse | 1.0.1 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 198 | anstream | 1.0.1 | unsized types (`str`, `[T]`, `dyn` as types) | not supported yet: an impl for `str` or a slice, of another crate's trait or with an associated type |
+| 199 | anstyle-parse | 1.0.1 | compiles |  |
 | 200 | try-lock | 0.2.5 | compiles |  |

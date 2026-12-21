@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Checking a call's arguments in turn, and adding the call.
 
@@ -17,8 +18,8 @@ use crate::checker::steps::{Rest, Step, done};
 use crate::context::Context;
 use crate::tree::Filling;
 use crate::{Callee, Error, Expr, ExprKind, Run};
-use base::{SmallVec, Span};
-use types::{Access, Head, Implementation, IntTy, Scalar, Ty};
+use base::{ItemId, SmallVec, Span};
+use types::{Access, Head, Implementation, IntTy, LangItem, Scalar, Ty};
 
 impl<'src> Checker<'src> {
     /// Like `apply`, given a function type.
@@ -128,7 +129,7 @@ impl<'src> Checker<'src> {
         requires { HasOpenCall self.old.cx site begun }
         ensures { Continues self.old.cx self.new.cx result }
     {
-        let (mut callee, mut operands) = (begun.callee, begun.operands);
+        let (mut callee, mut result, mut operands) = (begun.callee, begun.result, begun.operands);
         for index in begun.next..site.argument_count() {
             let (source, ty) = (
                 site.argument(index),
@@ -136,6 +137,7 @@ impl<'src> Checker<'src> {
             );
             let later = OpenCall {
                 callee,
+                result,
                 next: index + 1,
                 operands,
                 ..begun
@@ -149,8 +151,10 @@ impl<'src> Checker<'src> {
             }
             match self.leaf(source, Some(ty)) {
                 Some(value) => {
-                    let (target, wanted) = self.callee_for(site.span, callee, index, value, ty);
+                    let (target, wanted, changed_result) =
+                        self.callee_for(site.span, callee, index, value, ty, result, site.expected);
                     callee = target;
+                    result = changed_result;
                     let passed = self.lend_comparand(callee, value, wanted);
                     operands = self.add_argument(callee, operands, passed, wanted);
                 }
@@ -167,6 +171,7 @@ impl<'src> Checker<'src> {
             site,
             OpenCall {
                 callee,
+                result,
                 next: 0,
                 operands,
                 ..begun
@@ -246,13 +251,15 @@ impl<'src> Checker<'src> {
         ensures { Continues self.old.cx self.new.cx result }
     {
         let index = begun.next.saturating_sub(1);
-        let (callee, wanted) = self.callee_for(site.span, begun.callee, index, value, ty);
+        let (callee, wanted, result) =
+            self.callee_for(site.span, begun.callee, index, value, ty, begun.result, site.expected);
         let passed = self.lend_comparand(callee, value, wanted);
         let operands = self.add_argument(callee, begun.operands, passed, wanted);
         self.next_argument(
             site,
             OpenCall {
                 callee,
+                result,
                 operands,
                 ..begun
             },
@@ -268,7 +275,9 @@ impl<'src> Checker<'src> {
         index: usize,
         value: Expr,
         ty: Ty,
-    ) -> (Callee, Ty)
+        result: Ty,
+        expected: Option<Ty>,
+    ) -> (Callee, Ty, Ty)
         requires { HasCallee self.old.cx callee × HasExpr self.old.cx value × HasTy self.old.cx ty }
         ensures {
             Grows self.old.cx self.new.cx
@@ -279,11 +288,182 @@ impl<'src> Checker<'src> {
         if index == 0
             && matches!(self.cx.head(ty), Head::Reference(_))
             && matches!(self.cx.head(self.cx.ty(value)), Head::Named(_))
-            && let Some(changed) = self.path_through_dyn(span, callee, self.cx.ty(value))
         {
-            return changed;
+            if let Some((changed_callee, changed_param, changed_result)) =
+                self.cell_from_mut_slice(callee, self.cx.ty(value), ty, expected)
+            {
+                return (changed_callee, changed_param, changed_result);
+            }
+            if let Some((changed_callee, changed_param)) =
+                self.measure_unsized(callee, self.cx.ty(value), ty)
+            {
+                return (changed_callee, changed_param, result);
+            }
+            if let Some((changed_callee, changed_param)) =
+                self.path_through_dyn(span, callee, self.cx.ty(value))
+            {
+                return (changed_callee, changed_param, result);
+            }
         }
-        (callee, ty)
+        if matches!(self.cx.head(ty), Head::Pointer { .. })
+            && let Some((changed_callee, changed_param)) =
+                self.wide_ptr_call(callee, index, self.cx.ty(value), ty)
+        {
+            return (changed_callee, changed_param, result);
+        }
+        (callee, ty, result)
+    }
+
+    fn cell_from_mut_slice(
+        &mut self,
+        callee: Callee,
+        given: Ty,
+        expected_param: Ty,
+        expected_result: Option<Ty>,
+    ) -> Option<(Callee, Ty, Ty)>
+        requires {
+            HasCallee self.old.cx callee × HasTy self.old.cx given × HasTy self.old.cx expected_param
+        }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let Callee::Item(id, _) = callee else {
+            return None;
+        };
+        let item = self.cx.item(id);
+        if item.name() != "from_mut"
+            || !item.path().as_str().starts_with("core::cell::plain_cell::")
+        {
+            return None;
+        }
+        let (Access::Unique, elem) = self.cx.as_slice(given)? else {
+            return None;
+        };
+        let target = ItemId::root("core")
+            .child("cell")
+            .child("plain_cell")
+            .child("from_mut_slice");
+        let ret_id = ItemId::root("core")
+            .child("cell")
+            .child("plain_cell")
+            .child("RefCellSlice");
+        self.cx.items().find_known(target)?;
+        self.cx.items().find_known(ret_id)?;
+        if let Some((_, pointee)) = self.cx.as_reference(expected_param) {
+            self.cx.unify(pointee, elem);
+        }
+        let param = self.wide_type(LangItem::MutSlice, elem)?;
+        let ret = self.cx.make(Head::Named(ret_id), &[types::Lifetime::Inferred], &[elem]);
+        if let Some(wanted) = expected_result {
+            self.cx.unify(ret, wanted);
+        }
+        let run = self.cx.add_types(&[elem]);
+        Some((Callee::Item(target, run), param, ret))
+    }
+
+    fn wide_ptr_call(
+        &mut self,
+        callee: Callee,
+        index: usize,
+        given: Ty,
+        expected: Ty,
+    ) -> Option<(Callee, Ty)>
+        requires { HasCallee self.old.cx callee × HasTy self.old.cx given × HasTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let Callee::Item(id, run) = callee else {
+            return None;
+        };
+        let path = self.cx.item(id).path().as_str();
+        if index == 1 {
+            if path == "core::ptr::slice_ptr_eq" {
+                let elem = *self.cx.types(run).first()?;
+                let ptr_id = ItemId::root("core").child("ptr").child("ConstSlicePtr");
+                self.cx.items().find_known(ptr_id)?;
+                return Some((callee, self.cx.make(Head::Named(ptr_id), &[], &[elem])));
+            }
+            if path == "core::ptr::str_ptr_eq" {
+                let ptr_id = ItemId::root("core").child("ptr").child("ConstStrPtr");
+                self.cx.items().find_known(ptr_id)?;
+                return Some((callee, self.cx.make(Head::Named(ptr_id), &[], &[])));
+            }
+            return None;
+        }
+        if index != 0 || path != "core::ptr::eq" {
+            return None;
+        }
+        self.head(given);
+        if let Some((_, elem)) = self.cx.as_slice_ptr(given) {
+            let target = ItemId::root("core").child("ptr").child("slice_ptr_eq");
+            let ptr_id = ItemId::root("core").child("ptr").child("ConstSlicePtr");
+            self.cx.items().find_known(target)?;
+            self.cx.items().find_known(ptr_id)?;
+            if let Some((_, pointee)) = self.cx.as_pointer(expected) {
+                self.cx.unify(pointee, elem);
+            }
+            let param = self.cx.make(Head::Named(ptr_id), &[], &[elem]);
+            return Some((Callee::Item(target, self.cx.add_types(&[elem])), param));
+        }
+        if self.cx.as_str_ptr(given).is_some() {
+            let target = ItemId::root("core").child("ptr").child("str_ptr_eq");
+            let ptr_id = ItemId::root("core").child("ptr").child("ConstStrPtr");
+            self.cx.items().find_known(target)?;
+            self.cx.items().find_known(ptr_id)?;
+            let u8_ty = self.scalar(Scalar::Int(IntTy::U8));
+            if let Some((_, pointee)) = self.cx.as_pointer(expected) {
+                self.cx.unify(pointee, u8_ty);
+            }
+            let param = self.cx.make(Head::Named(ptr_id), &[], &[]);
+            return Some((Callee::Item(target, self.cx.add_types(&[])), param));
+        }
+        None
+    }
+
+    fn measure_unsized(
+        &mut self,
+        callee: Callee,
+        given: Ty,
+        expected: Ty,
+    ) -> Option<(Callee, Ty)>
+        requires { HasCallee self.old.cx callee × HasTy self.old.cx given × HasTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let Callee::Item(id, _) = callee else {
+            return None;
+        };
+        let is_size = match self.cx.item(id).path().as_str() {
+            "core::mem::size_of_val" => true,
+            "core::mem::align_of_val" => false,
+            _ => return None,
+        };
+        if let Some((_, elem)) = self.cx.as_slice(given) {
+            let target = ItemId::root("core").child("mem").child(if is_size {
+                "size_of_val_slice"
+            } else {
+                "align_of_val_slice"
+            });
+            self.cx.items().find_known(target)?;
+            if let Some((_, pointee)) = self.cx.as_reference(expected) {
+                self.cx.unify(pointee, elem);
+            }
+            let param = self.wide_type(LangItem::RefSlice, elem)?;
+            let run = self.cx.add_types(&[elem]);
+            return Some((Callee::Item(target, run), param));
+        }
+        if self.lang_of(given) == Some(LangItem::RefStr) {
+            let target = ItemId::root("core").child("mem").child(if is_size {
+                "size_of_val_str"
+            } else {
+                "align_of_val_str"
+            });
+            self.cx.items().find_known(target)?;
+            let u8_ty = self.scalar(Scalar::Int(IntTy::U8));
+            if let Some((_, pointee)) = self.cx.as_reference(expected) {
+                self.cx.unify(pointee, u8_ty);
+            }
+            let run = self.cx.add_types(&[]);
+            return Some((Callee::Item(target, run), given));
+        }
+        None
     }
 
     fn add_argument(&mut self, callee: Callee, operands: Filling, value: Expr, ty: Ty) -> Filling

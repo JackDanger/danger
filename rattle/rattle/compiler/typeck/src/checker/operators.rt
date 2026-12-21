@@ -98,6 +98,13 @@ impl<'src> Checker<'src> {
             self.require_unsafe(span);
             return Operand::sized(self.pointee(operand, pointee));
         }
+        if self.cx.as_slice_ptr(ty).is_some()
+            || self.cx.as_str_ptr(ty).is_some()
+            || self.cx.as_dyn_ptr(ty).is_some()
+        {
+            self.require_unsafe(span);
+            return Operand::not_sized(operand);
+        }
 
         if let Some(place) = self.autoderef(operand) {
             return Operand::sized(place);
@@ -588,6 +595,14 @@ impl<'src> Checker<'src> {
             self.cx.unify(from, hint);
         }
 
+        let mut to = to;
+        if let Some((to_mut, pointee)) = self.cx.as_pointer(to)
+            && matches!(self.head(pointee), Head::Unknown(_))
+            && let Some(wide_to) = self.wide_pointer_for_ref(from, to_mut)
+        {
+            to = wide_to;
+        }
+
         let value = if self.cast_has_to_wait(from, to, expected) {
             self.cast_later(span, operand, to)
         } else {
@@ -626,6 +641,9 @@ impl<'src> Checker<'src> {
         requires { HasExpr self.old.cx operand × HasTy self.old.cx to }
         ensures { Builds self.old.cx self.new.cx result }
     {
+        if let Some(wide) = self.cast_wide_pointer(span, operand, to) {
+            return wide;
+        }
         match self.head(self.cx.ty(operand)) {
             Head::Scalar(Scalar::Unit | Scalar::MaybeNan(_)) => self.coerce(operand, to),
             Head::Scalar(Scalar::Bool) if self.cx.head(to) == Head::Scalar(Scalar::Bool) => operand,
@@ -648,6 +666,27 @@ impl<'src> Checker<'src> {
                 self.operator(ExprKind::Cast(value), to, span)
             }
             Head::Named(id)
+                if self.cx.is_lang(id, LangItem::ExternFn)
+                    && matches!(self.cx.head(to), Head::Scalar(Scalar::Int(_)) | Head::Pointer { .. }) =>
+            {
+                if let Some(fn_ty) = self.cx.only_argument(LangItem::ExternFn, self.cx.ty(operand)) {
+                    let helper = base::ItemId::root("core")
+                        .child("ffi")
+                        .child("function")
+                        .child("__extern_fn_as_ptr");
+                    if self.cx.items().find_known(helper).is_some() {
+                        let unit = self.cx.unit();
+                        let unit_ptr = self.cx.make(Head::Pointer { is_mutable: false }, &[], &[unit]);
+                        let callee = crate::Callee::Item(helper, self.cx.add_types(&[fn_ty]));
+                        let operands = self.cx.add_exprs(&[operand]);
+                        let raw = self.cx.add(ExprKind::Call(callee, operands), unit_ptr, span);
+                        let value = self.through_address(span, raw, to);
+                        return self.operator(ExprKind::Cast(value), to, span);
+                    }
+                }
+                self.coerce(operand, to)
+            }
+            Head::Named(id)
                 if matches!(self.cx.head(to), Head::Scalar(Scalar::Int(_)))
                     && can_be_cast(self.cx.definition(id).1) => {
                 let number = self.discriminant_of(span, id, operand);
@@ -659,6 +698,208 @@ impl<'src> Checker<'src> {
             }
             _ => self.coerce(operand, to),
         }
+    }
+
+    /// Widens `*const _` / `*mut _` when casting a wide reference (`&[T]`, `&str`, `&dyn D`).
+    fn wide_pointer_for_ref(&mut self, from: Ty, to_mut: bool) -> Option<Ty>
+        requires { HasTy self.old.cx from }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasTy self.new.cx) }
+    {
+        self.head(from);
+        if let Some((_, elem)) = self.cx.as_slice(from) {
+            let name = if to_mut { "MutSlicePtr" } else { "ConstSlicePtr" };
+            let id = base::ItemId::root("core").child("ptr").child(name);
+            self.cx.items().find_known(id)?;
+            return Some(self.cx.make(Head::Named(id), &[], &[elem]));
+        }
+        if self.lang_of(from) == Some(LangItem::RefStr) || self.cx.is_mut_str(from) {
+            let name = if to_mut { "MutStrPtr" } else { "ConstStrPtr" };
+            let id = base::ItemId::root("core").child("ptr").child(name);
+            self.cx.items().find_known(id)?;
+            return Some(self.cx.make(Head::Named(id), &[], &[]));
+        }
+        if let Some((LangItem::RefDyn | LangItem::MutDyn, object)) = self.cx.as_wide(from) {
+            let name = if to_mut { "MutDynPtr" } else { "ConstDynPtr" };
+            let id = base::ItemId::root("core").child("ptr").child(name);
+            self.cx.items().find_known(id)?;
+            return Some(self.cx.make(Head::Named(id), &[], &[object]));
+        }
+        None
+    }
+
+    /// Casts involving wide raw pointers (`*const [T]`, `*mut [T]`, `*const str`, `*const/mut dyn D`).
+    fn cast_wide_pointer(&mut self, span: Span, operand: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let from = self.cx.ty(operand);
+        self.head(from);
+        self.head(to);
+
+        // First normalize `&[T]` / `&mut [T]` -> `ConstSlicePtr<T>` / `MutSlicePtr<T>` when casting to a wide ptr.
+        if let Some((access, elem)) = self.cx.as_slice(from)
+            && (self.cx.as_slice_ptr(to).is_some() || self.cx.as_str_ptr(to).is_some())
+        {
+            let (is_mut, ptr_name, helper) = match access {
+                Access::Unique => (true, "MutSlicePtr", "__mut_slice_ptr_from_mut"),
+                _ => (false, "ConstSlicePtr", "__slice_ptr_from_ref"),
+            };
+            let ptr_id = base::ItemId::root("core").child("ptr").child(ptr_name);
+            self.cx.items().find_known(ptr_id)?;
+            let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[elem]);
+            let as_ptr = self.call_core_ptr(span, helper, &[elem], operand, ptr_ty)?;
+            return self.cast_from_slice_ptr(span, as_ptr, is_mut, elem, to);
+        }
+
+        if let Some((from_mut, elem)) = self.cx.as_slice_ptr(from) {
+            return self.cast_from_slice_ptr(span, operand, from_mut, elem, to);
+        }
+
+        if self.lang_of(from) == Some(LangItem::RefStr)
+            && (self.cx.as_str_ptr(to).is_some() || self.cx.as_slice_ptr(to).is_some())
+        {
+            let ptr_id = base::ItemId::root("core").child("ptr").child("ConstStrPtr");
+            self.cx.items().find_known(ptr_id)?;
+            let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[]);
+            let as_ptr = self.call_core_ptr(span, "__str_ptr_from_ref", &[], operand, ptr_ty)?;
+            return self.cast_from_str_ptr(span, as_ptr, false, to);
+        }
+
+        if let Some(from_mut) = self.cx.as_str_ptr(from) {
+            return self.cast_from_str_ptr(span, operand, from_mut, to);
+        }
+
+        if let Some((lang, object)) = self.cx.as_wide(from)
+            && matches!(lang, LangItem::RefDyn | LangItem::MutDyn)
+            && self.cx.as_dyn_ptr(to).is_some()
+        {
+            let (is_mut, ptr_name, helper) = if lang == LangItem::MutDyn {
+                (true, "MutDynPtr", "__mut_dyn_ptr_from_mut")
+            } else {
+                (false, "ConstDynPtr", "__dyn_ptr_from_ref")
+            };
+            let ptr_id = base::ItemId::root("core").child("ptr").child(ptr_name);
+            self.cx.items().find_known(ptr_id)?;
+            let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[object]);
+            let as_ptr = self.call_core_ptr(span, helper, &[object], operand, ptr_ty)?;
+            return self.cast_from_dyn_ptr(span, as_ptr, is_mut, object, to);
+        }
+
+        if let Some((from_mut, object)) = self.cx.as_dyn_ptr(from) {
+            return self.cast_from_dyn_ptr(span, operand, from_mut, object, to);
+        }
+
+        None
+    }
+
+    fn cast_from_slice_ptr(
+        &mut self,
+        span: Span,
+        operand: Expr,
+        from_mut: bool,
+        elem: Ty,
+        to: Ty,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx elem × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if let Some((to_mut, target)) = self.cx.as_slice_ptr(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__slice_ptr_cast",
+                (false, true) => "__slice_ptr_cast_mut",
+                (true, false) => "__mut_slice_ptr_cast_const",
+                (true, true) => "__mut_slice_ptr_cast",
+            };
+            return self.call_core_ptr(span, helper, &[elem, target], operand, to);
+        }
+        if let Some(to_mut) = self.cx.as_str_ptr(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__slice_ptr_cast_str",
+                (false, true) => "__slice_ptr_cast_str_mut",
+                (true, false) => "__mut_slice_ptr_cast_str",
+                (true, true) => "__mut_slice_ptr_cast_str_mut",
+            };
+            return self.call_core_ptr(span, helper, &[elem], operand, to);
+        }
+        if let Some((to_mut, target)) = self.cx.as_pointer(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__slice_ptr_as_thin",
+                (false, true) => "__slice_ptr_as_thin_mut",
+                (true, false) => "__mut_slice_ptr_as_thin",
+                (true, true) => "__mut_slice_ptr_as_thin_mut",
+            };
+            return self.call_core_ptr(span, helper, &[elem, target], operand, to);
+        }
+        None
+    }
+
+    fn cast_from_str_ptr(
+        &mut self,
+        span: Span,
+        operand: Expr,
+        from_mut: bool,
+        to: Ty,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if let Some(to_mut) = self.cx.as_str_ptr(to) {
+            return match (from_mut, to_mut) {
+                (false, false) | (true, true) => Some(operand),
+                (false, true) => self.call_core_ptr(span, "__str_ptr_cast_mut", &[], operand, to),
+                (true, false) => self.call_core_ptr(span, "__str_ptr_from_mut_ptr", &[], operand, to),
+            };
+        }
+        if let Some((to_mut, target)) = self.cx.as_slice_ptr(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__str_ptr_cast_slice",
+                (false, true) => "__str_ptr_cast_slice_mut",
+                (true, false) => "__mut_str_ptr_cast_slice",
+                (true, true) => "__mut_str_ptr_cast_slice_mut",
+            };
+            return self.call_core_ptr(span, helper, &[target], operand, to);
+        }
+        if let Some((to_mut, target)) = self.cx.as_pointer(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__str_ptr_as_thin",
+                (false, true) => "__str_ptr_as_thin_mut",
+                (true, false) => "__mut_str_ptr_as_thin",
+                (true, true) => "__mut_str_ptr_as_thin_mut",
+            };
+            return self.call_core_ptr(span, helper, &[target], operand, to);
+        }
+        None
+    }
+
+    fn cast_from_dyn_ptr(
+        &mut self,
+        span: Span,
+        operand: Expr,
+        from_mut: bool,
+        object: Ty,
+        to: Ty,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx object × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if let Some((to_mut, target)) = self.cx.as_dyn_ptr(to) {
+            self.expect(span, object, target);
+            return match (from_mut, to_mut) {
+                (false, false) | (true, true) => Some(operand),
+                (false, true) => self.call_core_ptr(span, "__dyn_ptr_cast_mut", &[target], operand, to),
+                (true, false) => self.call_core_ptr(span, "__dyn_ptr_from_mut_ptr", &[target], operand, to),
+            };
+        }
+        if let Some((to_mut, target)) = self.cx.as_pointer(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__dyn_ptr_as_thin",
+                (false, true) => "__dyn_ptr_as_thin_mut",
+                (true, false) => "__mut_dyn_ptr_as_thin",
+                (true, true) => "__mut_dyn_ptr_as_thin_mut",
+            };
+            return self.call_core_ptr(span, helper, &[object, target], operand, to);
+        }
+        None
     }
 
     /// A reference to an array is cast to a pointer to its element through a pointer to the array.

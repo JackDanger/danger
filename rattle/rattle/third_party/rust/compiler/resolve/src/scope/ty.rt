@@ -10,6 +10,7 @@ ghost { from Rattle.types.specs.Closure.Closed use KnowsNode };
 ghost { from Rattle.types.specs.Known use AddsNothing };
 ghost { from Rattle.types.specs.Ranges use HasAll };
 ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk };
 
 use super::lifetime::{ArrowOf, FnModifiers};
@@ -37,6 +38,8 @@ enum Referent {
     Dyn,
     /// A type that ends in a `dyn`, with its reference's form.
     Tailed(ItemId),
+    RawSlice { is_mutable: bool },
+    RawDyn { is_mutable: bool },
 }
 
 /// A reference to something with no size, less its element or `dyn`. It becomes a struct.
@@ -135,7 +138,7 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// What an alias stands for, which may be a `dyn`. That is `'static` unless it says otherwise.
+    /// What an alias stands for, which may be a `dyn` or a slice `[T]`.
     pub(crate) fn aliased(&mut self, types: &mut Inference, written: Type<'a>) -> Outcome<Ty>
         requires { IsReady self.old types.old }
         ensures keeps { Continues self.old self.new types.old types.new }
@@ -146,6 +149,18 @@ impl<'a> Scope<'a> {
         }
         if self.dyn_alias(written).is_some() {
             return self.resolve(types, Task::Tailed(written));
+        }
+        if self.settings().unsized_syntax {
+            if let TypeKind::Slice(element) = written.kind() {
+                let marker = super::path::forms::slice_marker_id();
+                if self.items().find_known(marker).is_some() {
+                    let elem = self.declared_type(types, element)?;
+                    return Ok(types.make(Head::Named(marker), &[], &[elem]));
+                }
+            }
+            if self.slice_alias(written).is_some() {
+                return self.resolve(types, Task::Tailed(written));
+            }
         }
         self.declared_type(types, written)
     }
@@ -180,10 +195,57 @@ impl<'a> Scope<'a> {
                     None => call(Task::Type(target), Frame::SharedPin(lifetime, span)),
                 }
             }
-            TypeKind::Pointer { is_mutable, target } => call(
-                Task::Type(target),
-                Frame::Pointer { is_mutable },
-            ),
+            TypeKind::Pointer { is_mutable, target } => {
+                if self.settings().unsized_syntax {
+                    if let TypeKind::Slice(element) = target.kind() {
+                        let ptr = Unsized {
+                            lifetime: Lifetime::Static,
+                            access: Access::Shared,
+                            referent: Referent::RawSlice { is_mutable },
+                            target: target.span(),
+                        };
+                        return call(Task::Type(element), Frame::Unsized(ptr));
+                    }
+                    if self.is_str(target) {
+                        let name = if is_mutable { "MutStrPtr" } else { "ConstStrPtr" };
+                        let id = ItemId::root("core").child("ptr").child(name);
+                        if self.items().find_known(id).is_some() {
+                            return done(types.make(Head::Named(id), &[], &[]));
+                        }
+                    }
+                    if let TypeKind::Dyn(bounds) = target.kind() {
+                        let ptr = Unsized {
+                            lifetime: Lifetime::Static,
+                            access: Access::Shared,
+                            referent: Referent::RawDyn { is_mutable },
+                            target: target.span(),
+                        };
+                        return call(
+                            Task::Dyn(bounds, self.owned_dyn_lifetime()),
+                            Frame::Unsized(ptr),
+                        );
+                    }
+                    if self.dyn_alias(target).is_some() {
+                        let ptr = Unsized {
+                            lifetime: Lifetime::Static,
+                            access: Access::Shared,
+                            referent: Referent::RawDyn { is_mutable },
+                            target: target.span(),
+                        };
+                        return call(Task::Tailed(target), Frame::Unsized(ptr));
+                    }
+                    if self.slice_alias(target).is_some() {
+                        let ptr = Unsized {
+                            lifetime: Lifetime::Static,
+                            access: Access::Shared,
+                            referent: Referent::RawSlice { is_mutable },
+                            target: target.span(),
+                        };
+                        return call(Task::Tailed(target), Frame::Unsized(ptr));
+                    }
+                }
+                call(Task::Type(target), Frame::Pointer { is_mutable })
+            }
             TypeKind::Array { element, length } => call(Task::Type(element), Frame::Array(length)),
             TypeKind::Tuple(fields) => next_field(types, fields, SmallVec::new()),
             TypeKind::Fn {
@@ -445,6 +507,12 @@ impl<'a> Scope<'a> {
         {
             return done(types.make(Head::Named(id), &[lifetime], &[]));
         }
+        if access == Access::Unique && self.is_str(target) && self.settings().unsized_syntax {
+            let id = ItemId::root("core").child("str").child("MutStr");
+            if self.items().find_known(id).is_some() {
+                return done(types.make(Head::Named(id), &[lifetime], &[]));
+            }
+        }
 
         if let Some(own) = self.reference_to_own(types, lifetime, access, target)? {
             return done(own);
@@ -487,6 +555,13 @@ impl<'a> Scope<'a> {
                     target.span(),
                     self.reference_form(types, name, lifetime),
                 )?),
+                Some(name) if access == Access::Unique && self.settings().unsized_syntax => {
+                    if let Some(mut_ty) = self.mut_reference_form(types, name, lifetime) {
+                        done(mut_ty)
+                    } else {
+                        Err((target.span(), Error::Unsized))
+                    }
+                }
                 _ => match self.tailed_referent(lifetime, access, target) {
                     Some((bounds, reference)) => call(
                         Task::Dyn(bounds, self.owned_dyn_lifetime()),
@@ -501,10 +576,42 @@ impl<'a> Scope<'a> {
                         };
                         call(Task::Tailed(target), Frame::Unsized(reference))
                     }
+                    None if self.slice_alias(target).is_some() => {
+                        let reference = Unsized {
+                            lifetime,
+                            access,
+                            referent: Referent::Slice,
+                            target: target.span(),
+                        };
+                        call(Task::Tailed(target), Frame::Unsized(reference))
+                    }
                     None => call(task, Frame::Reference(lifetime, access)),
                 },
             },
         }
+    }
+
+    fn mut_reference_form(
+        &self,
+        types: &mut Inference,
+        name: ItemId,
+        lifetime: Lifetime,
+    ) -> Option<Ty>
+        requires { IsReady self.now types.old }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfSome result (Has types.new.table) }
+    {
+        let mut_id = if name == ItemId::root("std").child("path").child("Path") {
+            ItemId::root("std").child("path").child("MutPath")
+        } else if name == ItemId::root("std").child("ffi").child("os_string").child("OsStr") {
+            ItemId::root("std").child("ffi").child("os_string").child("MutOsStr")
+        } else if name == ItemId::root("std").child("ffi").child("c_string").child("CStr") {
+            ItemId::root("std").child("ffi").child("c_string").child("MutCStr")
+        } else {
+            return None;
+        };
+        self.items().find_known(mut_id)?;
+        Some(types.make(Head::Named(mut_id), &[lifetime], &[]))
     }
 
     /// If the target ends in a `dyn`, this gives that `dyn`'s bounds.
@@ -581,6 +688,14 @@ impl<'a> Scope<'a> {
         ensures keeps { Adds (items_of self.now) types.old types.new }
         ensures has { IfOk result (Has types.new.table) }
     {
+        let argument = if matches!(reference.referent, Referent::Slice | Referent::RawSlice { .. })
+            && types.head(argument) == Head::Named(super::path::forms::slice_marker_id())
+            && !types.children(argument).is_empty()
+        {
+            types.child(argument, 0)
+        } else {
+            argument
+        };
         let lang = match (reference.access, reference.referent) {
             (Access::Shared, Referent::Slice) => LangItem::RefSlice,
             (Access::Unique, Referent::Slice) => LangItem::MutSlice,
@@ -590,6 +705,22 @@ impl<'a> Scope<'a> {
             (Access::Shared, Referent::Tailed(form)) => {
                 let ty = self.tail_reference(types, form, reference.lifetime, argument);
                 return at(reference.target, ty);
+            }
+            (_, Referent::RawSlice { is_mutable }) => {
+                let name = if is_mutable { "MutSlicePtr" } else { "ConstSlicePtr" };
+                let id = ItemId::root("core").child("ptr").child(name);
+                if self.items().find_known(id).is_none() {
+                    return Err((reference.target, Error::Unsized));
+                }
+                return Ok(types.make(Head::Named(id), &[], &[argument]));
+            }
+            (_, Referent::RawDyn { is_mutable }) => {
+                let name = if is_mutable { "MutDynPtr" } else { "ConstDynPtr" };
+                let id = ItemId::root("core").child("ptr").child(name);
+                if self.items().find_known(id).is_none() {
+                    return Err((reference.target, Error::Unsized));
+                }
+                return Ok(types.make(Head::Named(id), &[], &[argument]));
             }
             _ => return Err((reference.target, Error::Unsized)),
         };

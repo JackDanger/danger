@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Which form of a type or a trait a path means. `resolver/forms.rt` says what a form is.
 
@@ -23,7 +24,7 @@ use crate::terms::Arguments;
 use base::ItemId;
 use syntax::{Bound, GenericArgument, List, Path, Segment, SegmentArguments, Type, TypeKind};
 use types::proved::Inference;
-use types::{Head, Item, ItemKind, Lifetime, Scalar, Sort, Ty};
+use types::{Head, Item, ItemKind, LangItem, Lifetime, Scalar, Sort, Ty};
 
 /// A written type that ends in a `dyn`, such as `Mutex<dyn Trait>`.
 #[derive(Clone, Copy)]
@@ -92,6 +93,9 @@ impl<'a> Scope<'a> {
         if self.dyn_alias(written).is_some() {
             return Shape::Dyn;
         }
+        if self.slice_alias(written).is_some() {
+            return Shape::Slice;
+        }
         match self.unsized_name(written) {
             Some(name) => Shape::Named(name),
             None => Shape::Sized,
@@ -129,6 +133,27 @@ impl<'a> Scope<'a> {
         let item = self.item(id).ok()?;
         match item.kind() {
             ItemKind::Alias(ty) if is_dyn(item, *ty) => Some((item, *ty, last_segment(path))),
+            _ => None,
+        }
+    }
+
+    /// The alias and its type, if this names an alias of a slice `[T]`.
+    pub(crate) fn slice_alias(&mut self, written: Type<'a>) -> Option<(&'a Item, Ty, Segment<'a>)>
+        ensures keeps { Stays self.old self.new }
+        ensures has {
+            IfSome result λ it.
+              IsOneOf (items_of self.old) it.0.now × (it.0.now.kind ≡ ItemKind.Alias it.1)
+        }
+    {
+        let TypeKind::Path(path) = written.kind() else {
+            return None;
+        };
+        let id = self.item_named(path)?;
+        let item = self.item(id).ok()?;
+        match item.kind() {
+            ItemKind::Alias(ty) if is_slice_alias(item, *ty) => {
+                Some((item, *ty, last_segment(path)))
+            }
             _ => None,
         }
     }
@@ -214,9 +239,14 @@ impl<'a> Scope<'a> {
     pub(crate) fn origin_with(&self, form: ItemId, member: &str) -> Option<ItemId> {
         let origin = self.definitions().forms.origin_of(form);
         if origin != form && self.definitions().member(origin, member).is_some() {
-            Some(origin)
-        } else {
-            None
+            return Some(origin);
+        }
+        match self.items().find(form).and_then(|it| it.lang()) {
+            Some(LangItem::DerefStr | LangItem::DerefSlice | LangItem::DerefUnsized)
+                if member == "deref" => self.items().lang(LangItem::Deref),
+            Some(LangItem::DerefSliceMut | LangItem::DerefUnsizedMut)
+                if member == "deref_mut" => self.items().lang(LangItem::DerefMut),
+            _ => None,
         }
     }
 
@@ -324,6 +354,18 @@ pub(crate) fn is_dyn(alias: &Item, ty: Ty) -> bool
     requires { alias.now.kind ≡ ItemKind.Alias ty }
 {
     alias.own_table().head_at(ty) == Head::Dyn
+}
+
+/// Marker type `core::slice::__UnsizedSlice<T>` representing an unsized `[T]` alias.
+pub(crate) fn slice_marker_id() -> ItemId {
+    ItemId::root("core").child("slice").child("__UnsizedSlice")
+}
+
+/// Whether an alias's type is an unsized slice `[T]`.
+pub(crate) fn is_slice_alias(alias: &Item, ty: Ty) -> bool
+    requires { alias.now.kind ≡ ItemKind.Alias ty }
+{
+    alias.own_table().head_at(ty) == Head::Named(slice_marker_id())
 }
 
 fn takes(item: &Item, lifetimes: usize, count: usize) -> bool

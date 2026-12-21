@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! The dialect's impls that are for, or dereference to, something with no size.
 
@@ -12,7 +13,7 @@ ghost { from RattleLemmas.Results use IfOk };
 
 use super::families::check_plain_type;
 use super::impls::associated::with_binding;
-use crate::error::Outcome;
+use crate::error::{Outcome, at};
 use crate::resolver::Shape;
 use crate::scope::sizes::{first_child, named_sized};
 use crate::scope::{Elision, Scope, access_of, is_self};
@@ -22,18 +23,17 @@ use base::{ItemId, Span};
 use syntax::{GenericArgument, ItemKind as Written, Polarity, Predicate, Type};
 use traits::may_match;
 use types::proved::Inference;
-use types::{Access, Head, Item, ItemKind, Items, LangItem, Owner, Parameter, Receiver, Ty};
+use types::{Access, Head, Item, ItemKind, Items, LangItem, Lifetime, Owner, Parameter, Receiver, Ty};
 use walk::Preorder;
 
 /// Nothing holds such an impl's associated types. And it goes with its trait, so that every crate that
 /// could call it has it.
 pub(super) fn check_unsized_impl(
-    definitions: &Definitions,
+    _definitions: &Definitions,
     written: syntax::Impl<'_>,
-    trait_id: ItemId,
+    _trait_id: ItemId,
 ) -> Outcome<()> {
-    if definitions.is_local(trait_id)
-        && written.polarity() == Polarity::Positive
+    if written.polarity() == Polarity::Positive
         && written.name().is_none()
         && !has_other_members(written)
     {
@@ -182,11 +182,55 @@ pub(super) fn unsized_deref<'a>(
 
     if lang == Some(LangItem::Deref)
         && let Some(target) = only_target(written)
-        && scope.is_text_or_slice(target)
     {
-        return Ok(Some(deref_to(scope, types, self_ty, target)?));
+        if scope.is_text_or_slice(target) {
+            return Ok(Some(deref_to(scope, types, self_ty, target)?));
+        }
+        if scope.settings().unsized_syntax
+            && (scope.unsized_name(target).is_some() || scope.bare_dyn(target).is_some())
+        {
+            return Ok(Some(deref_unsized_to(scope, types, self_ty, target)?));
+        }
     }
     Ok(None)
+}
+
+fn deref_unsized_to<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    self_ty: Ty,
+    target: Type<'a>,
+) -> Outcome<TraitBound>
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table self_ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (IsBound (items_of scope.old) types.new.table) }
+{
+    let span = target.span();
+    let lifetime = scope.add_lifetime("__deref");
+    let ref_ty = if let Some(name) = scope.unsized_name(target) {
+        at(span, scope.reference_form(types, name, lifetime))?
+    } else if let Some(bounds) = scope.bare_dyn(target) {
+        scope.set_elision(Elision::Forbidden);
+        scope.shared_dyn_at(types, span, lifetime, bounds)?
+    } else {
+        return Err((span, Error::Unsized));
+    };
+
+    let Some(trait_id) = scope.lang_trait(LangItem::DerefUnsized) else {
+        return Err((span, Error::MissingLangItem(LangItem::DerefUnsized)));
+    };
+    let head = Head::Bound {
+        trait_id,
+        binds: 0,
+        has_self: true,
+    };
+    let ty = types.make(scope.items().counted(types, head, 1), &[lifetime], &[self_ty]);
+    let bound = TraitBound { trait_id, ty };
+    let Some(part) = scope.definitions().part_named(bound.trait_id, "Ref") else {
+        return Err((span, Error::UnknownMember));
+    };
+    Ok(bound.like(with_binding(types, bound.ty, part, ref_ty)))
 }
 
 fn deref_to<'a>(

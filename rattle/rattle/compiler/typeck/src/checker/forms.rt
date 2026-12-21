@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Paths that don't say which form they mean.
 //!
@@ -21,7 +22,7 @@ use base::{ItemId, SmallVec, Span};
 use resolve::Value;
 use syntax::Path;
 use traits::Implements;
-use types::{Head, ItemKind, Owner, Ty, UnknownKind};
+use types::{Head, ItemKind, LangItem, Owner, Ty, UnknownKind};
 
 /// What a path's function would take and give in one form. Making it adds no goal.
 #[derive(Clone, Copy)]
@@ -142,9 +143,20 @@ impl<'src> Checker<'src> {
 
     /// For a path that isn't called.
     #[inline(never)]
-    pub(super) fn value_in_any_form(&mut self, path: Path<'src>, origin: ItemId) -> Option<Value>
+    pub(super) fn value_in_any_form(
+        &mut self,
+        path: Path<'src>,
+        origin: ItemId,
+        expected: Option<Ty>,
+    ) -> Option<Value>
+        requires { HasAnyTy self.old.cx expected }
         ensures { Grows self.old.cx self.new.cx × IfSome result (HasValue self.new.cx) }
     {
+        if self.cx.is_trait(origin)
+            && let Some(form) = self.trait_form_for_value(path, origin, expected)
+        {
+            return self.chosen_value(path, origin, Choice::Item(form));
+        }
         let choice = match self.sketch(path, origin) {
             Ok(Some(it))
                 if it.bound.is_some() && (self.cx.is_trait(origin) || !self.is_assumed(it)) =>
@@ -152,6 +164,119 @@ impl<'src> Checker<'src> {
             _ => Choice::Item(origin),
         };
         self.chosen_value(path, origin, choice)
+    }
+
+    fn trait_form_for_value(
+        &mut self,
+        path: Path<'src>,
+        origin: ItemId,
+        expected: Option<Ty>,
+    ) -> Option<ItemId>
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        self.solve();
+        let expectation = self.expectation(expected)?;
+        let &first_param = self.cx.children(expectation.parameters).first()?;
+        let self_ty = match self.cx.as_reference(first_param) {
+            Some((_, pointee)) => pointee,
+            None => first_param,
+        };
+        if matches!(self.head(self_ty), Head::Unknown(_)) {
+            return None;
+        }
+        let wanted_result = expectation
+            .result
+            .filter(|&ty| !matches!(self.head(ty), Head::Unknown(_)));
+        let origin_holds = !matches!(self.cx.probe(origin, self_ty), Implements::No);
+        let forms = self.cx.scope().forms_of(origin);
+        let mut matched: Option<ItemId> = None;
+        for &form in forms.as_slice() {
+            if !self.cx.is_trait(form) || matches!(self.cx.probe(form, self_ty), Implements::No) {
+                continue;
+            }
+            if let Some(wanted) = wanted_result {
+                let Ok(Some(sketch)) = self.sketch(path, form) else {
+                    continue;
+                };
+                if self.cx.head(sketch.result) != self.cx.head(wanted) {
+                    continue;
+                }
+            } else if origin_holds {
+                return None;
+            }
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(form);
+        }
+        matched
+    }
+
+    /// For `core::ops::Deref::deref` / `DerefMut::deref_mut` passed as a function value (e.g. `.map(Deref::deref)`),
+    /// dispatches to `DerefUnsized` / `DerefStr` / `DerefSlice` when `Self` implements one of those instead of `Deref`.
+    pub(super) fn deref_form_for_value(
+        &mut self,
+        path: Path<'src>,
+        expected: Option<Ty>,
+    ) -> Option<Value>
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasValue self.new.cx) }
+    {
+        let segments = path.segments();
+        if expected.is_none() || segments.len() < 2 {
+            return None;
+        }
+        let last = segments.element(segments.len() - 1).name().as_str();
+        let (origin_lang, candidates): (LangItem, &[LangItem]) = match last {
+            "deref" => (
+                LangItem::Deref,
+                &[LangItem::DerefUnsized, LangItem::DerefStr, LangItem::DerefSlice],
+            ),
+            "deref_mut" => (
+                LangItem::DerefMut,
+                &[LangItem::DerefUnsizedMut, LangItem::DerefSliceMut],
+            ),
+            _ => return None,
+        };
+        let origin_id = self.cx.lang(origin_lang)?;
+        // Confirm the path actually names `Deref::deref` (or `DerefMut::deref_mut`).
+        match self.cx.resolve_value(path) {
+            Ok(Value::Item(id, _))
+                if matches!(
+                    self.cx.item(id).kind(),
+                    ItemKind::Function(sig) if sig.owner().enclosing_trait() == Some(origin_id)
+                ) =>
+            {
+                self.cx.drop_new_goals();
+            }
+            _ => {
+                self.cx.drop_new_goals();
+                return None;
+            }
+        }
+        self.solve();
+        let expectation = self.expectation(expected)?;
+        let &first_param = self.cx.children(expectation.parameters).first()?;
+        let self_ty = match self.cx.as_reference(first_param) {
+            Some((_, pointee)) => pointee,
+            None => first_param,
+        };
+        if matches!(self.head(self_ty), Head::Unknown(_)) {
+            return None;
+        }
+        if !matches!(self.cx.probe(origin_id, self_ty), Implements::No) {
+            return None;
+        }
+        for &lang in candidates {
+            let Some(form) = self.cx.lang(lang) else {
+                continue;
+            };
+            if !matches!(self.cx.probe(form, self_ty), Implements::No) {
+                return self.resolve_path(path, false, Some(form));
+            }
+        }
+        None
     }
 
     /// The first argument decides if it stands for `self`. Otherwise the expected type does.
@@ -352,7 +477,10 @@ impl<'src> Checker<'src> {
                 }
             }
             Head::Bound { trait_id, .. } => {
-                if self.may_implement_form(self_ty, trait_id) {
+                if self.may_implement_form(self_ty, trait_id)
+                    && !self.cx.is_lang(trait_id, LangItem::LoosePartialEq)
+                    && !self.cx.is_lang(trait_id, LangItem::LoosePartialOrd)
+                {
                     self.report(span, Error::AnnotationNeeded);
                 }
             }

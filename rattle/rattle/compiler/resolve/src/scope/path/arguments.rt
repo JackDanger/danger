@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! The generic arguments that a segment writes or leaves out.
 
@@ -17,7 +18,7 @@ use crate::error::{Outcome, at};
 use crate::resolver::Shape;
 use crate::scope::bound::OpenBound;
 use crate::scope::named_impl::{Reading, add_name, holds_witness};
-use crate::scope::path::forms::{element_of, push_tail};
+use crate::scope::path::forms::{element_of, push_tail, slice_marker_id};
 use crate::scope::path::{Leading, Omitted, check_size, refuse_names};
 use crate::scope::written::{Frame, Next, Task, call, done};
 use crate::scope::{ImplName, NamedArgument, Scope, is_self};
@@ -26,7 +27,7 @@ use crate::{Error, Feature};
 use base::{SmallVec, checked};
 use syntax::{GenericArgument, Segment, SegmentArguments, Type, TypeKind};
 use types::proved::Inference;
-use types::{Item, ItemKind, Lifetime, Parameter, Ty, UnknownKind};
+use types::{Head, Item, ItemKind, Lifetime, Parameter, Ty, UnknownKind};
 
 /// What a segment's arguments are for.
 #[derive(Clone, Copy)]
@@ -282,7 +283,20 @@ impl<'a> Scope<'a> {
         let levels = self.set_levels(types, item, segment, arguments)?;
         let mut terms = Terms::new(item, segment, levels, omitted, shape);
         while let Some(written) = self.push_until_type(types, item, &mut terms, arguments)? {
-            let found = self.type_or_name(types, written)?;
+            let found = if terms.shape == Some(Shape::Slice) && self.slice_alias(written).is_some()
+            {
+                let expanded = self.resolve(types, Task::Tailed(written))?;
+                let elem = if types.head(expanded) == Head::Named(slice_marker_id())
+                    && !types.children(expanded).is_empty()
+                {
+                    types.child(expanded, 0)
+                } else {
+                    expanded
+                };
+                (elem, None)
+            } else {
+                self.type_or_name(types, written)?
+            };
             terms.push_type(item, written, found, arguments);
         }
         Ok(terms.named)
@@ -395,9 +409,9 @@ impl<'a> Scope<'a> {
         self.look_up(types, written)
     }
 
-    /// For the argument that picked a form, if it is or ends in a `dyn`.
+    /// For the argument that picked a form, if it is or ends in a `dyn` or a slice alias.
     #[inline]
-    fn unsized_task(&self, applied: &Applied<'a>, written: Type<'a>) -> Option<Task<'a>>
+    fn unsized_task(&mut self, applied: &Applied<'a>, written: Type<'a>) -> Option<Task<'a>>
         ensures { (items : _) (table : _) → IfSome result (IsTask items table) }
     {
         match (applied.terms.shape?, written.kind()) {
@@ -408,6 +422,9 @@ impl<'a> Scope<'a> {
             },
             (Shape::Dyn, _) if !is_self(written) => Some(Task::Tailed(written)),
             (Shape::Tail, _) => Some(Task::Tailed(written)),
+            (Shape::Slice, TypeKind::Path(_)) if self.slice_alias(written).is_some() => {
+                Some(Task::Tailed(written))
+            }
             _ => None,
         }
     }
@@ -430,6 +447,15 @@ impl<'a> Scope<'a> {
         if matches!(applied.terms.shape, Some(Shape::Tail)) {
             return self.push_tailed(types, applied, written, found);
         }
+
+        let found = if matches!(applied.terms.shape, Some(Shape::Slice))
+            && types.head(found) == Head::Named(slice_marker_id())
+            && !types.children(found).is_empty()
+        {
+            types.child(found, 0)
+        } else {
+            found
+        };
 
         let argument = self.with_name(types, written, reading, found)?;
         let item = applied.owner.item();

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Coercions and automatic dereferences.
 
@@ -206,16 +207,112 @@ impl Checker<'_> {
         )
     }
 
+    /// Calls a helper in `core::ptr` with one argument.
+    pub(super) fn call_core_ptr(
+        &mut self,
+        span: Span,
+        name: &str,
+        type_args: &[Ty],
+        arg: Expr,
+        result_ty: Ty,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx arg × HasTy self.old.cx result_ty }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let id = ItemId::root("core").child("ptr").child(name);
+        self.cx.items().find_known(id)?;
+        let callee = Callee::Item(id, self.cx.add_types(type_args));
+        let operands = self.cx.add_exprs(&[arg]);
+        Some(self.cx.add(ExprKind::Call(callee, operands), result_ty, span))
+    }
+
+    /// Coercions to wide raw pointers (`*const [T]`, `*mut [T]`, `*const str`, `*const/mut dyn D`).
+    fn widen_raw_pointer(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        if let Some((to_mut, target)) = self.cx.as_slice_ptr(to) {
+            if let Some((access, elem)) = self.cx.as_slice(from) {
+                if to_mut && access != Access::Unique {
+                    return None;
+                }
+                self.expect(span, elem, target);
+                let helper = match (to_mut, access) {
+                    (true, _) => "__mut_slice_ptr_from_mut",
+                    (false, Access::Unique) => "__slice_ptr_from_mut",
+                    (false, _) => "__slice_ptr_from_ref",
+                };
+                return self.call_core_ptr(span, helper, &[target], expr, to);
+            }
+            if !to_mut && let Some((true, elem)) = self.cx.as_slice_ptr(from) {
+                self.expect(span, elem, target);
+                return self.call_core_ptr(span, "__slice_ptr_from_mut_ptr", &[target], expr, to);
+            }
+            let slice_lang = if to_mut { LangItem::MutSlice } else { LangItem::RefSlice };
+            let slice_ty = self.wide_type(slice_lang, target)?;
+            let slice_access = if to_mut { Access::Unique } else { Access::Shared };
+            if let Some(widened) = self.widen_reference(expr, slice_access, slice_lang, slice_ty) {
+                let helper = if to_mut { "__mut_slice_ptr_from_mut" } else { "__slice_ptr_from_ref" };
+                return self.call_core_ptr(span, helper, &[target], widened, to);
+            }
+            return None;
+        }
+        if let Some(to_mut) = self.cx.as_str_ptr(to) {
+            if !to_mut && self.lang_of(from) == Some(LangItem::RefStr) {
+                return self.call_core_ptr(span, "__str_ptr_from_ref", &[], expr, to);
+            }
+            if self.cx.is_mut_str(from) {
+                let helper = if to_mut { "__mut_str_ptr_from_mut" } else { "__str_ptr_from_mut" };
+                return self.call_core_ptr(span, helper, &[], expr, to);
+            }
+            if !to_mut && self.cx.as_str_ptr(from) == Some(true) {
+                return self.call_core_ptr(span, "__str_ptr_from_mut_ptr", &[], expr, to);
+            }
+            return None;
+        }
+        if let Some((to_mut, target)) = self.cx.as_dyn_ptr(to) {
+            if let Some((LangItem::RefDyn, object)) = self.cx.as_wide(from)
+                && !to_mut
+            {
+                self.expect(span, object, target);
+                return self.call_core_ptr(span, "__dyn_ptr_from_ref", &[target], expr, to);
+            }
+            if let Some((LangItem::MutDyn, object)) = self.cx.as_wide(from) {
+                self.expect(span, object, target);
+                let helper = if to_mut { "__mut_dyn_ptr_from_mut" } else { "__dyn_ptr_from_mut" };
+                return self.call_core_ptr(span, helper, &[target], expr, to);
+            }
+            if !to_mut && let Some((true, object)) = self.cx.as_dyn_ptr(from) {
+                self.expect(span, object, target);
+                return self.call_core_ptr(span, "__dyn_ptr_from_mut_ptr", &[target], expr, to);
+            }
+            return None;
+        }
+        None
+    }
+
     /// The coercions to a slice or a `dyn` pointer, which are all library structs.
     fn widen(&mut self, expr: Expr, to: Ty) -> Option<Expr>
         requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
         ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
     {
+        if let Some(wide_ptr) = self.widen_raw_pointer(expr, to) {
+            return Some(wide_ptr);
+        }
         let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
         let Some(wanted) = self.lang_of(to) else {
             return self.widen_by_trait(expr, to);
         };
 
+        if self.cx.is_mut_str(from) && wanted == LangItem::RefStr {
+            let id = ItemId::root("core").child("str").child("__mut_str_as_ref");
+            if self.cx.items().find_known(id).is_some() {
+                let callee = Callee::Item(id, self.cx.add_types(&[]));
+                let operands = self.cx.add_exprs(&[expr]);
+                return Some(self.cx.add(ExprKind::Call(callee, operands), to, span));
+            }
+        }
         if let Some(narrower) = self.upcast(expr, to) {
             return Some(narrower);
         }
