@@ -1,16 +1,49 @@
 #!/usr/bin/env bash
 set -uo pipefail
-root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-quick=()
-[[ "${1:-}" == "--quick" ]] && quick=(--quick)
-failed=()
+root=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+quick=false
+parallel=false
+while (( $# )); do
+    case $1 in
+        --quick) quick=true ;;
+        --parallel) parallel=true ;;
+        -h|--help) echo "usage: scripts/verify.sh [--quick] [--parallel]"; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+check_example() {
+    local example=$1
+    # Positional arguments also work on Apple's Bash 3.2 with nounset.
+    shift
+    if $quick; then set -- --quick; fi
+    "$root/danger" test "$example" "$@" -- --max-states 200000000 \
+        2> >(grep -v '^danger: ' >&2)
+}
+
+# Give the largest state space its own worker. Only overlap one other
+# model at a time, and keep output from the two checkers separate.
+pid=
+if $parallel && [[ -f $root/examples/paxos.dg ]]; then
+    log=$(mktemp "${TMPDIR:-/tmp}/danger-paxos.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$log"' EXIT
+    check_example "$root/examples/paxos.dg" > "$log" 2>&1 &
+    pid=$!
+fi
+failed=
 for example in "$root"/examples/*.dg; do
-    if ! "$root/danger" test "$example" "${quick[@]}" -- --max-states 200000000 2> >(grep -v '^danger: ' >&2); then
-        failed+=("$(basename "$example")")
+    if [[ -n $pid && $example == "$root/examples/paxos.dg" ]]; then continue; fi
+    if ! check_example "$example"; then
+        failed+=" ${example##*/}"
     fi
 done
-if ((${#failed[@]} > 0)); then
-    echo "expectations failed in: ${failed[*]}"
+if [[ -n $pid ]]; then
+    if ! wait "$pid"; then failed+=" paxos.dg"; fi
+    cat "$log"
+fi
+if [[ -n $failed ]]; then
+    echo "expectations failed in:$failed"
     exit 1
 fi
 echo "All executed checks matched. Deferred and skipped expectations have no verdict."
