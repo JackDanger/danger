@@ -516,6 +516,22 @@ them into one workflow.
 2. Fairness transfer, against `machine/src/Fairness.antt`.
 3. The explorer's step function agrees with `Denotation.antt` on Danger's subset.
 
+#### Process termination and file mappings
+
+The [thread refinement proofs](../rattle/rattle/compiler/backend/refinement/threads/src/Proofs)
+separate a call to `exit_group` from termination by a signal. A single exit
+argument alone cannot identify the call. `Stubs.DoesRow` requires its name
+and `Steps.Services` carries that fact to `has_exited`. `Endless.Extend.shown_by`
+and [`shows_means`](../rattle/rattle/compiler/backend/refinement/behavior/src/Proofs/Behavior.antt)
+also cover a signal and a process that continues after the signal.
+
+For file mappings, `Endless.Growth.perform_grows` preserves the lower bound on
+the history length and `Steps.Mir.perform_keeps` checks the trace and sleepers.
+`Sharing.Halves.first_half` accounts for the access and writability checks
+before a remap. Check these AnTT modules from `rattle/rattle` with
+`bazel build //compiler:front_logic`. This target checks the model. It
+does not certify the native code of an application such as gzippy.
+
 ## What stays in the prototype repo
 
 [JackDanger/danger](https://github.com/JackDanger/danger) stays the reference:

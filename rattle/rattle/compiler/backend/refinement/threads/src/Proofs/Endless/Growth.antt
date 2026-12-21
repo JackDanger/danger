@@ -1,13 +1,14 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
 
 -- MIR's history never gets shorter.
 
-from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌≤◌
 from Prim.Native.String use String
 from RattleDenotation.Operations use
-    AtomicOp, Request, atomic, await_reply, fence, find_thread_local, on_world, plain, remap_pages,
-    wait, wake
+    AtomicOp, Request, advise_file, atomic, await_reply, fence, find_thread_local, map_file, on_world,
+    plain, remap_pages, wait, wake
 from RattleDenotation.Platform use Buffer, SystemCall
 from RattleFunction.Operations use at_builtin
 from RattleInstances.Machine use
@@ -27,15 +28,15 @@ from RattleMachine.History use
 from RattleMachine.Machine use State, halted, running, stopped
 from RattleMachine.Thread use Thread
 from RattleMachine.World use
-    RequestChoice, World, access_at, before_seq_cst, fill_buffers, may_write, needs_a_number,
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, is_file_advice, may_write, needs_a_number,
     perform, perform_atomic, perform_plain, plain_access, reads, send_buffers, skips_nothing_fenced,
     start_call, written
-from RattleMemory.Memory use MemoryChoice, ThreadId, load_bytes, store_bytes
+from RattleMemory.Memory use MemoryChoice, ThreadId, access, is_pages, load_bytes, store_bytes
 from RattleMemory.Proofs.Memory use IfDone
 from RattleMemory.Result use
     Result, assume, assumed, done, impossible, require, required, undefined, ◌>>=◌
 from RattleMemory.ThreadLocals use own_copy
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from native.List use drop, get_or, length, length-append, set
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌∷◌
@@ -191,12 +192,27 @@ mod _ (n : ℕ) (target : Target) (me : ThreadId) where
         λ after it. record { holds = it }
   perform_grows (remap_pages _ _ _) none _ long = record { holds = long }
   perform_grows (remap_pages pointer size new_size) (some address) world long =
-      chain _ (plain_grows (load pointer size 1) tt world long) λ loaded once.
-        chain _ (plain_grows (unmap_pages pointer size) tt loaded.1 once) λ freed twice.
-          chain _ (plain_grows (map_pages new_size) (some address) freed.1 twice) λ mapped thrice.
-            past (assumed mapped.0) _ λ moved.
-              chain _ (plain_grows (store moved new_size 1 loaded.0) tt mapped.1 thrice)
-                λ _ it. record { holds = it }
+      past (access world.memory pointer size) _ λ found.
+        past (require found.1.writable) _ λ _.
+          chain _ (plain_grows (load pointer size 1) tt world long) λ loaded once.
+            chain _ (plain_grows (unmap_pages pointer size) tt loaded.1 once) λ freed twice.
+              chain _ (plain_grows (map_pages new_size) (some address) freed.1 twice) λ mapped thrice.
+                past (assumed mapped.0) _ λ moved.
+                  chain _ (plain_grows (store moved new_size 1 loaded.0) tt mapped.1 thrice)
+                    λ _ it. record { holds = it }
+  perform_grows (map_file _ _ _) none world long = record { holds = long }
+  perform_grows (map_file _ offset size) (some (address, contents)) world long =
+      let bytes = map (λ n. byte n no_provenance) contents in
+      past (assume (ltb 0 size && eqb (offset % target.page_size) 0
+          && eqb (length bytes) size && all is_byte bytes)) _ λ _.
+        chain _ (plain_grows (map_pages size) (some address) world long) λ mapped still.
+          past (assumed mapped.0) _ λ pointer.
+            chain _ (plain_grows (store pointer size 1 (from_list bytes)) tt mapped.1 still)
+              λ _ it. record { holds = it }
+  perform_grows (advise_file pointer size advice) _ world long =
+      past (access world.memory pointer size) _ λ found.
+        past (require (is_file_advice advice && not found.1.writable && is_pages found.1.kind
+            && eqb (pointer.address % target.page_size) 0)) _ λ _. record { holds = long }
   perform_grows (find_thread_local id size align) address world long =
       past (own_copy target me id size align address world.memory) _ λ a. record { holds = long }
   perform_grows fence _ _ long = record { holds = long }

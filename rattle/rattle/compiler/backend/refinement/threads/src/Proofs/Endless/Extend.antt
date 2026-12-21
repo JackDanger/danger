@@ -6,11 +6,13 @@
 -- of whole runs also keeps to what it may show of a run that is cut short.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
 from RattleBehavior.Behavior use
     Behavior, HangingCalls, MayAsk, Shows, Snapshot, Status, at_most, has_aborted, has_exited,
-    has_returned, is_deadlocked, is_running, refusals_in, takes_at_most
+    has_returned, has_signalled, is_deadlocked, is_running, outlives_signal, refusals_in, takes_at_most
 from RattleBehavior.Budget use RuntimeConfig, Usage, usage_after
 from RattleDenotation.Platform use Event, SystemRequest, requested
+from RattleGuarantees.Calls use is_named
 from RattleInstances.Behavior use Explains, Explanation, IsSafe, Source, StartsIn
 from RattleInstances.Budget use usage
 from RattleInstances.Fairness use IsFair, Run, mover
@@ -26,11 +28,13 @@ from RattleMemory.Memory use ThreadId
 from RattleThreads.Proofs.Endless.Turns use IsTurn, turn
 from RattleThreads.Proofs.Forward use IsAlike
 from native.List use length
-from std.Bool use Bool, false, false≢true, true
+from std.Bool use Bool, false, false≢true, true, ◌||◌
 from std.HLevel use ⊥_prop
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ◌⊎◌
 from std.Path use ap, refl, subst, transport, ◌∙◌, ◌≡◌
+
+from text.TextEquality use path_by_compare
 
 -- ## Whose turn it is
 
@@ -153,7 +157,8 @@ mod _ {program : Program} where
 -- ## What each state shows
 
 abbrev is_exit : Event → Bool
-is_exit (requested _ record { arguments = [ _ ]; .. }) = true
+is_exit (requested _ record { name = name; arguments = [ _ ]; .. }) =
+    is_named name "exit_group" || is_named name "end_by_signal"
 is_exit _ = false
 
 abbrev ends_in_exit : List Event → Bool
@@ -177,26 +182,46 @@ shown_can_show : {state : State} {status : Status} {shown : List Event}
     → can_show state ≡ true
 shown_can_show (is_deadlocked {state = running _ _} _) = refl
 shown_can_show (is_deadlocked {state = halted _ _} never) = absurd never
-shown_can_show (has_exited trace id last same _) = by_last (requested id last) trace ∙ λ i.
-    is_exit (requested id (record last { arguments = same i }))
+shown_can_show (has_exited trace id last same named) = by_last (requested id last) trace ∙ λ i.
+    is_exit (requested id (record last { arguments = same i; name = named i }))
+shown_can_show (has_signalled trace id last same named) = by_last (requested id last) trace ∙ λ i.
+    is_exit (requested id (record last { arguments = same i; name = named i }))
+shown_can_show (outlives_signal trace id last same named) = by_last (requested id last) trace ∙ λ i.
+    is_exit (requested id (record last { arguments = same i; name = named i }))
 shown_can_show _ = refl
 
 abbrev Shown : State → Type 0
 Shown state = (status : Status) × (shown : List Event) × Shows state status shown
 
+abbrev Terminal : String → Type 0
+Terminal name = (name ≡ "exit_group") ⊎ (name ≡ "end_by_signal")
+
+either_true : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either_true true _ _ = inl refl
+either_true false _ evidence = inr evidence
+
+terminal : (name : String)
+    → (is_named name "exit_group" || is_named name "end_by_signal") ≡ true → Terminal name
+terminal name evidence =
+    elim (either_true (is_named name "exit_group") (is_named name "end_by_signal") evidence) [
+      | inl first ↦ inl (path_by_compare name "exit_group" (grind_qf only first))
+      | inr second ↦ inr (path_by_compare name "end_by_signal" (grind_qf only second))
+    ]
+
 data IsExit : List Event → Type 0 where
   exit : (trace : List Event) (id : ThreadId) (last : SystemRequest) (code : ℕ)
       → last.arguments ≡ [ code ]
+      → Terminal last.name
       → IsExit (trace ++ [ requested id last ])
 
 find_exit : (trace : List Event) → ends_in_exit trace ≡ true → IsExit trace
 find_exit [] never = absurd (false≢true never)
-find_exit [ requested id record { name = name; arguments = [ code ]; sent = sent } ] _ =
-    exit [] id (record { name = name; arguments = [ code ]; sent = sent }) code refl
+find_exit [ requested id record { name = name; arguments = [ code ]; sent = sent } ] evidence =
+    exit [] id (record { name = name; arguments = [ code ]; sent = sent }) code refl (terminal name evidence)
 find_exit [ _ ] never = absurd (false≢true never)
 find_exit (first ∷ second ∷ rest) holds =
     elim (find_exit (second ∷ rest) holds) as (λ trace _. IsExit (first ∷ trace)) [
-      | exit trace id last code same ↦ exit (first ∷ trace) id last code same
+      | exit trace id last code same named ↦ exit (first ∷ trace) id last code same named
     ]
 
 shown_by : (state : State) → can_show state ≡ true → Shown state
@@ -205,7 +230,8 @@ shown_by (halted (aborted _) _) _ = (_, _, has_aborted)
 shown_by (halted (returned (int u8 (pos _))) _) _ = (_, _, has_returned)
 shown_by (halted stopped trace) holds =
     elim (find_exit trace holds) as (λ it _. Shown (halted stopped it)) [
-      | exit before id last _ same ↦ (_, _, has_exited before id last same ?is_exit_group)
+      | exit before id last _ same (inl named) ↦ (_, _, has_exited before id last same named)
+      | exit before id last _ same (inr named) ↦ (_, _, has_signalled before id last same named)
     ]
 shown_by _ never = absurd (false≢true never)
 
