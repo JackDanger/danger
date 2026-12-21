@@ -98,13 +98,85 @@ fn parse(ts: &[Token], names: &[&str], program: &Program) -> Option<Expr> {
     }
 }
 
-pub fn specialize(program: &Program, proc: &Proc) -> Option<String> {
+pub(crate) struct Kernel<'a> {
+    pub name: &'a str,
+    pub input: &'a str,
+    pub acc: &'a str,
+    pub index: &'a str,
+    pub count: u64,
+    pub initial: &'a [Token],
+    pub update: &'a [Token],
+    pub result: &'a [Token],
+    init: Expr,
+    step: Expr,
+    finish: Expr,
+}
+
+pub(crate) fn kernel(program: &Program) -> Option<Kernel<'_>> {
     let [item] = program.rust_items.as_slice() else {
         return None;
     };
     if !item.attrs.is_empty() || program.procs.len() != 1 || item.body.len() > 96 {
         return None;
     }
+    let [kw, func, lp, x, colon, ty, rp, arrow, ret, open, bind, mutable, acc, eq, body @ ..] =
+        item.body.as_slice()
+    else {
+        return None;
+    };
+    let at = body.iter().position(|t| t.is(";"))?;
+    let initial = &body[..at];
+    let [semi, for_kw, j, in_kw, start, range, bound, brace, dest, assign, rest @ ..] = &body[at..]
+    else {
+        return None;
+    };
+    if [
+        kw, lp, colon, ty, rp, arrow, ret, open, bind, mutable, eq, semi, for_kw, in_kw, start,
+        range, brace, assign,
+    ]
+    .map(|t| t.text.as_str())
+        != [
+            "fn", "(", ":", "u64", ")", "->", "u64", "{", "let", "mut", "=", ";", "for", "in", "0",
+            "..", "{", "=",
+        ]
+        || !dest.is(&acc.text)
+        || acc.text == x.text
+        || j.text == x.text
+        || j.text == acc.text
+        || x.is("_")
+    {
+        return None;
+    }
+    let n = parameter(program, bound)?;
+    let end = rest.iter().position(|t| t.is(";"))?;
+    let [close, result @ .., last] = &rest[end + 1..] else {
+        return None;
+    };
+    if !close.is("}") || !last.is("}") {
+        return None;
+    }
+    if !initial.iter().any(|v| v.is(&x.text)) {
+        return None;
+    }
+    let init = parse(initial, &[&x.text], program)?;
+    let step = parse(&rest[..end], &[&x.text, &acc.text, &j.text], program)?;
+    let finish = parse(result, &[&x.text, &acc.text], program)?;
+    Some(Kernel {
+        name: &func.text,
+        input: &x.text,
+        acc: &acc.text,
+        index: &j.text,
+        count: n,
+        initial,
+        update: &rest[..end],
+        result,
+        init,
+        step,
+        finish,
+    })
+}
+
+pub fn specialize(program: &Program, proc: &Proc) -> Option<String> {
     let (index, lo, hi) = proc.index.as_ref()?;
     let ([lo], [hi]) = (lo.as_slice(), hi.as_slice()) else {
         return None;
@@ -128,43 +200,15 @@ pub fn specialize(program: &Program, proc: &Proc) -> Option<String> {
     if !l.is("(") || !r.is(")") || args.len() > 32 {
         return None;
     }
-    let [kw, func, lp, x, colon, ty, rp, arrow, ret, open, bind, mutable, acc, eq, initial, semi, for_kw, j, in_kw, start, range, bound, brace, dest, assign, rest @ ..] =
-        item.body.as_slice()
-    else {
-        return None;
-    };
-    if [
-        kw, lp, colon, ty, rp, arrow, ret, open, bind, mutable, eq, semi, for_kw, in_kw, start,
-        range, brace, assign,
-    ]
-    .map(|t| t.text.as_str())
-        != [
-            "fn", "(", ":", "u64", ")", "->", "u64", "{", "let", "mut", "=", ";", "for", "in", "0",
-            "..", "{", "=",
-        ]
-        || !func.is(&f.text)
-        || !dest.is(&acc.text)
-        || !initial.is(&x.text)
-        || acc.text == x.text
-        || j.text == x.text
-        || j.text == acc.text
-        || x.is("_")
+    let kernel = kernel(program)?;
+    let n = kernel.count;
+    if !f.is(kernel.name)
+        || n.checked_mul(kernel.update.len() as u64)?
+            .checked_mul(workers)?
+            > 800_000_000
     {
         return None;
     }
-    let n = parameter(program, bound)?;
-    let end = rest.iter().position(|t| t.is(";"))?;
-    let [close, result @ .., last] = &rest[end + 1..] else {
-        return None;
-    };
-    if !close.is("}")
-        || !last.is("}")
-        || n.checked_mul(end as u64)?.checked_mul(workers)? > 800_000_000
-    {
-        return None;
-    }
-    let step = parse(&rest[..end], &[&x.text, &acc.text, &j.text], program)?;
-    let finish = parse(result, &[&x.text, &acc.text], program)?;
     // The argument is evaluated by Rust. Only use a precomputed value for
     // a matching argument, and retain the original call for type checking.
     let mut input = args.to_vec();
@@ -180,11 +224,11 @@ pub fn specialize(program: &Program, proc: &Proc) -> Option<String> {
         inputs.insert(input.eval([i, 0, 0])?);
     }
     let compute = |arg| {
-        let mut value = arg;
+        let mut value = kernel.init.eval([arg, 0, 0])?;
         for k in 0..n {
-            value = step.eval([arg, value, k])?;
+            value = kernel.step.eval([arg, value, k])?;
         }
-        finish.eval([arg, value, 0])
+        kernel.finish.eval([arg, value, 0])
     };
     // Bound parallelism. Small folds stay on the caller's stack.
     let results = if n >= 100_000 && inputs.len() == 2 {

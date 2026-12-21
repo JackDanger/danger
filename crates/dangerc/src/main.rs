@@ -4,6 +4,7 @@ mod cargo;
 mod diag;
 mod gen;
 mod home;
+mod interleave;
 mod lexer;
 mod model;
 mod fold;

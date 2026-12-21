@@ -209,3 +209,27 @@ calls the original function. Shared operations remain in the worker.
 induction assuming each scalar step agrees. Recognition and evaluation of
 Rust expressions remain trusted compiler code, covered by differential tests.
 The model uses the original function with its own bounds.
+
+### Independent work claimed at runtime
+
+A release worker can claim eight keys and evaluate the same integer fold
+for all eight in one loop. Each position has its own accumulator. The
+compiler retains every sequentially consistent fetch-add, including the
+claim that ends the loop. A partial final group calls the scalar helper.
+The keys need not be consecutive. Private results are applied to local
+variables in claim order.
+
+The current pass recognizes a unit fetch on a u64 counter followed by
+an upper-bound exit, then local u64 updates using a single pure helper.
+It requires an unconditional call, at least 256 fold steps and no unwind
+mode. It rejects additional shared effects, arbitrary function calls and
+potentially zero divisors. Arithmetic uses release wrapping semantics.
+Debug builds and the explorer keep the original loop.
+
+[Stuttering.antt](proofs/src/Stuttering.antt) proves `lane_agrees` for
+independent total transitions, for any number of steps and any index.
+This establishes the arithmetic result for each key. It assumes purity
+and independence. The compiler checks eligibility and retains the order
+of atomic operations. The proof does not certify the parser or hardware
+throughput. A separate scalar differential test exercises two full groups
+and a tail of three, including the final ticket value.

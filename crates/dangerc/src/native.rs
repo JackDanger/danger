@@ -590,7 +590,22 @@ impl Emitter<'_> {
                 self.depth -= 1;
                 self.line("}");
             }
-            StmtKind::Loop { body } => self.block("loop", body),
+            StmtKind::Loop { body } => {
+                let group = body.first().and_then(|first| match &first.kind {
+                    StmtKind::Let { rhs: Rhs::Op(op @ Op::Fetch { .. }), .. } =>
+                        crate::interleave::group(self.program, self.proc, s, &self.op(op)),
+                    _ => None,
+                });
+                if let Some(code) = group {
+                    self.line("if cfg!(debug_assertions) {");
+                    self.block("loop", body);
+                    self.line("} else {");
+                    self.line(&code);
+                    self.line("}");
+                } else {
+                    self.block("loop", body);
+                }
+            }
             StmtKind::For { var, iter, body } => {
                 if !self.locked_range(var, iter, body) {
                     self.block(&format!("for {var} in {}", render(iter)), body);

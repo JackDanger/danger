@@ -703,3 +703,55 @@ fn bulk_send_only_for_pure_fifo_producers() {
         assert!(!compiles(&change).0.contains("__mailboxes.send_batch("));
     }
 }
+
+#[test]
+fn interleaving_matches_scalar_execution_including_partial_groups() {
+    // Different arithmetic, bounds, names, reduction, and worker count from blocks.
+    let source = "param END: u64 = 22;
+        param STEPS: u64 = 301;
+        shared ticket: u64 = 3;
+        fn mix(seed: u64) -> u64 {
+            let mut x = seed;
+            for round in 0..STEPS {
+                x = x.wrapping_add(round) ^ seed;
+            }
+            x
+        }
+        proc drain {
+            let mut answer: u64 = 0;
+            loop {
+                let job = fetch ticket += 1;
+                if job >= END { break; }
+                answer ^= mix(job);
+            }
+            let stop = load ticket;
+            log!(\"{answer} {stop}\");
+        }
+        expect [] => pass;";
+    let (rs, model) = compiles(source);
+    assert!(rs.contains("__dg_states"));
+    assert!(!model.contains("__dg_states"));
+    let dir = tempfile_dir("interleave");
+    let path = dir.join("independent.rs");
+    std::fs::write(&path, rs).unwrap();
+    let mut expected = 0u64;
+    for seed in 3u64..22 {
+        let mut x = seed;
+        for round in 0..301 { x = x.wrapping_add(round) ^ seed; }
+        expected ^= x;
+    }
+    for release in [false, true] {
+        let output = dir.join(format!("run-{release}{}", std::env::consts::EXE_SUFFIX));
+        Build { source: &path, project_root: None, crate_name: "independent", variants: &[],
+            backend: Backend::Rustc, target: Target::host(), release, target_cpu: None, verdict: false, output: &output }
+            .run().unwrap();
+        let result = std::process::Command::new(output).output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), format!("{expected} 23"));
+    }
+    for changed in [source.replace("answer ^=", "store ticket = 1; answer ^="),
+                    source.replace(" ^ seed", " % seed"),
+                    source.replace("ticket += 1", "ticket += 2")] {
+        assert!(!compiles(&changed).0.contains("__dg_states"));
+    }
+}
