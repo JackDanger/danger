@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use crate::ast::*;
@@ -26,6 +27,81 @@ pub fn standalone(program: &Program, symbols: &Symbols, name: &str) -> String {
     out
 }
 
+// A writer without an 'until' still has to wake predicates in other processes.
+// Analyze the entire native program, including nested arms and timeout bodies.
+fn collect_waits(body: &[Stmt], waits: &mut BTreeSet<String>) {
+    for stmt in body {
+        if let StmtKind::Lock { lock, until: Some(_), .. } = &stmt.kind {
+            waits.insert(lock.clone());
+        }
+        for child in stmt.children() {
+            collect_waits(child, waits);
+        }
+    }
+}
+
+// A literal, unindexed process name lowers to pid::name(). A computed Pid,
+// including a reply address, could alias any mailbox. Keep the general path
+// for the whole program in that case.
+fn sends_only_to_self(proc: &Proc, body: &[Stmt]) -> bool {
+    body.iter().all(|stmt| {
+        if let StmtKind::Send { target, .. } = &stmt.kind {
+            if proc.index.is_some() || target.len() != 1 || !target[0].is(&proc.name) {
+                return false;
+            }
+        }
+        stmt.children().iter().all(|child| sends_only_to_self(proc, child))
+    })
+}
+
+fn fifo_only(body: &[Stmt]) -> bool {
+    body.iter().all(|stmt| {
+        if let StmtKind::Receive { defers, timeout, .. } = &stmt.kind {
+            if !defers.is_empty() || timeout.is_some() {
+                return false;
+            }
+        }
+        stmt.children().iter().all(|child| fifo_only(child))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Shared,
+    Private,
+    Direct,
+}
+
+// Each pair starts and ends with an empty queue. Check each lexical block
+// separately so a branch, break, or loop backedge cannot split a pair.
+fn paired(body: &[Stmt]) -> bool {
+    let mut pending = false;
+    for stmt in body {
+        match &stmt.kind {
+            StmtKind::Send { .. } if !pending => pending = true,
+            StmtKind::Receive { .. } if pending => pending = false,
+            StmtKind::Send { .. } | StmtKind::Receive { .. } => return false,
+            _ if pending => return false,
+            _ => {}
+        }
+        if !stmt.children().iter().all(|child| paired(child)) {
+            return false;
+        }
+    }
+    !pending
+}
+
+fn delivery(proc: &Proc, private: bool) -> Delivery {
+    let reliable = proc.mailbox.as_ref().is_some_and(|m| !m.unordered && !m.lossy && !m.duplicating);
+    if !private || proc.index.is_some() || !reliable || !fifo_only(&proc.body) {
+        Delivery::Shared
+    } else if paired(&proc.body) {
+        Delivery::Direct
+    } else {
+        Delivery::Private
+    }
+}
+
 pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
     let mut out = String::from(gen::LINT_ALLOWS);
     out.push_str("use danger_rt::{Pid, Sender};\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n");
@@ -34,6 +110,10 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
     out.push_str(&gen::envelope(program, symbols));
     out.push_str(&gen::pid_module(program));
 
+    let mut waits = BTreeSet::new();
+    for proc in &program.procs {
+        collect_waits(&proc.body, &mut waits);
+    }
     for s in &program.shared {
         if let Some(align) = s.align {
             writeln!(out, "#[repr(align({align}))]\npub struct __Aligned_{}<T>(pub T);", s.name).unwrap();
@@ -51,7 +131,7 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
             None => ty,
         };
         writeln!(out, "    pub {}: {ty},", s.name).unwrap();
-        if matches!(s.kind, SharedKind::Mutex { .. }) {
+        if waits.contains(&s.name) {
             writeln!(out, "    pub {}__released: std::sync::Condvar,", s.name).unwrap();
         }
     }
@@ -73,14 +153,15 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
             None => value,
         };
         writeln!(out, "            {}: {value},", s.name).unwrap();
-        if matches!(s.kind, SharedKind::Mutex { .. }) {
+        if waits.contains(&s.name) {
             writeln!(out, "            {}__released: std::sync::Condvar::new(),", s.name).unwrap();
         }
     }
     out.push_str("        }\n    }\n}\n\n");
 
     // Omit unused runtime services from both startup and the thread captures.
-    let mail = program.procs.iter().any(|p| p.mailbox.is_some());
+    let private = program.procs.iter().all(|p| sends_only_to_self(p, &p.body));
+    let mail = program.procs.iter().any(|p| p.mailbox.is_some() && delivery(p, private) != Delivery::Direct);
     let gated = program.procs.iter().any(|p| p.dormant);
     let mut params = String::new();
     let mut args = String::new();
@@ -108,7 +189,14 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
             out.push_str("    __gates.wait(__me);\n");
         }
         writeln!(out, "    let me = Pid::<{}>::new(__me);", gen::message_type(proc)).unwrap();
-        let mut emitter = Emitter { out: String::new(), depth: 1, symbols, proc, aligned: &aligned, fresh: 0 };
+        let delivery = delivery(proc, private);
+        if delivery == Delivery::Private {
+            // Like the global mailbox, never drop messages left queued at exit or on unwind.
+            out.push_str("    let __inbox: &mut std::collections::VecDeque<(usize, __Message)> = Box::leak(Box::new(std::collections::VecDeque::new()));\n");
+        }
+        let mut emitter = Emitter {
+            out: String::new(), depth: 1, symbols, proc, aligned: &aligned, waits: &waits, delivery, fresh: 0,
+        };
         emitter.stmts(&proc.body);
         out.push_str(&emitter.out);
         out.push_str("}\n\n");
@@ -169,6 +257,8 @@ struct Emitter<'a> {
     symbols: &'a Symbols,
     proc: &'a Proc,
     aligned: &'a [String],
+    waits: &'a BTreeSet<String>,
+    delivery: Delivery,
     fresh: usize,
 }
 
@@ -262,23 +352,35 @@ impl Emitter<'_> {
             StmtKind::Lock { guard, lock, until, body } => {
                 self.fresh += 1;
                 let held = format!("__held_{}", self.fresh);
-                let inner = &self.symbols.mutexes[lock].0;
-                let condition = until.as_ref().map_or("true".to_string(), |c| render(c));
                 self.line("{");
                 self.depth += 1;
-                self.line(&format!(
-                    "let mut {held} = danger_rt::native::lock(&__g.{lock}, &__g.{lock}__released, |{guard}: &{inner}| {condition});"
-                ));
+                if self.waits.contains(lock) {
+                    let inner = &self.symbols.mutexes[lock].0;
+                    let condition = until.as_ref().map_or("true".to_string(), |c| render(c));
+                    self.line(&format!(
+                        "let mut {held} = danger_rt::native::lock(&__g.{lock}, &__g.{lock}__released, |{guard}: &{inner}| {condition});"
+                    ));
+                } else {
+                    self.line(&format!("let mut {held} = __g.{lock}.lock().unwrap();"));
+                }
                 self.line(&format!("let {guard} = &mut *{held};"));
                 self.stmts(body);
                 self.depth -= 1;
                 self.line("}");
             }
-            StmtKind::Send { target, message } => self.line(&format!(
-                "{{ let (__to, __message) = __addressed({}, {}); __mailboxes.send(__to, __me, __message); }}",
-                gen::target(target, &self.symbols.procs),
-                render(message)
-            )),
+            StmtKind::Send { target, message } => {
+                let address = gen::target(target, &self.symbols.procs);
+                let value = render(message);
+                match self.delivery {
+                    Delivery::Direct => self.line(&format!("let (_, __pending) = __addressed({address}, {value});")),
+                    Delivery::Private => self.line(&format!(
+                        "{{ let (_, __message) = __addressed({address}, {value}); __inbox.push_back((__me, __message)); }}"
+                    )),
+                    Delivery::Shared => self.line(&format!(
+                        "{{ let (__to, __message) = __addressed({address}, {value}); __mailboxes.send(__to, __me, __message); }}"
+                    )),
+                }
+            }
             StmtKind::Start { proc, member } => {
                 self.line(&format!("__gates.open({}, \"{proc}\");", gen::start_target(proc, member)))
             }
@@ -292,9 +394,20 @@ impl Emitter<'_> {
                         None => "Some(std::time::Duration::from_millis(20))".to_string(),
                     },
                 };
-                self.line(&format!(
-                    "match __mailboxes.receive(__me, |__m: &__Message| match <{message} as __Envelope>::peek(__m).clone() {{ {deferred}_ => true }}, {wait}) {{"
-                ));
+                // Only defer patterns can skip the head. Arm guards run after removal.
+                let wanted = if defers.is_empty() {
+                    "|_| true".to_owned()
+                } else {
+                    format!("|__m: &__Message| match <{message} as __Envelope>::peek(__m).clone() {{ {deferred}_ => true }}")
+                };
+                if self.delivery == Delivery::Direct {
+                    self.line("match Some((__me, __pending)) {");
+                } else if self.delivery == Delivery::Private {
+                    // Empty is a real blocking receive. Preserve the runtime's wait path.
+                    self.line("match __inbox.pop_front().or_else(|| __mailboxes.receive(__me, |_| true, None)) {");
+                } else {
+                    self.line(&format!("match __mailboxes.receive(__me, {wanted}, {wait}) {{"));
+                }
                 self.depth += 1;
                 self.line(&format!("Some((__from, __m)) => match <{message} as __Envelope>::unwrap(__m) {{"));
                 self.depth += 1;

@@ -116,7 +116,28 @@ fn a_local_living_across_an_interleaving_point_needs_a_type_only_when_it_cannot_
 fn leaving_a_lock_block_early_unlocks_it() {
     let (native_rs, model_rs) = compiles("shared m: Mutex<u64> = 0;\nproc p { loop { lock g = m { if *g > 0 { break; } *g += 1; } } }");
     assert_eq!(model_rs.matches("danger_rt::Pending::Unlock(0)").count(), 2, "the break and the block's end both unlock:\n{model_rs}");
-    assert!(native_rs.contains("danger_rt::native::lock(&__g.m"), "{native_rs}");
+    assert!(native_rs.contains("__g.m.lock().unwrap()"));
+    assert!(!native_rs.contains("m__released"));
+}
+
+#[test]
+fn one_nested_wait_keeps_notifications_on_every_writer_of_its_mutex() {
+    let (rs, _) = compiles(
+        "shared m: Mutex<u64> = 0; shared other: Mutex<u64> = 0;
+         proc writer { lock g = m { *g += 1; } lock h = other { *h += 1; } }
+         proc reader { if true { lock x = m until *x > 0 { } } }",
+    );
+    assert_eq!(rs.matches("native::lock(&__g.m, &__g.m__released").count(), 2);
+    assert!(!rs.contains("other__released"));
+}
+
+#[test]
+fn without_defer_take_the_head_before_testing_guards() {
+    let (rs, _) = compiles(&format!(
+        "{MESSAGES}proc p mailbox<Msg> {{ receive {{ Msg::Ping if false => {{ }} _ => {{ }} }} }}"
+    ));
+    assert!(rs.contains("receive(__me, |_| true, None)"));
+    assert!(!rs.contains("peek(__m).clone()"));
 }
 
 #[test]
@@ -469,4 +490,32 @@ fn native_worker_pairs_have_constant_indices_and_no_unused_runtime_tables() {
     assert!(!pair.contains("Gates::new("));
     let (other, _) = compiles("proc worker[i in 1..3] { let x = i; }");
     assert!(other.contains("for k in 0..pid::count_worker()"));
+}
+
+#[test]
+fn private_inbox_requires_exclusive_sends_and_no_selective_waits() {
+    let inbox = "proc p mailbox<Msg> { send to p: Msg::Ping; receive { Msg::Ping => {} } }";
+    let (direct, _) = compiles(&format!("{MESSAGES}{inbox}"));
+    assert!(direct.contains("match Some((__me, __pending))"));
+    assert!(!direct.contains("Mailboxes::new("));
+    let (local, _) = compiles(&format!("{MESSAGES}proc p mailbox<Msg> {{
+        send to p: Msg::Ping;
+        send to p: Msg::Pong;
+        receive {{ Msg::Ping => {{}} }}
+    }}"));
+    assert!(local.contains("__inbox.push_back((__me, __message))"));
+    assert!(local.contains("__inbox.pop_front().or_else(|| __mailboxes.receive"));
+    for other in [
+        "proc q { if true { send to p: Msg::Pong; } }",
+        "proc q { let to: Pid<Msg> = pid::p(); send to to: Msg::Ping; }",
+    ] {
+        let (shared, _) = compiles(&format!("{MESSAGES}{inbox}{other}"));
+        assert!(!shared.contains("__inbox."));
+        assert!(shared.contains("__mailboxes.send("));
+    }
+    let (selective, _) = compiles(&format!("{MESSAGES}proc p mailbox<Msg> {{
+        send to p: Msg::Ping;
+        receive {{ Msg::Ping => {{}} defer Msg::Pong; }}
+    }}"));
+    assert!(!selective.contains("__inbox."));
 }
