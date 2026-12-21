@@ -44,7 +44,7 @@ Rattle O3 and `rustc -O` compiled the same handwritten `.rs` for each row.
 | Self-delivery | _4.59_ | 9.92 | 12.31 | _7.91_ | 11.21 | 14.60 |
 | Two-thread stream | _1.71_ | 5.00 | 5.08 | _2.67_ | 4.99 | 10.76 |
 | Single-owner mutex | _0.73_ | 24.83 | 25.07 | _1.12_ | 22.79 | 24.31 |
-| [Eight workers, runtime inputs](bench/agent/blocks/README.md) | — | — | — | 24.20 | 83.18 | 85.08 |
+| [Eight workers, runtime inputs](bench/agent/blocks/README.md) | — | — | — | _24.20_ | 83.18 | 85.08 |
 
 
 ## Incremental adoption in Rust Cargo projects
