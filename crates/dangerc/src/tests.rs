@@ -511,11 +511,33 @@ fn private_inbox_requires_exclusive_sends_and_no_selective_waits() {
     ] {
         let (shared, _) = compiles(&format!("{MESSAGES}{inbox}{other}"));
         assert!(!shared.contains("__inbox."));
-        assert!(shared.contains("__mailboxes.send("));
+        assert!(shared.contains("__mailboxes.send_fifo("));
+        assert!(shared.contains("__mailboxes.receive_fifo("));
+        if other.contains("let to") {
+            assert!(shared.contains("__mailboxes.send(__to"));
+        }
     }
     let (selective, _) = compiles(&format!("{MESSAGES}proc p mailbox<Msg> {{
         send to p: Msg::Ping;
         receive {{ Msg::Ping => {{}} defer Msg::Pong; }}
     }}"));
     assert!(!selective.contains("__inbox."));
+}
+
+#[test]
+fn a_single_selective_or_timed_site_rules_out_batching_for_the_whole_inbox() {
+    for fallback in [
+        "receive { Msg::Ping => {} defer Msg::Pong; }",
+        "receive { Msg::Ping => {} else => {} }",
+    ] {
+        let (rs, _) = compiles(&format!("{MESSAGES}
+            proc source {{ send to p: Msg::Pong; }}
+            proc p mailbox<Msg> {{
+                receive {{ _ => {{}} }}
+                if true {{ {fallback} }}
+            }}"));
+        assert!(rs.contains("__mailboxes.send("));
+        assert!(!rs.contains("__mailboxes.send_fifo("));
+        assert!(!rs.contains("__mailboxes.receive_fifo("));
+    }
 }

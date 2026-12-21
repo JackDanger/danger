@@ -68,6 +68,7 @@ fn fifo_only(body: &[Stmt]) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delivery {
     Shared,
+    Batched,
     Private,
     Direct,
 }
@@ -93,8 +94,10 @@ fn paired(body: &[Stmt]) -> bool {
 
 fn delivery(proc: &Proc, private: bool) -> Delivery {
     let reliable = proc.mailbox.as_ref().is_some_and(|m| !m.unordered && !m.lossy && !m.duplicating);
-    if !private || proc.index.is_some() || !reliable || !fifo_only(&proc.body) {
+    if !reliable || !fifo_only(&proc.body) {
         Delivery::Shared
+    } else if !private || proc.index.is_some() {
+        Delivery::Batched
     } else if paired(&proc.body) {
         Delivery::Direct
     } else {
@@ -161,6 +164,10 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
 
     // Omit unused runtime services from both startup and the thread captures.
     let private = program.procs.iter().all(|p| sends_only_to_self(p, &p.body));
+    let batched: BTreeSet<_> = program.procs.iter()
+        .filter(|p| delivery(p, private) == Delivery::Batched)
+        .map(|p| p.name.clone())
+        .collect();
     let mail = program.procs.iter().any(|p| p.mailbox.is_some() && delivery(p, private) != Delivery::Direct);
     let gated = program.procs.iter().any(|p| p.dormant);
     let mut params = String::new();
@@ -190,12 +197,12 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
         }
         writeln!(out, "    let me = Pid::<{}>::new(__me);", gen::message_type(proc)).unwrap();
         let delivery = delivery(proc, private);
-        if delivery == Delivery::Private {
+        if matches!(delivery, Delivery::Private | Delivery::Batched) {
             // Like the global mailbox, never drop messages left queued at exit or on unwind.
             out.push_str("    let __inbox: &mut std::collections::VecDeque<(usize, __Message)> = Box::leak(Box::new(std::collections::VecDeque::new()));\n");
         }
         let mut emitter = Emitter {
-            out: String::new(), depth: 1, symbols, proc, aligned: &aligned, waits: &waits, delivery, fresh: 0,
+            out: String::new(), depth: 1, symbols, proc, aligned: &aligned, waits: &waits, batched: &batched, delivery, fresh: 0,
         };
         emitter.stmts(&proc.body);
         out.push_str(&emitter.out);
@@ -258,6 +265,7 @@ struct Emitter<'a> {
     proc: &'a Proc,
     aligned: &'a [String],
     waits: &'a BTreeSet<String>,
+    batched: &'a BTreeSet<String>,
     delivery: Delivery,
     fresh: usize,
 }
@@ -376,9 +384,18 @@ impl Emitter<'_> {
                     Delivery::Private => self.line(&format!(
                         "{{ let (_, __message) = __addressed({address}, {value}); __inbox.push_back((__me, __message)); }}"
                     )),
-                    Delivery::Shared => self.line(&format!(
-                        "{{ let (__to, __message) = __addressed({address}, {value}); __mailboxes.send(__to, __me, __message); }}"
-                    )),
+                    Delivery::Shared | Delivery::Batched => {
+                        // A computed Pid might address a selective mailbox.
+                        let send = if target.len() == 1 && self.batched.contains(&target[0].text)
+                            && !self.symbols.procs[&target[0].text].indexed {
+                            "send_fifo"
+                        } else {
+                            "send"
+                        };
+                        self.line(&format!(
+                            "{{ let (__to, __message) = __addressed({address}, {value}); __mailboxes.{send}(__to, __me, __message); }}"
+                        ));
+                    }
                 }
             }
             StmtKind::Start { proc, member } => {
@@ -402,6 +419,8 @@ impl Emitter<'_> {
                 };
                 if self.delivery == Delivery::Direct {
                     self.line("match Some((__me, __pending)) {");
+                } else if self.delivery == Delivery::Batched {
+                    self.line("match Some(__mailboxes.receive_fifo(__me, __inbox)) {");
                 } else if self.delivery == Delivery::Private {
                     // Empty is a real blocking receive. Preserve the runtime's wait path.
                     self.line("match __inbox.pop_front().or_else(|| __mailboxes.receive(__me, |_| true, None)) {");

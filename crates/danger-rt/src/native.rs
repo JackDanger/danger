@@ -23,6 +23,41 @@ impl<M> Mailboxes<M> {
         ready.notify_all();
     }
 
+    /// For one reader that always takes the head. The reader can sleep only
+    /// on an empty queue, so only the first insertion needs a wake-up.
+    pub fn send_fifo(&self, to: usize, from: usize, message: M) {
+        let (queue, ready) = &self.boxes[to];
+        let wake = {
+            let mut shared = queue.lock().unwrap();
+            let empty = shared.is_empty();
+            shared.push_back((from, message));
+            empty
+        };
+        if wake {
+            ready.notify_one();
+        }
+    }
+
+    /// The receiver's prefix plus the locked suffix is the logical queue.
+    /// Refill only after consuming the prefix. A single arrival stays on
+    /// the shared allocation, avoiding buffer churn for request/reply.
+    pub fn receive_fifo(&self, me: usize, prefix: &mut VecDeque<(usize, M)>) -> (usize, M) {
+        if let Some(head) = prefix.pop_front() {
+            return head;
+        }
+        let (queue, ready) = &self.boxes[me];
+        let mut shared = queue.lock().unwrap();
+        loop {
+            if let Some(head) = shared.pop_front() {
+                if !shared.is_empty() {
+                    std::mem::swap(prefix, &mut *shared);
+                }
+                return head;
+            }
+            shared = ready.wait(shared).unwrap();
+        }
+    }
+
     /// A selective receive: takes the oldest message that `wanted` accepts, and leaves the others
     /// queued. Without a timeout it waits for one; with a timeout it gives up with `None`.
     pub fn receive(&self, me: usize, wanted: impl Fn(&M) -> bool, timeout: Option<Duration>) -> Option<(usize, M)> {
