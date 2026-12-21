@@ -1,11 +1,12 @@
 # Danger
 
-**`danger build` is a drop-in replacement for `cargo build` in an ordinary Rust workspace** that _also_ gives you the benefits of [Rattle](https://github.com/anthropics/rattle). It uses your installed Cargo and rustc, with your manifests, build scripts, flags, and target directory. You can incrementally change `.rs` files to `danger`'s `.dg` files to add compile time formal proofs for concurrency and state modeling.
+**`danger build` is a drop-in replacement for `cargo build` in an ordinary Rust workspace** that _also_ gives you the benefits of [Rattle](https://github.com/anthropics/rattle).
 
+You can incrementally change `.rs` files to `danger`'s `.dg` files to add compile time formal proofs for concurrency and state modeling.
 
-I use this to assert thread and process schedules that even the most exhaustive integration tests are poor at.
+I built this to help me push [my concurrent gzip implementation](https://github.com/JackDanger/gzippy) further than Rust could take it.
 
-Ask your agent "rewrite the queuing parts of this in danger" and it'll show you the exact state combinations and whether your code violates its invariants.
+Ask your agent `"rewrite the queuing parts of this in danger"` and it'll show you the exact state combinations and whether your code violates its invariants.
 
 It runs anywhere Rust runs. You can use Rattle's superfast backend for your dev cycle on both x86-64 and ARM64 / Apple Silicon — huge thanks to [xymoxy](https://github.com/xymoxy/rattle) for building the native ARM64 and macOS Rattle backend we're using, [bthnmrgz](https://github.com/bthnmrgz) for its ARM64 optimization passes, and [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) for pushing verified ARM64 Rattle forward:
 
@@ -21,9 +22,9 @@ curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh |
 
 ## Native performance
 
-On these concurrency workloads, Danger runs **1.4×–4× faster than `rustc`** on contended runtime coordination, and **20×–58× faster** where its model lets the compiler eliminate contention or fold work at compile time.
+Danger runs **1.4×–4× faster than `rustc`** on contended runtime coordination, and **20×–58× faster** where its model lets the compiler eliminate contention or fold work at compile time.
 
-Median **milliseconds per run** on my AMD EPYC 7282. Lower is faster. Rustc is the latest v 1.100.1
+Median **milliseconds per run** on my AMD EPYC 7282. Lower is faster. Rustc is the latest v1.100.1
 
 | Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc |
 |---|---:|---:|---:|---:|---:|---:|
