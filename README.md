@@ -61,7 +61,9 @@ Two compiler changes also sped up gzippy without changing its source.
 - On the portable build, Danger LLVM used the [known length of array iterators](docs/llvm-backend.md#fixed-size-array-loops) to unroll a hot loop. Level 1 fell from 449 to 399 ms, winning 19 of 20 runs against the previous compiler.
 - On x86-64, [narrow additions](docs/llvm-backend.md#narrow-integer-offsets) cut decode from 399 to 189 ms on one stream. A second encoding of the same file took 171 ms either way.
 
-In [direct CLI builds](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#direct-cli-builds), Danger LLVM took 6.5% less time than default rustc at level 1 and 3.1% more at level 6. It decoded the reference file in 189 ms, compared with 210 ms for Rattle, 215 ms for CPU-tuned rustc and 261 ms for default rustc. On a compressed Parquet file it took 13.1% longer than default rustc.
+In [24 rounds on eight AMD cores](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#direct-cli-builds), Danger LLVM took 3.9% less time than default rustc at level 1 and 2.3% more at level 6. It decoded the reference file in 184 ms, compared with 219 ms for Rattle, 211 ms for CPU-tuned rustc and 257 ms for default rustc. On a second encoding of the same input the advantage over default rustc shrank to 2.8%.
+
+Reusing [empty heap segments](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#why-the-parquet-gap-shrank) cut the time to decode a compressed Parquet file from 686 to 599 ms. Rustc took 594 ms. The allocator reused more memory between bursts, increasing median peak memory in that test from 192 to 215 MiB.
 
 ## See a lost update
 

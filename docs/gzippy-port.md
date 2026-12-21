@@ -93,7 +93,14 @@ The first command uses rustc. The two other builds use the in-tree
 Rattle compiler, local replacement dependencies and `--unproved`.
 Cargo runs the project's build scripts, enabling the x86 assembly kernel.
 The [direct measurements](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#direct-cli-builds)
-include 20 rounds on the reference file and 10 on each of five more streams.
+include 24 rounds on the reference file and 12 on each of five more streams.
+In these runs the port [batches writes](https://github.com/JackDanger/gzippy/commit/35b17e9b)
+and the allocator [reuses whole segments](../rattle/rattle/library/heap/README.md).
+The changes let LLVM decode a compressed Parquet file in 599 ms, within
+6 ms of rustc. The [allocator proof](../rattle/rattle/library/heap/proofs/Segment/Pages.antt)
+checks the contracts on both branches of segment allocation and return.
+The pool still holds at most 64 empty segments and a single spare.
+
 Use the [standalone scripts](https://github.com/JackDanger/gzippy/blob/danger/danger/README.md#building-with-rattle-on-linux)
 with `--archless` to reproduce the portable tests. The program's models
 and iterator proofs do not give a verdict on the whole executable.
