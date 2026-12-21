@@ -12,11 +12,19 @@ pub struct Home {
 }
 
 fn runtime_in(dir: &Path) -> bool {
-    dir.join("crates").join("danger-rt").join("Cargo.toml").is_file()
+    dir.join("crates")
+        .join("danger-rt")
+        .join("Cargo.toml")
+        .is_file()
 }
 
 fn checkout(dir: &Path) -> bool {
-    runtime_in(dir) && dir.join("crates").join("dangerc").join("Cargo.toml").is_file()
+    runtime_in(dir)
+        && dir
+            .join("crates")
+            .join("dangerc")
+            .join("Cargo.toml")
+            .is_file()
 }
 
 fn installed_root() -> Option<PathBuf> {
@@ -29,7 +37,15 @@ fn cache_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join("danger"));
     }
-    std::env::var_os("HOME").filter(|d| !d.is_empty()).map(|home| PathBuf::from(home).join(".cache").join("danger"))
+    if cfg!(windows) {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(dir).join("Danger").join("cache"));
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|d| !d.is_empty())
+        .map(|home| PathBuf::from(home).join(".cache").join("danger"))
 }
 
 impl Home {
@@ -64,14 +80,77 @@ impl Home {
             None if checkout(&root) => root.join("target"),
             None => cache_dir().ok_or("neither DANGER_TARGET_DIR nor HOME is set, so danger has nowhere to write the code it generates")?,
         };
+        let work = std::path::absolute(&work)
+            .map_err(|e| format!("cannot resolve {}: {e}", work.display()))?;
         let toolchain = match std::env::var_os("DANGER_TOOLCHAIN").filter(|d| !d.is_empty()) {
             Some(dir) => Some(PathBuf::from(dir)),
-            None => Some(root.join("toolchain")).filter(|dir| dir.join("bin").join("rattle").is_file()),
+            None => {
+                Some(root.join("toolchain")).filter(|dir| dir.join("bin").join("rattle").is_file())
+            }
         };
-        Ok(Home { root, work, toolchain })
+        Ok(Home {
+            root,
+            work,
+            toolchain,
+        })
     }
 
     pub fn runtime(&self) -> PathBuf {
         self.root.join("crates").join("danger-rt")
     }
+}
+
+/// Disambiguate unrelated projects with the same package or source name.
+pub(super) fn source_key(file: &Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    file.canonicalize()
+        .unwrap_or_else(|_| file.to_owned())
+        .hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
+/// Concurrent agents can share a cache. Serialize writes to one generated
+/// crate or package while leaving unrelated work free to proceed.
+pub(super) fn lock(dir: &Path) -> Result<std::fs::File, String> {
+    use std::fs;
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join(".danger.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    if let Err(e) = file.try_lock() {
+        if !matches!(e, fs::TryLockError::WouldBlock) {
+            return Err(format!("cannot lock {}: {e}", path.display()));
+        }
+        eprintln!("Waiting for another Danger build in {}", dir.display());
+        file.lock()
+            .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    }
+    Ok(file)
+}
+
+pub(super) fn project_cache(manifest: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    let custom = ["DANGER_TARGET_DIR", "CARGO_TARGET_DIR"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|v| !v.is_empty());
+    let dir = match custom {
+        Some(dir) => PathBuf::from(dir)
+            .join("danger-cargo")
+            .join(source_key(manifest)),
+        None => manifest
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("target/danger-cargo"),
+    };
+    let file = lock(&dir)?;
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
+    Ok((dir, file))
 }

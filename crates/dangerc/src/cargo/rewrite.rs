@@ -541,23 +541,27 @@ fn unquote(literal: &str) -> Option<String> {
 }
 
 /// The path of `include!("path")`.
-fn literal_path(tokens: &Tokens, from: usize, to: usize) -> Option<String> {
+pub(super) fn literal_path(tokens: &Tokens, from: usize, to: usize) -> Option<String> {
     (to == from + 1 && tokens.kind(from) == Some(Kind::Literal)).then(|| unquote(tokens.spelling(from))).flatten()
 }
 
 /// The rest of the path of `include!(concat!(env!("OUT_DIR"), "/rest"))`.
 fn out_dir_suffix(tokens: &Tokens, from: usize, to: usize) -> Option<String> {
+    env_suffix(tokens, from, to, "OUT_DIR")
+}
+
+pub(super) fn env_suffix(tokens: &Tokens, from: usize, to: usize, env: &str) -> Option<String> {
     if !(tokens.is_ident(from, "concat") && tokens.is_punct(from + 1, b'!') && tokens.kind(from + 2) == Some(Kind::Open(b'('))) {
         return None;
     }
     let close = tokens.partner[from + 2];
     let is_call = close + 1 == to || (close + 2 == to && tokens.is_punct(close + 1, b','));
-    let names_out_dir = tokens.is_ident(from + 3, "env")
+    let names_env = tokens.is_ident(from + 3, "env")
         && tokens.is_punct(from + 4, b'!')
         && tokens.kind(from + 5) == Some(Kind::Open(b'('))
-        && unquote(tokens.spelling(from + 6)).as_deref() == Some("OUT_DIR")
+        && unquote(tokens.spelling(from + 6)).as_deref() == Some(env)
         && tokens.partner[from + 5] == from + 7;
-    if !is_call || !names_out_dir {
+    if !is_call || !names_env {
         return None;
     }
     let mut suffix = String::new();

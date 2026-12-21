@@ -41,6 +41,7 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
     let file = crate::cli::examples::find("counter")?;
     let mut source = Source::load(&file)?;
     source.show_timings = false;
+    let _lock = crate::home::lock(&source.crate_dir)?;
     let color = std::io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none()
         && std::env::var("TERM").as_deref() != Ok("dumb");

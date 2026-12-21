@@ -424,3 +424,43 @@ fn deferred_checks_are_labeled_and_explain_how_to_run_them() {
         "{json}"
     );
 }
+
+#[test]
+fn like_named_sources_have_independent_generated_crates_and_executables() {
+    let p = Project::new("parallel");
+    for (name, n) in [("one", 21), ("two", 42)] {
+        p.file(
+            &format!("{name}/main.rs"),
+            &format!("fn main() {{ println!(\"{n}\"); }}"),
+        );
+        p.file(
+            &format!("{name}/model.dg"),
+            include_str!("../../../bench/agent/counter/counter.dg"),
+        );
+    }
+    let one = stdout(p.run(&["build", "one/main.rs"]));
+    let two = stdout(p.run(&["build", "two/main.rs"]));
+    assert_ne!(one, two);
+    assert_eq!(
+        stdout(Command::new(one.trim()).output().unwrap()).trim(),
+        "21"
+    );
+    assert_eq!(
+        stdout(Command::new(two.trim()).output().unwrap()).trim(),
+        "42"
+    );
+    let first = stdout(p.run(&["emit", "one/model.dg"]));
+    let second = stdout(p.run(&["emit", "two/model.dg"]));
+    assert_ne!(first, second);
+    assert!(Path::new(first.trim()).join("model.rs").exists());
+    assert!(Path::new(second.trim()).join("model.rs").exists());
+    let mut cmd = p.cmd();
+    let output = cmd
+        .env("DANGER_TARGET_DIR", "my cache")
+        .args(["emit", "one/model.dg"])
+        .output()
+        .unwrap();
+    assert!(Path::new(stdout(output).trim())
+        .join("src/check.rs")
+        .is_file());
+}

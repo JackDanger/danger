@@ -171,6 +171,7 @@ struct Source {
     program: Program,
     variants: Vec<String>,
     crate_dir: PathBuf,
+    key: String,
     home: Home,
     show_timings: bool,
 }
@@ -185,8 +186,9 @@ impl Source {
         let mut variants: Vec<String> = program.variants.iter().map(|v| v.name.clone()).collect();
         variants.sort();
         let home = Home::find()?;
-        let crate_dir = home.work.join("danger").join(&stem);
-        Ok(Source { display, text, stem, program, variants, crate_dir, home, show_timings: true })
+        let key = home::source_key(file);
+        let crate_dir = home.work.join("danger").join(format!("{stem}-{key}"));
+        Ok(Source { display, text, stem, program, variants, crate_dir, key, home, show_timings: true })
     }
 
     /// Generates both builds, with the params of `model` (the unnamed `model` block when `None`)
@@ -210,12 +212,13 @@ impl Source {
         let feature_table: String = self.variants.iter().map(|f| format!("{f} = []\n")).collect();
         let manifest = format!(
             "[package]\nname = \"dg_{}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n\n\
-             [[bin]]\nname = \"{0}-check\"\npath = \"src/check.rs\"\n\n\
+             [[bin]]\nname = \"{0}-{2}-check\"\npath = \"src/check.rs\"\n\n\
              [features]\n{feature_table}\n[dependencies]\ndanger-rt = {{ path = \"{}\" }}\n\n\
              [profile.release]\ndebug = 1\npanic = \"unwind\"\noverflow-checks = true\n\n\
              [profile.release.package.danger-rt]\noverflow-checks = false\n",
             self.stem,
-            self.home.runtime().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
+            self.home.runtime().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""),
+            self.key
         );
         write_if_changed(&self.crate_dir.join("Cargo.toml"), &manifest)?;
         write_if_changed(&self.native_source(), &native_rs)?;
@@ -247,7 +250,7 @@ impl Source {
             let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
             let release = if invocation.release { "-release" } else { "" };
             let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
-            self.home.work.join("danger-build").join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", self.stem, backend.name()))
+            self.home.work.join("danger-build/bin").join(&self.key).join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", self.stem, backend.name()))
         });
         backend::Build {
             source: &self.native_source(),
@@ -268,7 +271,7 @@ impl Source {
     fn build_checker(&self, variants: &[String]) -> Result<PathBuf, String> {
         self.known_variants(variants)?;
         let target_dir = self.home.work.join("danger-build");
-        let bin = format!("{}-check", self.stem);
+        let bin = format!("{}-{}-check", self.stem, self.key);
         let started = Instant::now();
         let mut cargo = Command::new("cargo");
         cargo
@@ -538,7 +541,7 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
             _ if backend == Backend::Rustc => std::env::consts::EXE_SUFFIX.into(),
             _ => String::new(),
         };
-        home.work.join("danger-build").join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", direct.crate_name, backend.name()))
+        home.work.join("danger-build/bin").join(home::source_key(&direct.source)).join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", direct.crate_name, backend.name()))
     });
     let options: &[&str] = match invocation.command.as_str() {
         "check" if invocation.lib => &["--emit=metadata", "--crate-type=lib"],
@@ -606,6 +609,7 @@ fn drive() -> Result<ExitCode, String> {
     }
     let mut source = Source::load(&invocation.file)?;
     source.show_timings = invocation.verbose;
+    let _lock = if invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
     let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
     if invocation.command == "test" {
         return suite::file(&invocation, &source);

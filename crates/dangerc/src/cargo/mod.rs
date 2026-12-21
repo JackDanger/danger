@@ -10,6 +10,7 @@ mod native;
 pub use native::dispatch;
 mod rewrite;
 mod scripts;
+mod stage;
 mod tokens;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -453,7 +454,7 @@ fn prepare(
     for (unit_index, unit) in units.iter().enumerate() {
         let package: &Package = graph.package(&unit.package)?;
         let copy = dir.join("units").join(&unit.name);
-        host::copy_package(&package.dir, &copy)?;
+        stage::package(&package.dir, &copy, &unit.target.root, work)?;
         let relative = unit.target.root.strip_prefix(&package.dir).map_err(|_| format!("{}'s root {} is outside its folder", package.name, unit.target.root.display()))?.to_path_buf();
         let root_folder = relative.parent().map(Path::to_path_buf).unwrap_or_default();
         let output = outputs.get(&unit.package);
@@ -620,7 +621,6 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
     host.build(script, &format!("{} build of {program}", request.backend.name()))
 }
 
-/// `cargo build`, for the rustc back end: the baseline the others are compared with.
 /// The small subset of rustc-backed builds that request a specific output
 /// file or target CPU. Keep Cargo's artifact location and configuration.
 fn with_cargo(request: &Request) -> Result<Option<PathBuf>, String> {
@@ -688,8 +688,7 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
     }
     let host = backend::BuildHost::choose()?;
     let started = Instant::now();
-    let package_dir = request.manifest.parent().map(Path::to_path_buf).unwrap_or_default();
-    let work = package_dir.join("target").join("danger-cargo");
+    let (work, _lock) = crate::home::project_cache(&request.manifest)?;
     let graph = Graph::load(&request.manifest, &work, &request.selection)?;
     let root_pkg = graph.package(&graph.root)?;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
@@ -794,7 +793,7 @@ pub fn check(request: &CheckRequest) -> Result<backend::ExploreOutput, String> {
         }
     }
     let host = backend::BuildHost::choose()?;
-    let work = package_dir.join("target").join("danger-cargo");
+    let (work, _lock) = crate::home::project_cache(&request.manifest)?;
     let graph = Graph::load(&request.manifest, &work, &request.selection)?;
     let root_pkg = graph.package(&graph.root)?;
     // Pick which target owns the module: explicit --lib/--bin, or prefer the target whose root

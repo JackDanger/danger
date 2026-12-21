@@ -41,9 +41,9 @@ danger="$root/target/release/danger"
 plan=()
 for example in "${examples[@]}"; do
   name=$(basename "${example%.dg}")
-  "$danger" emit "$example" > /dev/null || { echo "$name: danger emit failed" >&2; exit 1; }
+  generated=$("$danger" emit "$example") || { echo "$name: danger emit failed" >&2; exit 1; }
   cp -- "$example" "$work/src/$name.dg"
-  cp -- "$root/target/danger/$name/$name.rs" "$work/src/$name.rs"
+  cp -- "$generated/$name.rs" "$work/src/$name.rs"
   plan+=("$name:")
   for variant in $(sed -n 's/^variant \([A-Za-z_][A-Za-z0-9_]*\);.*/\1/p' "$example"); do
     plan+=("$name:$variant")

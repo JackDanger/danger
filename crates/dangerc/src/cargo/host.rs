@@ -233,12 +233,13 @@ pub fn copy_package(from: &Path, to: &Path) -> Result<(), String> {
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", from.display()))?;
         let name = entry.file_name();
-        if matches!(name.to_str(), Some("target" | ".git")) {
+        let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+        if kind.is_symlink() || matches!(name.to_str(), Some("target" | ".git" | ".env" | "node_modules")) {
             continue;
         }
         let path = entry.path();
         let destination = to.join(&name);
-        if path.is_dir() {
+        if kind.is_dir() && !path.join("CACHEDIR.TAG").is_file() {
             copy_package(&path, &destination)?;
         } else if path.is_file() {
             std::fs::copy(entry.path(), &destination).map_err(|e| format!("cannot copy {}: {e}", entry.path().display()))?;
