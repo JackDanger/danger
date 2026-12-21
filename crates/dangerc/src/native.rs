@@ -79,12 +79,28 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
     }
     out.push_str("        }\n    }\n}\n\n");
 
+    // Omit unused runtime services from both startup and the thread captures.
+    let mail = program.procs.iter().any(|p| p.mailbox.is_some());
+    let gated = program.procs.iter().any(|p| p.dormant);
+    let mut params = String::new();
+    let mut args = String::new();
+    if mail {
+        params.push_str(", __mailboxes: &'static danger_rt::native::Mailboxes<__Message>");
+        args.push_str(", mailboxes");
+    }
+    if gated {
+        params.push_str(", __gates: &'static danger_rt::native::Gates");
+        args.push_str(", gates");
+    }
     let aligned: Vec<String> = program.shared.iter().filter(|s| s.align.is_some()).map(|s| s.name.clone()).collect();
     for proc in &program.procs {
+        if specialize(proc) {
+            out.push_str("#[inline(always)]\n");
+        }
         let index = proc.index.as_ref().map(|(var, _, _)| format!(", {var}: usize")).unwrap_or_default();
         writeln!(
             out,
-            "fn proc_{}(__g: &'static Globals, __mailboxes: &'static danger_rt::native::Mailboxes<__Message>, __gates: &'static danger_rt::native::Gates, __me: usize{index}) {{",
+            "fn proc_{}(__g: &'static Globals{params}, __me: usize{index}) {{",
             proc.name
         )
         .unwrap();
@@ -100,31 +116,51 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
 
     out.push_str("fn main() {\n    let started = std::time::Instant::now();\n");
     out.push_str("    let globals: &'static Globals = Box::leak(Box::new(Globals::new()));\n");
-    out.push_str("    let mailboxes: &'static danger_rt::native::Mailboxes<__Message> = Box::leak(Box::new(danger_rt::native::Mailboxes::new(pid::total())));\n");
-    out.push_str("    let gates: &'static danger_rt::native::Gates = Box::leak(Box::new(danger_rt::native::Gates::new(pid::total())));\n");
-    out.push_str("    let mut waited_for = Vec::new();\n    let mut dormant: Vec<(usize, std::thread::JoinHandle<()>)> = Vec::new();\n");
+    if mail {
+        out.push_str("    let mailboxes: &'static danger_rt::native::Mailboxes<__Message> = Box::leak(Box::new(danger_rt::native::Mailboxes::new(pid::total())));\n");
+    }
+    if gated {
+        out.push_str("    let gates: &'static danger_rt::native::Gates = Box::leak(Box::new(danger_rt::native::Gates::new(pid::total())));\n");
+    }
+    out.push_str("    let mut waited_for: Vec<std::thread::JoinHandle<()>> = Vec::new();\n    let mut dormant: Vec<(usize, std::thread::JoinHandle<()>)> = Vec::new();\n");
     for proc in &program.procs {
         let n = &proc.name;
         let start = gen::index_start(proc);
-        let call = if proc.index.is_some() {
-            format!("proc_{n}(globals, mailboxes, gates, pid::base_{n}() + k, {start} + k)")
-        } else {
-            format!("proc_{n}(globals, mailboxes, gates, pid::base_{n}())")
-        };
-        writeln!(out, "    for k in 0..pid::count_{n}() {{").unwrap();
-        writeln!(out, "        let handle = std::thread::Builder::new().name(format!(\"{n}[{{k}}]\")).spawn(move || {call}).unwrap();").unwrap();
-        if proc.dormant && !proc.daemon {
-            writeln!(out, "        dormant.push((pid::base_{n}() + k, handle));").unwrap();
-        } else if !proc.daemon {
-            out.push_str("        waited_for.push(handle);\n");
+        // Separate spawn sites give rustc a constant worker index inside each closure.
+        let fixed = specialize(proc);
+        for k in 0..if fixed { 2 } else { 1 } {
+            if fixed {
+                writeln!(out, "    {{ let k = {k}usize;").unwrap();
+            } else {
+                writeln!(out, "    for k in 0..pid::count_{n}() {{").unwrap();
+            }
+            let offset = if fixed { format!("{k}usize") } else { "k".to_owned() };
+            let call = if proc.index.is_some() {
+                format!("proc_{n}(globals{args}, pid::base_{n}() + {offset}, {start} + {offset})")
+            } else {
+                format!("proc_{n}(globals{args}, pid::base_{n}())")
+            };
+            writeln!(out, "        let handle = std::thread::Builder::new().name(format!(\"{n}[{{k}}]\")).spawn(move || {call}).unwrap();").unwrap();
+            if proc.dormant && !proc.daemon {
+                writeln!(out, "        dormant.push((pid::base_{n}() + k, handle));").unwrap();
+            } else if !proc.daemon {
+                out.push_str("        waited_for.push(handle);\n");
+            }
+            out.push_str("    }\n");
         }
-        out.push_str("    }\n");
     }
     out.push_str("    for handle in waited_for { handle.join().expect(\"a process panicked\"); }\n");
-    out.push_str("    while let Some(at) = dormant.iter().position(|(pid, _)| gates.is_open(*pid)) {\n        dormant.swap_remove(at).1.join().expect(\"a process panicked\");\n    }\n");
+    if gated {
+        out.push_str("    while let Some(at) = dormant.iter().position(|(pid, _)| gates.is_open(*pid)) {\n        dormant.swap_remove(at).1.join().expect(\"a process panicked\");\n    }\n");
+    }
     writeln!(out, "    eprintln!(\"{name}: all non-daemon processes finished in {{:?}}\", started.elapsed());").unwrap();
     out.push_str("    std::process::exit(0);\n}\n");
     out
+}
+
+// Keep code growth bounded. Other ranges retain their original runtime bounds.
+fn specialize(proc: &Proc) -> bool {
+    matches!(&proc.index, Some((_, lo, hi)) if render(lo) == "0" && render(hi) == "2")
 }
 
 struct Emitter<'a> {

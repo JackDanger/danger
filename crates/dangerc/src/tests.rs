@@ -458,3 +458,15 @@ fn panicked_reads_as_a_method_of_the_process() {
     let rewritten = lexer::render(&crate::sugar::quantify(&tokens).unwrap());
     assert!(rewritten.matches(". panicked ( )").count() == 2 && rewritten.starts_with("( worker ["), "{rewritten}");
 }
+
+#[test]
+fn native_worker_pairs_have_constant_indices_and_no_unused_runtime_tables() {
+    let (pair, _) = compiles("proc worker[i in 0..2] { let x = i; }");
+    for k in 0..2 {
+        assert!(pair.contains(&format!("(0) as usize + {k}usize)")));
+    }
+    assert!(!pair.contains("Mailboxes::new("));
+    assert!(!pair.contains("Gates::new("));
+    let (other, _) = compiles("proc worker[i in 1..3] { let x = i; }");
+    assert!(other.contains("for k in 0..pid::count_worker()"));
+}
