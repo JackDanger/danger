@@ -54,7 +54,9 @@ In [gzippy](docs/gzippy-port.md#run-the-current-port), a compressor worker can c
 | Compression, level 6 | 994.45 | 891.21 |
 | Decompression | 263.84 | 264.54 |
 
-The scheduling changes saved 103 ms at level 6 and left decode time nearly unchanged. Both builds used rustc. The [raw samples and compiler comparison](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md) include Intel results and cases where portable Rattle or Danger LLVM took longer than rustc.
+The scheduling changes saved 103 ms at level 6 and left decode time nearly unchanged. Both builds used rustc.
+
+In a separate test on unchanged portable gzippy code, Danger LLVM used the [known length of array iterators](docs/llvm-backend.md#fixed-size-array-loops) to unroll a hot loop. Median level-1 time fell from 449 to 399 ms, an 11.1% reduction. The new compiler beat the previous one in 19 of 20 runs. [See the raw samples](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#how-the-compilers-compare) for Intel results and where Danger LLVM or Rattle took longer than rustc.
 
 ## See a lost update
 

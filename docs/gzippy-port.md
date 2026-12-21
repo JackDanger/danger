@@ -56,10 +56,21 @@ On eight AMD EPYC 7282 cores, the same Silesia input compressed at level 6 in
 12 paired runs. Decode medians were 264.54 and 263.84 ms, respectively.
 The updated code built through Cargo and through `danger build` produced
 identical binaries. The [results and raw samples](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md)
-also include an Intel repeat and separate measurements of rustc, Rattle
-and Danger LLVM on a common portable source tree. The
-[port guide](https://github.com/JackDanger/gzippy/blob/danger/danger/README.md)
-documents the remaining limitations of the Linux compiler builds.
+also include an Intel repeat.
+
+We also held the portable source fixed and changed the compiler. A
+[two-element array loop](llvm-backend.md#fixed-size-array-loops)
+in the fast parser now unrolls. At level 1 this saved 1.50 billion
+user instructions per run on AMD. The median dropped from 448.99 to
+399.09 ms. Rattle took 417.17 ms and rustc took 417.62 ms in that batch.
+In a second batch rustc finished 9 ms ahead of Danger LLVM. At level 6
+the change had little effect on the instruction count.
+
+The [Linux build instructions](https://github.com/JackDanger/gzippy/blob/danger/danger/README.md#building-with-rattle-on-linux)
+now work with the x86-64 code enabled. Use `--archless` when reproducing
+the portable tests. The Linux builds use the in-tree fork of Rattle,
+replacement dependencies and `--unproved`. The program's models and
+iterator proofs do not give a verdict on the whole executable.
 
 ## Original port assessment
 
@@ -244,7 +255,7 @@ nothing in this repo plans the work yet.
 
 | # | Need | Effort | Unblocks in gzippy | Planned? |
 |---|---|---|---|---|
-| 1 | **`mir-llvm` drops declarations added after the module header is written.** gzippy's LLVM build references `@rattle_input_bounds`, from `std::env`, undeclared, and fails to link. | small | the whole LLVM build of any program that reads the environment | new; appending the missing `external global` lines was enough to measure |
+| 1 | **Resolved.** Early `mir-llvm` builds lost declarations added after the module header was written. The current port links `@rattle_input_bounds` from `std::env` directly. | done | gzippy builds and runs without editing the generated IR | verified with the portable and x86-64 trees |
 | 2 | **Release speed on `mir-llvm` for gzippy's hot loops:** inflate's fast loop, Huffman decode, match copy, the LZ77 match finders, the bit writer. Measure on `bench-quiet.sh`, profile, fix. | medium to large | the release-speed rule, for every milestone | in part: `inbounds` waits on the proof in [llvm-backend.md](llvm-backend.md), Next 1, planned in [proof-track.md](proof-track.md) |
 | 3 | **Verdicts on gzippy's `unsafe` kernels.** Unchecked indexing, unaligned reads and raw-pointer loops need loop invariants proved by hand ([BY_HAND](../rattle/rattle/docs/BY_HAND.md)). Where no proof keeps the speed, the build ships `--unproved`, with [power.md](power.md)'s caveat. | large | a verdict on any release build; until then, M1 to M5 ship unproved | new for gzippy; the mechanism is Rattle's |
 | 4 | **Tree Borrows conformance of that code.** The LLVM path emits `noalias`, which assumes it, and only differential tests check it ([llvm-backend.md](llvm-backend.md), "The price"). Run gzippy's kernels under Miri with `-Zmiri-tree-borrows` before porting them. Run each `--lib` test alone with a time cap, as the run on CT 222 does, so one slow test can't hide the rest. A test that calls an oracle (zlib-ng, libdeflate) stops at that FFI call, and Miri doesn't run `asm!` or file mappings, so a kernel is covered only by a test without them. | medium | soundness of every LLVM release build | in part: the proof-track item in [llvm-backend.md](llvm-backend.md) |
