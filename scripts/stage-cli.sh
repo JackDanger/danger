@@ -33,7 +33,7 @@ for variant in atomic racy; do
 done
 # Run real checks with the compiler and cache unavailable. A missing or
 # stale bundled checker must fail the release before it reaches anyone.
-PATH= DANGER_TARGET_DIR="$work/unused" "$cli" demo --trace > "$work/demo"
+PATH='' DANGER_TARGET_DIR="$work/unused" "$cli" demo --trace > "$work/demo"
 grep -F "nothing_lost" "$work/demo" >/dev/null
 grep -F "Counterexample" "$work/demo" >/dev/null
 [[ ! -e $work/unused ]]

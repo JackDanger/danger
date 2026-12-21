@@ -6,7 +6,7 @@ version=0.1.9
 url_template='https://github.com/JackDanger/danger/releases/download/v{version}/{file}'
 url_template=${DANGER_RELEASE_URL:-$url_template}
 prefix=${DANGER_PREFIX:-$HOME/.danger}
-archive= sums=
+archive='' sums=''
 fail() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 usage='usage: install.sh [--prefix DIR] [--version VERSION] [--archive FILE --sums FILE]
 Installs Danger and its runtime under ~/.danger. Set DANGER_NO_RUSTUP=1 to
@@ -87,6 +87,8 @@ if [ -n "$ext" ]; then
   printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$dest/bin/danger.exe" > "$tmp/danger"
   chmod +x "$tmp/danger"
   mv -f "$tmp/danger" "$prefix/bin/danger"
+  printf '@echo off\r\n"%%~dp0..\\versions\\%s\\bin\\danger.exe" %%*\r\n' "$version" > "$tmp/danger.cmd"
+  mv -f "$tmp/danger.cmd" "$prefix/bin/danger.cmd"
 else
   ln -s "versions/$version" "$tmp/current"
   case $(uname -s) in
@@ -103,8 +105,10 @@ echo "Installed Danger $version in $prefix/bin"
 original_path=$PATH
 cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 if [ -z "$archive" ]; then
-  export PATH="$cargo_bin:$PATH"
-  if ! (rustc -V && cargo -V) >/dev/null 2>&1 && [ "${DANGER_NO_RUSTUP:-0}" != 1 ]; then
+  if ! (cd "$tmp" && rustc -V && cargo -V) >/dev/null 2>&1; then
+    export PATH="$cargo_bin:$PATH"
+  fi
+  if ! (cd "$tmp" && rustc -V && cargo -V) >/dev/null 2>&1 && [ "${DANGER_NO_RUSTUP:-0}" != 1 ]; then
     if [ -n "$ext" ]; then
       echo "For custom programs install Rust MSVC from https://rustup.rs and Visual Studio C++ Build Tools."
     else
@@ -126,13 +130,21 @@ if [ -z "$archive" ]; then
       ln -s "$prefix/bin/danger" "$local_bin/danger" || true
     fi
     if ! (PATH=$original_path; command -v danger >/dev/null &&
-          [ "$(command -v danger)" -ef "$prefix/bin/danger" ] &&
-          command -v rustc >/dev/null && command -v cargo >/dev/null); then
+          [ "$(command -v danger)" -ef "$prefix/bin/danger" ]) || [ "$PATH" != "$original_path" ]; then
+      # Leave an existing Rust toolchain in its original position on PATH.
+      printf -v line 'export PATH=%q:$PATH' "$prefix/bin"
+      if [ "$PATH" != "$original_path" ]; then
+        printf -v line 'export PATH=%q:%q:$PATH' "$prefix/bin" "$cargo_bin"
+      fi
       case ${SHELL:-} in
         */zsh) profile="${ZDOTDIR:-$HOME}/.zshrc" ;;
+        */fish)
+          profile="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+          printf -v line 'fish_add_path %q' "$prefix/bin"
+          if [ "$PATH" != "$original_path" ]; then printf -v line 'fish_add_path %q %q' "$prefix/bin" "$cargo_bin"; fi ;;
         *) profile="$HOME/.bashrc" ;;
       esac
-      printf -v line 'export PATH=%q:%q:$PATH' "$prefix/bin" "$cargo_bin"
+      mkdir -p "$(dirname "$profile")"
       if ! grep -Fqx "$line" "$profile" 2>/dev/null; then
         printf '\n%s\n' "$line" >> "$profile"
         echo "Added Danger to $profile."
@@ -142,11 +154,13 @@ if [ -z "$archive" ]; then
   fi
 fi
 cmd=danger
-if [ -n "$archive" ] || [ "${DANGER_NO_PATH:-0}" = 1 ]; then
+if [ -n "$archive" ] || [ "${DANGER_NO_PATH:-0}" = 1 ] ||
+   ! (PATH=$original_path; command -v danger >/dev/null && [ "$(command -v danger)" -ef "$prefix/bin/danger" ]); then
   printf -v cmd '%q' "$prefix/bin/danger"
 fi
 if "$prefix/bin/danger" --version >/dev/null 2>&1; then
-  printf '\nTry the lost-update demo\n  %s demo\n' "$cmd"
+  printf '\nSee a lost update, even without Rust\n  %s demo\n' "$cmd"
+  printf '\nCheck your toolchain\n  %s doctor\n' "$cmd"
 else
   printf '\nTry the counter\n  %s test %q\n' "$cmd" "$dest/lib/danger/examples/counter.dg"
 fi

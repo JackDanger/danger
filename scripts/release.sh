@@ -165,6 +165,7 @@ package() {
   sed -i -e 's/^edition\.workspace = true$/edition = "2021"/' -e '/^license\.workspace = true$/d' "$lib/crates/danger-rt/Cargo.toml"
   printf '[workspace]\nresolver = "2"\nmembers = ["crates/danger-rt"]\n' > "$lib/Cargo.toml"
   cp -R -- "$root/examples" "$lib/examples"
+  cp -- "$root/bench/agent/counter/counter.dg" "$lib/examples/counter.dg"
 
   local mir_llvm=$sources/tools/mir-llvm
   cp -- "$mir_llvm/compile.sh" "$mir_llvm/library.sh" "$toolchain/mir-llvm/"
