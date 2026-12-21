@@ -25,8 +25,17 @@ pub struct Output {
 }
 
 /// Runs `cargo check` on the graph's root package, which runs every build script, and returns
-/// what each printed, by package. `bin` limits the check to one binary.
-pub fn run(graph: &Graph, work: &Path, selection: &Selection, bin: Option<&str>, release: bool) -> Result<HashMap<String, Output>, String> {
+/// what each printed, by package. `bin` limits the check to one binary. When `allow_root_error`
+/// is set (for a root package containing `.dg` modules that rustc does not read), a compile error
+/// confined to the root crate is ignored once every build script and dependency succeeded.
+pub fn run(
+    graph: &Graph,
+    work: &Path,
+    selection: &Selection,
+    bin: Option<&str>,
+    release: bool,
+    allow_root_error: bool,
+) -> Result<HashMap<String, Output>, String> {
     let mut command = Command::new("cargo");
     command
         .args(["check", "--message-format=json-render-diagnostics", "--offline", "--locked", "--manifest-path"])
@@ -58,16 +67,25 @@ pub fn run(graph: &Graph, work: &Path, selection: &Selection, bin: Option<&str>,
         text
     });
     let mut outputs = HashMap::new();
+    let mut non_root_error = false;
     for line in BufReader::new(stdout).lines() {
         let line = line.map_err(|e| format!("cannot read cargo check's output: {e}"))?;
         let Ok(message) = Json::parse(&line) else { continue };
-        if message.get("reason").str() == Some("build-script-executed") {
-            outputs.entry(message.get("package_id").text().to_string()).or_insert_with(|| read_output(&message));
+        match message.get("reason").str() {
+            Some("build-script-executed") => {
+                outputs.entry(message.get("package_id").text().to_string()).or_insert_with(|| read_output(&message));
+            }
+            Some("compiler-message") if message.get("message").get("level").str() == Some("error") => {
+                if message.get("package_id").str() != Some(graph.root.as_str()) {
+                    non_root_error = true;
+                }
+            }
+            _ => {}
         }
     }
     let status = child.wait().map_err(|e| format!("cargo check failed: {e}"))?;
     let errors = errors.join().unwrap_or_default();
-    if !status.success() {
+    if !status.success() && !(allow_root_error && !non_root_error) {
         return Err(format!(
             "cargo check failed, so rustc rejects this package and its build scripts may not have run; Danger reads a subset of what rustc accepts:\n{errors}"
         ));

@@ -124,9 +124,9 @@ for entry in ${plan[*]}; do
     echo "MODEL BUILD FAILED" > "out/\$label.log"
     continue
   fi
-  timeout 120 $rattle interpret --model-heap --crate-name "\$name" --output "bin/\$label.end" "\${mirs[@]}" "bin/\$label.rtm" \
-    > "out/\$label.run" 2> "out/\$label.start" < /dev/null
-  options=\$(sed -n 's/^danger: explore //p' "out/\$label.start" | head -1)
+  timeout 120 $rattle interpret --explore --max-states 1 --model-heap --crate-name "\$name" --output "bin/\$label.end" "\${mirs[@]}" "bin/\$label.rtm" \
+    > "out/\$label.run" 2> "out/\$label.start" < /dev/null || true
+  options=\$(sed -n 's/^danger: explore //p' "out/\$label.run" "out/\$label.start" | head -1)
   if ! $rattle --help 2>&1 | grep -q -- --daemon; then
     options=\$(echo "\$options" | sed -E 's/--daemon [^ ]+//')
   fi

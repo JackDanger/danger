@@ -423,11 +423,21 @@ time, with atomics, futexes and deadlock detection. It needs four changes:
    - The explorer calls them through the interpreter, so a predicate is compiled by the same
      compiler as the code it judges.
 
-Fairness, liveness lassos, refinement checking and the `--spec` explorer move over from
-`danger-rt/src/check.rs`, rewritten in Rattle. Weak fairness, `~>` lassos and `eventually always`
-have (`--leads-to P,Q`, `--eventually-always P`, `--fair PROC,...`), and so do strong fairness
-(`--strong PROC,...`), daemons (`--daemon PROC,...`) and refinement (`--refines MAP,INIT,NEXT`);
-`--spec` has not.
+Fairness, liveness lassos, refinement checking and the `--spec` explorer have all moved over from
+`danger-rt/src/check.rs` into the fork: weak fairness, `~>` lassos and `eventually always`
+(`--leads-to P,Q`, `--eventually-always P`, `--fair PROC,...`), strong fairness
+(`--strong PROC,...`), daemons (`--daemon PROC,...`), refinement over both plain data and
+heap-allocated collections via `std::danger_aux::SpecImage` / `SpecCodec`
+(`--refines MAP,INIT,NEXT`), standalone TLA+ `--spec` exploration via `std::danger_aux::SpecCell`
+(`--feature <crate>/danger_spec_<NAME>`), and P-style monitors with `hot` states, `entry` blocks,
+and multiple monitors observing one event type.
+
+**Explorer performance:** the fork's explorer folds runtime internals (`heap`, `global`, `alloc`,
+`std::sync::arc`, `std::sync::once_lock`, `std::danger_aux`, `std::sync::mutex`, `os::lock`) as
+`--opaque`, takes the latest write inside opaque/runtime calls so mutex spin-loops
+(`os::lock::word::barge`) do not branch exponentially under weak memory, runs Danger startup
+spawning and post-`finish` thread teardown atomically, keeps model `until` spin-waits stateless,
+and runs standalone TLA+ spec actions as single atomic steps via `SpecCell`.
 
 **Where it stands:** [explorer.md](explorer.md) has what `rattle interpret --explore` does, its
 proof obligations, its runs on native programs and the prototype's examples, and its speed.
@@ -464,13 +474,26 @@ them into one workflow.
    while the remaining unconverted `.rs` crates still build unproved (or via `rustc` + `rattle shims`
    / `--hosted` boundaries), with clear reporting of which crates are proved vs. unproved.
 
-**Gate:**
-- Convert a real concurrent module inside an existing Rust Cargo project (first target: a scheduler
-  or ordered-writer module in `gzippy`) from `.rs` to `.dg` in place.
-- `danger check` model-checks the `.dg` module's invariants/liveness directly from the Cargo project.
-- `danger build --release --backend llvm` (and `--backend rattle-o3` where supported) compiles the
-  mixed `.rs` + `.dg` project into one binary that passes tests and does not regress speed against
-  `rustc -O`.
+**Status (implemented and gate-verified):**
+- **Multi-module `.dg` in the fork (`driver/src/modules*`, `expand/src/danger/`):** `mod foo;` in
+  any `.rs` or `.dg` file loads `foo.dg` or `foo/mod.dg`. Submodule `.dg` files keep `pub fn`
+  signatures untouched (fetching `__DgGlobals` via `OnceLock` `__dg_globals()`), emit
+  `pub fn __dg_run()` / `pub fn __dg_model_main()` instead of `fn main()`, and carry their full
+  module path (`crate::sub::...`) into explorer options.
+- **Mixed Cargo CLI (`crates/dangerc/src/cargo/`, `scripts/cargo-check.sh`):**
+  `danger build/run/check/test <Cargo.toml>` support mixed `.rs` + `.dg` packages, including
+  `--module`, `--spec`, `--variant`, `--fine`, and `--target aarch64` (`--backend llvm`).
+  Verified end-to-end on `examples/mixed_cargo` (3/3 checks pass + native x86-64 release binary).
+- **F4 Gate on `gzippy` (`src/infra/reorder_window.dg`):** ported `gzippy`'s bounded
+  reorder-window scheduler protocol into `src/infra/reorder_window.dg` wired directly into
+  `src/infra/scheduler.rs`. Exhaustively verified all 5 checks with zero preemption cap
+  (`pass`: 48,059 states PASS; `inject_write_error`: 25,556 states PASS; `no_window_wait`:
+  `no_slot_race` violated in 140 states / 0.18s; `skip_cancel_on_error`: P-monitor `SlotLifecycle`
+  liveness violated in 20,341 states / 17.0s; `--spec ReorderWindow`: 4,297 states / 1.99s PASS),
+  built the full mixed `.rs` + `.dg` `gzippy` binary via `mir-llvm`, passed 182/182 identical
+  decode cases on `m1-gate.sh` at both `-p1` and `-p16`, and matched pre-`.dg` LLVM release speed
+  on 203 MiB `silesia.tar` (`c1`: 0.536s vs 0.538s; `d4`: 0.212s vs 0.223s — zero release
+  overhead from `aux`, `spec`, `refines`, and `monitor`).
 
 ### F5: queries
 

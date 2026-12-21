@@ -23,6 +23,7 @@ pub use metadata::Selection;
 use rewrite::{Rewriter, Scope, OUT_COPY};
 
 const BUILD_SCRIPT: &str = include_str!("../../../../scripts/cargo-build.sh");
+const CHECK_SCRIPT: &str = include_str!("../../../../scripts/cargo-check.sh");
 const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
 
 /// What `danger build` was asked to build from a Cargo package.
@@ -32,10 +33,135 @@ pub struct Request {
     /// Compile the package's library and every crate below it, and link nothing.
     pub lib: bool,
     pub backend: Backend,
+    pub target: backend::Target,
     pub release: bool,
     pub target_cpu: Option<String>,
     pub output: Option<PathBuf>,
     pub selection: Selection,
+}
+
+/// What `danger check` / `danger test` was asked to model-check inside a Cargo package.
+pub struct CheckRequest {
+    pub manifest: PathBuf,
+    pub module: Option<String>,
+    pub spec: Option<String>,
+    pub variants: Vec<String>,
+    pub fine: bool,
+    pub bin: Option<String>,
+    pub lib: bool,
+    pub selection: Selection,
+    pub passthrough: Vec<String>,
+    /// When true, stream the explorer's output directly to stdout/stderr.
+    pub stream: bool,
+}
+
+/// The result of model-checking one Danger module inside a Cargo package.
+pub struct CheckOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Every `.dg` module under `package_dir/src`, as `(module_path, file_path)` pairs.
+/// `src/foo.dg` -> `"foo"`, `src/foo/mod.dg` -> `"foo"`, `src/a/b.dg` -> `"a::b"`,
+/// `src/lib.dg` or `src/main.dg` -> `""`.
+pub fn dg_modules(package_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let src = package_dir.join("src");
+    if !src.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    fn walk(src: &Path, dir: &Path, found: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+        let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        for entry in entries {
+            let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
+            if path.is_dir() {
+                walk(src, &path, found)?;
+            } else if path.extension().is_some_and(|ext| ext == "dg") {
+                let rel = path.strip_prefix(src).unwrap_or(&path);
+                let mut parts: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .collect();
+                if let Some(last) = parts.last_mut() {
+                    if let Some(stem) = last.strip_suffix(".dg") {
+                        *last = stem.to_string();
+                    }
+                }
+                if parts.len() == 1 && matches!(parts[0].as_str(), "lib" | "main") {
+                    parts.clear();
+                } else if parts.last().is_some_and(|last| last == "mod") {
+                    parts.pop();
+                }
+                found.push((parts.join("::"), path));
+            }
+        }
+        Ok(())
+    }
+    walk(&src, &src, &mut found)?;
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
+/// Rewrites a crate root so `main()` calls `crate::<module>::__dg_model_main()` instead of its
+/// normal entry point, keeping all sibling modules and `crate::` items intact.
+fn rewrite_main_for_model(text: &str, module: &str) -> String {
+    if module.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    if let Ok(tokens) = tokens::Tokens::lex(text) {
+        let mut depth: usize = 0;
+        let mut replace_span: Option<(usize, usize)> = None;
+        for i in 0..tokens.len() {
+            match tokens.kind(i) {
+                Some(tokens::Kind::Open(_)) => depth += 1,
+                Some(tokens::Kind::Close(_)) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0
+                && tokens.is_ident(i, "fn")
+                && tokens.is_ident(i + 1, "main")
+                && tokens.kind(i + 2) == Some(tokens::Kind::Open(b'('))
+            {
+                let tok = &tokens.list[i + 1];
+                replace_span = Some((tok.start, tok.end));
+                break;
+            }
+        }
+        if let Some((start, end)) = replace_span {
+            out.replace_range(start..end, "__dg_orig_main");
+        }
+    }
+    out.push_str(&format!("\n#[allow(dead_code)]\nfn main() {{\n    crate::{module}::__dg_model_main();\n}}\n"));
+    out
+}
+
+/// Promotes private `mod <seg>;` declarations along a nested module path `a::b` to `pub(crate) mod`
+/// inside the prepared copy so `crate::a::b::__dg_model_main()` is reachable from the crate root.
+fn promote_module_visibility(unit_dir: &Path, root_folder: &Path, module: &str) {
+    let segments: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return;
+    }
+    let mut folder = unit_dir.join(root_folder);
+    for window in segments.windows(2) {
+        let parent = window[0];
+        let child = window[1];
+        let candidates = [folder.join(format!("{parent}.rs")), folder.join(parent).join("mod.rs")];
+        for file in candidates {
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                let needle = format!("mod {child};");
+                let pub_needle = format!("pub mod {child};");
+                let pub_crate = format!("pub(crate) mod {child};");
+                if text.contains(&needle) && !text.contains(&pub_needle) && !text.contains(&pub_crate) {
+                    let updated = text.replacen(&needle, &pub_crate, 1);
+                    let _ = std::fs::write(&file, updated);
+                }
+            }
+        }
+        folder = folder.join(parent);
+    }
 }
 
 /// The manifest that a path names: a `Cargo.toml`, or a folder that has one.
@@ -265,13 +391,26 @@ struct Prepared {
 
 /// Writes each unit's source, its procedural macros expanded, with `crates.tsv` and
 /// `options.txt`, into `work/prepared`.
-fn prepare(graph: &Graph, request: &Request, work: &Path, units: &[Unit], outputs: &HashMap<String, scripts::Output>, programs: &HashMap<String, PathBuf>, definitions: &HashMap<String, Vec<host::MacroDef>>) -> Result<Prepared, String> {
+fn prepare(
+    graph: &Graph,
+    release: bool,
+    work: &Path,
+    units: &[Unit],
+    outputs: &HashMap<String, scripts::Output>,
+    programs: &HashMap<String, PathBuf>,
+    definitions: &HashMap<String, Vec<host::MacroDef>>,
+    model_check: Option<(&str, &[String], Option<&str>)>,
+) -> Result<Prepared, String> {
     let dir = work.join("prepared");
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     let mut crates = String::new();
     let mut options: Vec<String> = Vec::new();
     let mut expanders = HashMap::new();
     let mut expansions = 0;
-    for unit in units {
+    let last_index = units.len().saturating_sub(1);
+    for (unit_index, unit) in units.iter().enumerate() {
         let package: &Package = graph.package(&unit.package)?;
         let copy = dir.join("units").join(&unit.name);
         host::copy_package(&package.dir, &copy)?;
@@ -293,7 +432,7 @@ fn prepare(graph: &Graph, request: &Request, work: &Path, units: &[Unit], output
             }
             None => None,
         };
-        let mut scope = Scope { cfg: cfg_of(graph, output, &unit.package, request.release)?, out_dir, ..Scope::default() };
+        let mut scope = Scope { cfg: cfg_of(graph, output, &unit.package, release)?, out_dir, ..Scope::default() };
         for (extern_name, dep_package) in &unit.dep_packages {
             scope.reach.insert(extern_name.clone(), macro_reach(graph, dep_package));
         }
@@ -321,6 +460,24 @@ fn prepare(graph: &Graph, request: &Request, work: &Path, units: &[Unit], output
             }
         }
         expansions += rewriter.expansions;
+
+        if unit_index == last_index {
+            if let Some((module, variants, spec)) = model_check {
+                let copy_root = copy.join(&relative);
+                let current = std::fs::read_to_string(&copy_root).map_err(|e| format!("cannot read {}: {e}", copy_root.display()))?;
+                let rewritten = rewrite_main_for_model(&current, module);
+                std::fs::write(&copy_root, rewritten).map_err(|e| format!("cannot write {}: {e}", copy_root.display()))?;
+                promote_module_visibility(&copy, &root_folder, module);
+                for variant in variants {
+                    options.push("--feature".to_string());
+                    options.push(format!("{}/{variant}", unit.name));
+                }
+                if let Some(spec) = spec {
+                    options.push("--feature".to_string());
+                    options.push(format!("{}/danger_spec_{spec}", unit.name));
+                }
+            }
+        }
 
         let name = &unit.name;
         let below: Vec<&str> = unit.deps.iter().map(|(_, dep)| dep.as_str()).collect();
@@ -357,7 +514,7 @@ fn prepare(graph: &Graph, request: &Request, work: &Path, units: &[Unit], output
                 add("--env", format!("{name}/{key}={value}"));
             }
         }
-        if request.release {
+        if release {
             add("--no-debug-assertions", name.clone());
         }
     }
@@ -388,7 +545,7 @@ fn on_build_host(prepared: &Prepared, request: &Request, work: &Path) -> Result<
         return Err(format!("tar could not pack {}", prepared.dir.display()));
     }
     let bytes = std::fs::read(&archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
-    let mut flags = format!(" --backend {}", request.backend.name());
+    let mut flags = format!(" --backend {} --target {}", request.backend.name(), request.target.name());
     if request.release {
         flags.push_str(" --release");
     }
@@ -486,21 +643,30 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
     let package_dir = request.manifest.parent().map(Path::to_path_buf).unwrap_or_default();
     let work = package_dir.join("target").join("danger-cargo");
     let graph = Graph::load(&request.manifest, &work, &request.selection)?;
+    let root_pkg = graph.package(&graph.root)?;
+    let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
     eprintln!("danger: cargo vendor and metadata {:.1} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len());
     if request.backend == Backend::Rustc {
+        if has_dg {
+            return Err(
+                "this Cargo package contains Danger (.dg) modules, which rustc does not read directly; \
+                 build it with --backend llvm, --backend rattle-o3, or --backend rattle"
+                    .to_string(),
+            );
+        }
         let built = with_cargo(&graph, request, &work)?;
         return Ok((!request.lib).then_some(built));
     }
     let (units, macros) = units(&graph, request)?;
     let started = Instant::now();
     let bin_name = if request.lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
-    let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), request.release)?;
+    let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), request.release, has_dg)?;
     eprintln!("danger: build scripts (cargo check) {:.1} s, {} ran", started.elapsed().as_secs_f64(), outputs.len());
     let started = Instant::now();
     let crates = host::build(&graph, &outputs, &work, &macros)?;
     let programs: HashMap<String, PathBuf> = crates.iter().map(|(id, found)| (id.clone(), found.expander.clone())).collect();
     let definitions: HashMap<String, Vec<host::MacroDef>> = crates.iter().map(|(id, found)| (id.clone(), found.definitions.clone())).collect();
-    let prepared = prepare(&graph, request, &work, &units, &outputs, &programs, &definitions)?;
+    let prepared = prepare(&graph, request.release, &work, &units, &outputs, &programs, &definitions, None)?;
     eprintln!(
         "danger: {} procedural macro crates, {} expansions, {} crates prepared {:.1} s",
         crates.len(),
@@ -528,9 +694,162 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
     Ok(Some(output))
 }
 
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\"'\"'"))
+}
+
+/// Model-checks one `.dg` module inside a Cargo package on the build host.
+pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
+    let started = Instant::now();
+    let package_dir = request.manifest.parent().map(Path::to_path_buf).unwrap_or_default();
+    let work = package_dir.join("target").join("danger-cargo");
+    let graph = Graph::load(&request.manifest, &work, &request.selection)?;
+    let root_pkg = graph.package(&graph.root)?;
+    let modules = dg_modules(&root_pkg.dir)?;
+    if modules.is_empty() {
+        return Err(format!(
+            "{} has no .dg modules under src/. Port a module to .dg (e.g., src/scheduler.dg) and declare `mod scheduler;` in your Rust crate to check it.",
+            root_pkg.name
+        ));
+    }
+    let chosen_module = match &request.module {
+        Some(wanted) => {
+            let normalized = wanted.trim().trim_start_matches("crate::").trim_end_matches(".dg").replace('/', "::");
+            if modules.iter().any(|(name, _)| name == &normalized) {
+                normalized
+            } else {
+                let listed: Vec<&str> = modules.iter().map(|(n, _)| if n.is_empty() { "<root>" } else { n.as_str() }).collect();
+                return Err(format!(
+                    "{} has no .dg module `{wanted}`; found: {}",
+                    root_pkg.name,
+                    listed.join(", ")
+                ));
+            }
+        }
+        None if modules.len() == 1 => modules[0].0.clone(),
+        None => {
+            let listed: Vec<&str> = modules.iter().map(|(n, _)| if n.is_empty() { "<root>" } else { n.as_str() }).collect();
+            return Err(format!(
+                "{} has several .dg modules ({}); pick one with `--module NAME`, or run `danger test {}` to check all of them",
+                root_pkg.name,
+                listed.join(", "),
+                request.manifest.display()
+            ));
+        }
+    };
+
+    // Pick which target owns the module: explicit --lib/--bin, or prefer the target whose root
+    // mentions the top-level module segment, falling back to lib if present else the sole bin.
+    let top_segment = chosen_module.split("::").next().unwrap_or("");
+    let target_mentions = |target: &Target| -> bool {
+        if top_segment.is_empty() {
+            return target.root.extension().is_some_and(|e| e == "dg");
+        }
+        std::fs::read_to_string(&target.root)
+            .ok()
+            .is_some_and(|text| text.contains(&format!("mod {top_segment};")) || text.contains(&format!("mod {top_segment} ")))
+    };
+    let (use_lib, use_bin) = if request.lib {
+        (true, None)
+    } else if let Some(bin) = &request.bin {
+        (false, Some(bin.clone()))
+    } else if root_pkg.lib.as_ref().is_some_and(target_mentions) {
+        (true, None)
+    } else if let Some(bin) = root_pkg.bins.iter().find(|b| target_mentions(b)) {
+        (false, Some(bin.name.clone()))
+    } else if root_pkg.lib.is_some() {
+        (true, None)
+    } else if root_pkg.bins.len() == 1 {
+        (false, Some(root_pkg.bins[0].name.clone()))
+    } else {
+        return Err(format!(
+            "{} has multiple targets; pass --lib or --bin NAME to select where `{chosen_module}` lives",
+            root_pkg.name
+        ));
+    };
+
+    let dummy_build = Request {
+        manifest: request.manifest.clone(),
+        bin: use_bin.clone(),
+        lib: use_lib,
+        backend: Backend::Llvm,
+        target: backend::Target::X86_64,
+        release: false,
+        target_cpu: None,
+        output: None,
+        selection: request.selection.clone(),
+    };
+    let (units, macros) = units(&graph, &dummy_build)?;
+    let bin_name = if use_lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
+    let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), false, true)?;
+    let crates = host::build(&graph, &outputs, &work, &macros)?;
+    let programs: HashMap<String, PathBuf> = crates.iter().map(|(id, found)| (id.clone(), found.expander.clone())).collect();
+    let definitions: HashMap<String, Vec<host::MacroDef>> = crates.iter().map(|(id, found)| (id.clone(), found.definitions.clone())).collect();
+    let prepared = prepare(
+        &graph,
+        false,
+        &work,
+        &units,
+        &outputs,
+        &programs,
+        &definitions,
+        Some((chosen_module.as_str(), &request.variants, request.spec.as_deref())),
+    )?;
+    if request.stream {
+        let label = if chosen_module.is_empty() { root_pkg.name.as_str() } else { chosen_module.as_str() };
+        eprintln!(
+            "danger: checking `{label}` ({} crates prepared in {:.1} s)",
+            units.len(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+
+    let archive = work.join("crates.tar.gz");
+    let status = Command::new("tar")
+        .arg("-C")
+        .arg(&prepared.dir)
+        .arg("-czf")
+        .arg(&archive)
+        .args(["units", "crates.tsv", "options.txt"])
+        .status()
+        .map_err(|e| format!("cannot run tar: {e}"))?;
+    if !status.success() {
+        return Err(format!("tar could not pack {}", prepared.dir.display()));
+    }
+    let bytes = std::fs::read(&archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
+    let fine_flag = if request.fine { " --fine" } else { "" };
+    let extra_args: String = request.passthrough.iter().map(|a| format!(" {}", shell_quote(a))).collect();
+    let program = &prepared.program;
+    let script = format!(
+        "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"$builds/cargo-check-{program}.XXXXXX\")\n\
+         trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
+         base64 -d > \"$dir/crates.tar.gz\" <<'{END_OF_TEXT}'\n{}{END_OF_TEXT}\n\
+         tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
+         cat > \"$dir/cargo-check.sh\" <<'{END_OF_TEXT}'\n{CHECK_SCRIPT}{END_OF_TEXT}\n\
+         bash \"$dir/cargo-check.sh\"{fine_flag} \"$dir\" --{extra_args}\n",
+        base64(&bytes)
+    );
+    let host = backend::BuildHost::choose()?;
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(&host.shell).envs(host.environment.clone()).stdin(Stdio::piped());
+    if !request.stream {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let mut shell = command.spawn().map_err(|e| format!("cannot start the build shell `{}`: {e}", host.shell))?;
+    let mut input = shell.stdin.take().ok_or("the build shell has no standard input")?;
+    let writer = std::thread::spawn(move || input.write_all(script.as_bytes()));
+    let output = shell.wait_with_output().map_err(|e| format!("the build shell `{}` failed: {e}", host.shell))?;
+    writer.join().map_err(|_| "sending the check failed".to_string())?.map_err(|e| format!("cannot send the check to `{}`: {e}", host.shell))?;
+    Ok(CheckOutput {
+        exit_code: output.status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{base64, macro_use_crates};
+    use super::{base64, macro_use_crates, rewrite_main_for_model};
 
     #[test]
     fn encodes_as_base64_does() {
@@ -544,5 +863,18 @@ mod tests {
     fn finds_macro_use_crates() {
         let root = "#[macro_use]\nextern crate serde_derive;\n#[macro_use] #[allow(unused)] pub extern crate log;\nextern crate other;";
         assert_eq!(macro_use_crates(root), vec!["serde_derive", "log"]);
+    }
+
+    #[test]
+    fn rewrites_root_main_for_dg_model_check() {
+        let bin = "mod counter;\nfn main() {\n    println!(\"{}\", counter::get());\n}\n";
+        let out = rewrite_main_for_model(bin, "counter");
+        assert!(out.contains("fn __dg_orig_main()"));
+        assert!(out.contains("fn main() {\n    crate::counter::__dg_model_main();\n}"));
+
+        let lib = "pub mod ring;\n";
+        let out_lib = rewrite_main_for_model(lib, "ring");
+        assert!(!out_lib.contains("__dg_orig_main"));
+        assert!(out_lib.contains("crate::ring::__dg_model_main();"));
     }
 }

@@ -92,11 +92,29 @@ Measured on an Apple M1 Pro running macOS 27.2.1 arm64 with Go 1.26.3
 (`go build`), Rust 1.100.1 (`rustc -O`) and Danger (`--release --backend rustc`).
 Go uses two goroutines. Rust and Danger use two worker threads.
 
+## Incremental adoption in Rust Cargo projects
+
+You can adopt Danger one module at a time inside an existing Rust Cargo package. Place a `.dg`
+module alongside your `.rs` files (for example `src/work_queue.dg`) and declare `mod work_queue;`
+from Rust. Public functions keep their exact Rust signatures, and `aux`, `spec`, `refines`, and
+`monitor` code erases completely from native release builds:
+
+```sh
+./danger test examples/mixed_cargo                           # checks every expect + TLA+ spec
+./danger check examples/mixed_cargo                          # explores work_queue.dg directly
+./danger check examples/mixed_cargo --spec WorkAccounting    # explores the TLA+ spec standalone
+./danger build examples/mixed_cargo --backend llvm --release # compiles .rs + .dg to x86-64 native
+```
+
+See [examples/mixed_cargo](examples/mixed_cargo) for a complete working mixed `.rs` + `.dg` Cargo
+project combining invariants, TLA+ `spec` + `refines`, and a P-style `hot state` liveness monitor.
+
 ## Verdicts
 
-The commands above use the reference prototype. The [Rattle fork](docs/rattle-fork.md)
-has a separate [bounded explorer](docs/explorer.md). Its `INCOMPLETE` result means
-there may be schedules left to check.
+The single-file commands above use the reference prototype. The [Rattle fork](docs/rattle-fork.md)
+provides multi-module `.dg` inside Cargo crates, TLA+ `spec`/`refines`/`--spec`, P-style monitors
+(`hot`, `entry`, multi-monitor), and an MIR [explorer](docs/explorer.md) over the same MIR the
+native build compiles.
 
 On supported x86-64 builds, Rattle can also require a memory-safety proof before
 linking. That check answers a different question from whether the queue delivers

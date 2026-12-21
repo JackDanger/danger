@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: cargo-build.sh --backend rattle|rattle-o3|llvm [--release] [--target-cpu NAME] [--check] DIR OUTPUT
+usage="usage: cargo-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--check] DIR OUTPUT
 
 Builds a Cargo package that \`danger build\` prepared, with the Rattle fork, on the build host.
 DIR holds:
@@ -13,10 +13,11 @@ With --release, the crates and the standard library are built without debug asse
 --check, each crate is compiled through its bodies, nothing is linked, and OUTPUT says compiled.
   RATTLE, RATTLE_SOURCES, RATTLE_LIBRARY, MIR_LLVM and MIR_CACHE as in rattle-build.sh"
 
-backend= release= target_cpu= check= positional=()
+backend= target=x86_64 release= target_cpu= check= positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
+    --target) target=$2; shift 2 ;;
     --release) release=1; shift ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
     --check) check=1; shift ;;
@@ -46,8 +47,30 @@ toolchain_inputs=("$rattle")
 [ ! -e "$bazel_library/std/std.rti" ] || toolchain_inputs+=("$bazel_library/std/std.rti")
 toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
 library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
-"$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
-  --output "$library"
+if [ -x "$mir_llvm/library.sh" ] && [ -e "$bazel_library/std/std.rti" ]; then
+  "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
+    --output "$library" 2>/dev/null || rm -rf "$library"
+fi
+if [ ! -s "$library/std/std.rtm" ]; then
+  mkdir -p "$library"
+  declare -A below_lib=([core]="" [os]="core" [access]="core os" [heap]="core access os" [global]="core" [alloc]="core global" [std]="core access alloc global heap os")
+  lib_release=()
+  [ -z "$release" ] || lib_release=(--no-debug-assertions)
+  for c in "${crates[@]}"; do
+    mkdir -p "$library/$c"
+    lib_ifaces=()
+    for b in ${below_lib[$c]}; do
+      lib_ifaces+=(--interface "$library/$b/$b.rti" --codegen-interface "$library/$b/$b.rtc")
+    done
+    lib_flags=()
+    [ -z "$release" ] || lib_flags=(--no-debug-assertions "$c")
+    lib_root="$sources/library/$c/src/lib.rt"
+    "$rattle" interface --library-crates "$crate_list" --crate-name "$c" "${lib_flags[@]}" "${lib_ifaces[@]}" \
+      --output "$library/$c/$c.rti" --codegen-output "$library/$c/$c.rtc" "$lib_root"
+    "$rattle" mir --library-crates "$crate_list" --crate-name "$c" "${lib_flags[@]}" "${lib_ifaces[@]}" \
+      --output "$library/$c/$c.rtm" "$lib_root"
+  done
+fi
 
 options=()
 while IFS= read -r word; do [ -z "$word" ] || options+=("${word//@DIR@/$dir}"); done < "$dir/options.txt"
@@ -106,5 +129,5 @@ if [ -n "$check" ]; then
   echo compiled > "$output"
   exit 0
 fi
-MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$program" --target x86_64 \
+MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$program" --target "$target" \
   --output "$output" "${library_mir[@]}" "${mirs[@]}"

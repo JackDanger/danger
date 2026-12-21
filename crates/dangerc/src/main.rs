@@ -64,16 +64,21 @@ const USAGE: &str = "usage:
       x86-64 with any back end but rustc has a verdict unless --unproved is given, and links a
       library proved without debug assertions; the library's own arithmetic, such as an integer
       sum, still panics on overflow, which Rust's rule also allows.
-  danger build <Cargo.toml or folder> [--bin NAME | --lib] [--backend NAME] [--release]
-               [--target-cpu NAME] [--features LIST] [--no-default-features] [--output PATH]
+  danger build <Cargo.toml or folder> [--bin NAME | --lib] [--backend NAME] [--target NAME]
+               [--release] [--target-cpu NAME] [--features LIST] [--no-default-features]
+               [--output PATH]
   danger run <Cargo.toml or folder> [same options] [-- program arguments]
-      Build a Cargo package, unproved, with every crate it depends on. Cargo vendors the
-      dependencies, as Cargo.lock pins them, and runs their build scripts (cargo check); each
-      script's cfgs, environment and OUT_DIR reach the fork. Procedural macros run on this host,
-      compiled by rustc against proc-macro2, and the fork reads what they write. The fork then
-      compiles every crate on the build host with rattle, rattle-o3 or llvm; rustc is plain
-      `cargo build`. --lib compiles the package's library and links nothing.
-      docs/rust-reach.md describes it, and what it can't build.
+  danger check <Cargo.toml or folder> [--module NAME] [--spec NAME] [--variant NAME]... [--fine]
+               [--bin NAME | --lib] [--features LIST] [--no-default-features] [-- explorer options]
+  danger test <Cargo.toml or folder> [--quick] [--bin NAME | --lib] [--features LIST]
+              [--no-default-features] [-- explorer options]
+      Build or model-check a Cargo package — including mixed Rust (.rs) and Danger (.dg) modules.
+      Cargo vendors the dependencies, as Cargo.lock pins them, and runs their build scripts;
+      procedural macros run on this host, and the fork compiles every crate on the build host with
+      rattle, rattle-o3 or llvm (rustc is plain `cargo build`, for pure-Rust packages). `danger check`
+      model-checks a `.dg` module inside the Cargo package (auto-selected when there is one, or
+      picked with `--module`), and `danger test` checks every `expect` and `spec` across all `.dg`
+      modules in the package. docs/rust-reach.md and docs/rattle-fork.md describe it.
   danger emit <file.dg> [--variant NAME]... [--model NAME]
       Write the generated Rust for both builds and print where it went.
 
@@ -94,6 +99,7 @@ struct Invocation {
     variants: Vec<String>,
     model: Option<String>,
     spec: Option<String>,
+    module: Option<String>,
     fine: bool,
     quick: bool,
     backend: Backend,
@@ -120,14 +126,14 @@ fn parse_args() -> Result<Invocation, String> {
         return Err(format!("unknown command `{command}`: use {COMMANDS}\n\n{}", usage()));
     }
     let file = PathBuf::from(args.next().ok_or_else(|| {
-        if matches!(command.as_str(), "build" | "run") {
+        if matches!(command.as_str(), "build" | "run" | "check" | "test") {
             format!("`danger {command}` needs a .dg file or a Cargo package, as in `danger {command} examples/peterson.dg` or `danger {command} Cargo.toml`")
         } else {
             format!("`danger {command}` needs a .dg file, as in `danger {command} examples/peterson.dg`")
         }
     })?);
     if cargo::manifest_of(&file).is_none() && file.extension().is_none_or(|e| e != "dg") {
-        if matches!(command.as_str(), "build" | "run") {
+        if matches!(command.as_str(), "build" | "run" | "check" | "test") {
             return Err(format!(
                 "`danger {command}` takes a .dg file, a Cargo.toml, or a folder with one, and {} is none of those (options go after the path, as in `danger {command} FILE.dg --variant NAME`)",
                 file.display()
@@ -144,6 +150,7 @@ fn parse_args() -> Result<Invocation, String> {
         variants: Vec::new(),
         model: None,
         spec: None,
+        module: None,
         fine: false,
         quick: false,
         backend: Backend::Rustc,
@@ -162,6 +169,7 @@ fn parse_args() -> Result<Invocation, String> {
             "--variant" => invocation.variants.push(args.next().ok_or("--variant takes a name")?),
             "--model" => invocation.model = Some(args.next().ok_or("--model takes a name")?),
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
+            "--module" => invocation.module = Some(args.next().ok_or("--module takes a module path")?),
             "--fine" => invocation.fine = true,
             "--quick" => invocation.quick = true,
             "--backend" => invocation.backend = Backend::parse(&args.next().ok_or("--backend takes a name")?)?,
@@ -350,23 +358,40 @@ impl Source {
     }
 }
 
-/// `danger build` and `danger run` of a Cargo package.
+/// `danger build`, `danger run`, `danger check`, and `danger test` of a Cargo package.
 fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, String> {
-    if !matches!(invocation.command.as_str(), "build" | "run") {
-        return Err(format!("danger {} reads a .dg file; a Cargo package takes build or run", invocation.command));
+    match invocation.command.as_str() {
+        "check" => {
+            let output = cargo::check(&cargo::CheckRequest {
+                manifest,
+                module: invocation.module.clone(),
+                spec: invocation.spec.clone(),
+                variants: invocation.variants.clone(),
+                fine: invocation.fine,
+                bin: invocation.bin.clone(),
+                lib: invocation.lib,
+                selection: invocation.selection.clone(),
+                passthrough: invocation.passthrough.clone(),
+                stream: true,
+            })?;
+            return Ok(ExitCode::from(output.exit_code as u8));
+        }
+        "test" => return test_cargo(invocation, manifest),
+        "build" | "run" => {}
+        other => return Err(format!("danger {other} reads a .dg file; a Cargo package takes build, run, check or test")),
     }
     if invocation.verdict == Some(true) {
         return Err("a Cargo build is unproved for now: a verdict over crates from crates.io needs proofs of their unsafe code (docs/rust-reach.md)".to_string());
     }
     if !invocation.variants.is_empty() {
-        return Err("a Cargo build has no variants".to_string());
+        return Err("a Cargo build has no variants; use --features or `danger check --variant`".to_string());
     }
-    if invocation.backend == Backend::Rustc {
-        if let Some(target) = invocation.target.filter(|&t| t != Target::host()) {
-            return Err(format!("the rustc back end builds for this machine only, not {}", target.name()));
-        }
-    } else if matches!(invocation.target, Some(Target::Aarch64)) {
-        return Err("a Cargo build with the fork targets x86-64 only".to_string());
+    let target = invocation.target.unwrap_or(if invocation.backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
+    if invocation.backend == Backend::Rustc && target != Target::host() {
+        return Err(format!("the rustc back end builds for this machine only, not {}", target.name()));
+    }
+    if target == Target::Aarch64 && matches!(invocation.backend, Backend::Rattle | Backend::RattleO3) {
+        return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", invocation.backend.name()));
     }
     if invocation.lib && (invocation.bin.is_some() || invocation.command == "run") {
         return Err("--lib builds no program, so it takes neither --bin nor run".to_string());
@@ -376,6 +401,7 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         bin: invocation.bin.clone(),
         lib: invocation.lib,
         backend: invocation.backend,
+        target,
         release: invocation.release,
         target_cpu: invocation.target_cpu.clone(),
         output: invocation.output.clone(),
@@ -389,8 +415,100 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         println!("{}", executable.display());
         return Ok(ExitCode::SUCCESS);
     }
-    let status = Command::new(&executable).args(&invocation.passthrough).status().map_err(|e| format!("cannot run {}: {e}", executable.display()))?;
+    let status = if target != Target::host() {
+        Command::new(format!("qemu-{}", target.name())).arg(&executable).args(&invocation.passthrough).status()
+    } else {
+        Command::new(&executable).args(&invocation.passthrough).status()
+    }
+    .map_err(|e| format!("cannot run {}: {e}", executable.display()))?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+/// `danger test` of a Cargo package: checks every `expect` (and every `spec` with properties) in
+/// each `.dg` module of the package using the fork's MIR explorer.
+fn test_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, String> {
+    let package_dir = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
+    let modules = cargo::dg_modules(&package_dir)?;
+    if modules.is_empty() {
+        return Err(format!("{} has no .dg modules under src/", manifest.display()));
+    }
+    let mut failures = 0usize;
+    let mut total_runs = 0usize;
+    for (module, path) in &modules {
+        if let Some(wanted) = &invocation.module {
+            let normalized = wanted.trim().trim_start_matches("crate::").trim_end_matches(".dg").replace('/', "::");
+            if module != &normalized {
+                continue;
+            }
+        }
+        let source = Source::load(path)?;
+        let label = if module.is_empty() { "<root>" } else { module.as_str() };
+        let mut runs: Vec<Run> = Vec::new();
+        for e in &source.program.expectations {
+            if e.slow && invocation.quick {
+                continue;
+            }
+            if e.model.is_some() {
+                continue;
+            }
+            runs.push(Run { mode: "coarse", variants: e.variants.clone(), model: None, spec: None, expected: e.verdict.clone() });
+        }
+        for spec in &source.program.specs {
+            if !spec.invariants.is_empty() || !spec.properties.is_empty() {
+                runs.push(Run { mode: "spec", variants: Vec::new(), model: None, spec: Some(spec.name.clone()), expected: Verdict::Pass });
+            }
+        }
+        if runs.is_empty() {
+            runs.push(Run { mode: "coarse", variants: Vec::new(), model: None, spec: None, expected: Verdict::Pass });
+        }
+        for run in &runs {
+            total_runs += 1;
+            let started = Instant::now();
+            let output = cargo::check(&cargo::CheckRequest {
+                manifest: manifest.clone(),
+                module: Some(module.clone()),
+                spec: run.spec.clone(),
+                variants: run.variants.clone(),
+                fine: invocation.fine,
+                bin: invocation.bin.clone(),
+                lib: invocation.lib,
+                selection: invocation.selection.clone(),
+                passthrough: invocation.passthrough.clone(),
+                stream: false,
+            })?;
+            let combined = format!("{}\n{}", output.stdout, output.stderr);
+            let found = verdict_of(&combined);
+            let ok = found.as_ref() == Some(&run.expected);
+            if !ok {
+                failures += 1;
+            }
+            let states = combined
+                .lines()
+                .find_map(|l| l.strip_prefix("RESULT: ").and_then(|r| r.split(", ").nth(1)))
+                .unwrap_or_default();
+            println!(
+                "{:<8} {:<16} {:<24} {:<6} expected {:<22} got {:<22} {:>6.1}s  {states}",
+                if ok { "ok" } else { "MISMATCH" },
+                label,
+                run.describe(),
+                run.mode,
+                run.expected.to_string(),
+                found.map_or_else(|| "no verdict".to_string(), |v| v.to_string()),
+                started.elapsed().as_secs_f64()
+            );
+            if !ok {
+                for line in combined.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+                    println!("    | {line}");
+                }
+            }
+        }
+    }
+    if failures > 0 {
+        println!("{}: {failures} of {total_runs} checks mismatched", manifest.display());
+        return Ok(ExitCode::from(1));
+    }
+    println!("{}: all {total_runs} Danger checks passed", manifest.display());
+    Ok(ExitCode::SUCCESS)
 }
 
 fn drive() -> Result<ExitCode, String> {
@@ -587,16 +705,25 @@ fn verdict_of(output: &str) -> Option<Verdict> {
             if let Some(rest) = line.strip_prefix(&format!("{kind} VIOLATED: `")) {
                 let name = rest.split('`').next().unwrap_or_default();
                 let name = name.split('[').next().unwrap_or_default();
+                let name = name.split(' ').next().unwrap_or_default();
+                let name = name.split(',').next().unwrap_or_default();
+                let name = name.rsplit("::").next().unwrap_or(name);
+                let name = name
+                    .strip_prefix("__dg_invariant__")
+                    .or_else(|| name.strip_prefix("__dg_from__"))
+                    .or_else(|| name.strip_prefix("__dg_to__"))
+                    .or_else(|| name.strip_prefix("__dg_refines_map__"))
+                    .unwrap_or(name);
                 return Some(Verdict::Violates(name.to_string()));
             }
         }
-        if line.starts_with("ASSERTION FAILED") {
+        if line.starts_with("ASSERTION FAILED") || line.contains("panicked at") {
             return Some(Verdict::Assertion);
         }
-        if line.starts_with("OVERFLOW") {
+        if line.starts_with("OVERFLOW") || line.contains("with overflow") {
             return Some(Verdict::Overflow);
         }
-        if line.starts_with("DEADLOCK") {
+        if line.starts_with("DEADLOCK") || line.starts_with("BLOCKED FOREVER") {
             return Some(Verdict::Deadlock);
         }
         if line.starts_with("LEAK") {
