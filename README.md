@@ -70,23 +70,27 @@ leaves the question open. Ask for the actual verdict and the exact command.
 
 ## Native performance
 
-We ran the same two workloads locally with sequentially consistent atomics.
-Each cell links to the program that ran. Lower wall time is better.
+We timed four workloads on the same Mac. Each cell links to the source and
+shows median wall time across 30 runs. Lower is better.
 
 | Work across two workers | Go | Rust | Danger |
 |---|---:|---:|---:|
-| 4 million increments of one shared counter | [87.26 ms](bench/agent/counter/counter.go) | [83.49 ms](bench/agent/counter/counter.rs) | [80.54 ms](bench/agent/counter/counter.dg) |
-| 400,000 entries into an empty critical section using Peterson's algorithm | [24.60 ms](bench/agent/peterson/peterson.go) | [24.33 ms](bench/agent/peterson/peterson.rs) | [24.79 ms](examples/peterson.dg) |
+| 4 million increments of one shared counter | [87.43 ms](bench/agent/counter/counter.go) | [90.40 ms](bench/agent/counter/counter.rs) | [89.18 ms](bench/agent/counter/counter.dg) |
+| 400,000 entries into an empty critical section using Peterson's algorithm | [26.97 ms](bench/agent/peterson/peterson.go) | [25.45 ms](bench/agent/peterson/peterson.rs) | [24.32 ms](examples/peterson.dg) |
+| 200,000 values passed through a single slot, acknowledged one at a time | [26.06 ms](bench/agent/handoff/handoff.go) | [30.23 ms](bench/agent/handoff/handoff.rs) | [30.87 ms](bench/agent/handoff/handoff.dg) |
+| 40 million hash steps split evenly, then one atomic addition per worker | [31.28 ms](bench/agent/checksum/checksum.go) | [30.56 ms](bench/agent/checksum/checksum.rs) | [30.60 ms](bench/agent/checksum/checksum.dg) |
 
-The ranges overlapped on both workloads. Scheduling and contention can easily
-move these results by more than the differences between medians. Danger's prototype
-emits Rust for this backend and removes the model checks from the native program.
+The handoff makes the producer wait for the consumer on every item. The hash
+workers run independently until they combine their results. All shared atomics
+use sequential consistency. Danger's prototype emits Rust for this backend and
+removes the model checks from the native program.
 
 Reproduce with `python3 bench/agent/run.py` from the repo root. The [runner](bench/agent/run.py)
-checks the Danger expectations, builds once, shuffles the six binaries each round
-and checks their output. Times are medians of 15 fresh processes per binary after
-three warmups each. They include startup, worker creation and output. The timer
-excludes compilation and model checking.
+checks the Danger expectations, builds once, shuffles all 12 binaries each round
+and checks their output. After three warmups per binary, each [timed run](bench/agent/samples.csv)
+starts a fresh process. Times include startup, worker creation and output.
+They exclude compilation and model checking. The CSV rounds individual samples
+to 0.01 ms after the runner computes the medians.
 
 Measured on an Apple M1 Pro running macOS 27.2.1 arm64 with Go 1.26.3
 (`go build`), Rust 1.100.1 (`rustc -O`) and Danger (`--release --backend rustc`).
