@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh |
 
 ## Native performance
 
-Median **milliseconds per run** on my AMD EPYC 7282. Lower is faster
+Median **milliseconds per run** on my AMD EPYC 7282. Lower is faster. Rustc is the latest v 1.100.1
 
 | Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc |
 |---|---:|---:|---:|---:|---:|---:|
