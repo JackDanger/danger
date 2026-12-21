@@ -34,7 +34,7 @@ rattle=${RATTLE:-$fork_root/rattle/rattle/build/rattle}
 sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
 bazel_library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
 mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
-[ -x "$rattle" ] || { echo "no Rattle compiler at $rattle: install the toolchain with install.sh, or set RATTLE" >&2; exit 1; }
+[ -x "$rattle" ] || { echo "no Rattle compiler at $rattle. Set RATTLE on the build host." >&2; exit 1; }
 
 crates=(core os access heap global alloc std)
 crate_list=$(IFS=,; echo "${crates[*]}")

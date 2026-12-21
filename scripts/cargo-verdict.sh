@@ -43,7 +43,7 @@ default_kit=current
 fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
 kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/$default_kit}
 [ -s "$kit/linux_logic.list" ] || {
-  echo "no proof kit at $kit: a verdict needs one. Install the toolchain with install.sh, or run scripts/rattle-proof-kit.sh on the build host. To build without a verdict, pass --unproved." >&2
+  echo "no proof kit at $kit: a verdict needs one. Run scripts/rattle-proof-kit.sh on the build host. To build without a verdict, pass --unproved." >&2
   exit 1
 }
 kit=$(realpath "$kit")

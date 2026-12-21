@@ -13,7 +13,7 @@ mod scripts;
 mod tokens;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -82,7 +82,11 @@ pub fn dg_modules(package_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> 
     fn walk(src: &Path, dir: &Path, found: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
         let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         for entry in entries {
-            let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
+            let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+            let path = entry.path();
+            if entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?.is_symlink() {
+                continue;
+            }
             if path.is_dir() {
                 walk(src, &path, found)?;
             } else if path.extension().is_some_and(|ext| ext == "dg") {
@@ -584,27 +588,7 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
          cat \"$dir/{program}.out\"\n",
         base64(&bytes)
     );
-    let mut shell = Command::new("sh")
-        .arg("-c")
-        .arg(&host.shell)
-        .envs(host.environment.clone())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start the build shell `{}`: {e}", host.shell))?;
-    let mut input = shell.stdin.take().ok_or("the build shell has no standard input")?;
-    let writer = std::thread::spawn(move || input.write_all(script.as_bytes()));
-    let output = shell.wait_with_output().map_err(|e| format!("the build shell `{}` failed: {e}", host.shell))?;
-    writer.join().map_err(|_| "sending the build failed".to_string())?.map_err(|e| format!("cannot send the build to `{}`: {e}", host.shell))?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return Err(format!(
-            "the {} build of {program} failed {}. The messages above are the toolchain's.\n  {}",
-            request.backend.name(),
-            host.place,
-            host.advice
-        ));
-    }
-    Ok(output.stdout)
+    host.build(script, &format!("{} build of {program}", request.backend.name()))
 }
 
 /// `cargo build`, for the rustc back end: the baseline the others are compared with.
@@ -722,6 +706,7 @@ fn shell_quote(word: &str) -> String {
 
 /// Model-checks one `.dg` module inside a Cargo package on the build host.
 pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
+    let host = backend::BuildHost::choose()?;
     let started = Instant::now();
     let package_dir = request.manifest.parent().map(Path::to_path_buf).unwrap_or_default();
     let work = package_dir.join("target").join("danger-cargo");
@@ -850,17 +835,7 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
          bash \"$dir/cargo-check.sh\"{fine_flag} \"$dir\" --{extra_args}\n",
         base64(&bytes)
     );
-    let host = backend::BuildHost::choose()?;
-    let mut command = Command::new("sh");
-    command.arg("-c").arg(&host.shell).envs(host.environment.clone()).stdin(Stdio::piped());
-    if !request.stream {
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    }
-    let mut shell = command.spawn().map_err(|e| format!("cannot start the build shell `{}`: {e}", host.shell))?;
-    let mut input = shell.stdin.take().ok_or("the build shell has no standard input")?;
-    let writer = std::thread::spawn(move || input.write_all(script.as_bytes()));
-    let output = shell.wait_with_output().map_err(|e| format!("the build shell `{}` failed: {e}", host.shell))?;
-    writer.join().map_err(|_| "sending the check failed".to_string())?.map_err(|e| format!("cannot send the check to `{}`: {e}", host.shell))?;
+    let output = host.run(script, if request.stream { backend::Capture::Stream } else { backend::Capture::Both })?;
     Ok(CheckOutput {
         exit_code: output.status.code().unwrap_or(1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

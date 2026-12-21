@@ -35,10 +35,10 @@ rattle=${RATTLE:-$fork_root/rattle/rattle/build/rattle}
 sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
 bazel_library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
 mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
-[ -x "$rattle" ] || { echo "no Rattle compiler at $rattle: install the toolchain with install.sh, or set RATTLE" >&2; exit 1; }
+[ -x "$rattle" ] || { echo "no Rattle compiler at $rattle. Set RATTLE on the build host." >&2; exit 1; }
 if [ "$backend" = llvm ]; then
   command -v "${CLANG:-clang-19}" > /dev/null || { echo "the llvm back end needs ${CLANG:-clang-19} and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
-  [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm: install the toolchain with install.sh, or set MIR_LLVM" >&2; exit 1; }
+  [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }
 fi
 crates=(core os access heap global alloc std)
 crate_list=$(IFS=,; echo "${crates[*]}")

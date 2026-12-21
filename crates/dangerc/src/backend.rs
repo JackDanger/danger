@@ -1,6 +1,7 @@
-use std::io::Write;
+mod host;
+pub(crate) use host::{BuildHost, Capture};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Instant;
 
 const BUILD_SCRIPT: &str = include_str!("../../../scripts/rattle-build.sh");
@@ -169,6 +170,10 @@ impl Build<'_> {
     /// Sends the program (or crate directory) and `scripts/rattle-build.sh` to the build host's
     /// shell, which builds it there and writes the executable to standard output.
     fn on_build_host(&self) -> Result<(), String> {
+        let host = BuildHost::choose()?;
+        for variant in self.variants {
+            validate_feature_name("variant", variant)?;
+        }
         let features: String = self.variants.iter().map(|v| format!(" --feature {v}")).collect();
         let release = if self.release { " --release" } else { "" };
         let cpu = match self.target_cpu {
@@ -185,111 +190,26 @@ impl Build<'_> {
              cat > \"$dir/rattle-build.sh\" <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
              cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n"
         );
-        let (remote_source, crate_dir_flag) = if let Some(root) = self.project_root {
-            let rel = self.source.strip_prefix(root).map_err(|_| {
-                format!("{} is not inside crate directory {}", self.source.display(), root.display())
-            })?;
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let encoded = pack_rattle_dir(root)?;
-            script += &format!(
-                "mkdir -p \"$dir/crate\"\nbase64 -d > \"$dir/crate.tar.gz\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n\
-                 tar -C \"$dir/crate\" -xzf \"$dir/crate.tar.gz\"\n"
-            );
-            (format!("$dir/crate/{rel_str}"), " --crate-dir \"$dir/crate\"".to_string())
-        } else {
-            let program = std::fs::read_to_string(self.source).map_err(|e| format!("cannot read {}: {e}", self.source.display()))?;
-            if program.contains(END_OF_TEXT) {
-                return Err(format!("{} contains {END_OF_TEXT}, which ends the text sent to the build host", self.source.display()));
-            }
-            let ext = self.source.extension().and_then(|e| e.to_str()).unwrap_or("rs");
-            script += &format!("cat > \"$dir/{name}.{ext}\" <<'{END_OF_TEXT}'\n{program}{END_OF_TEXT}\n");
-            (format!("$dir/{name}.{ext}"), String::new())
-        };
+        let remote_source = stage_source(&mut script, self.source, self.project_root, name)?;
+        let crate_dir_flag = if self.project_root.is_some() { " --crate-dir \"$dir/crate\"" } else { "" };
         let level = match self.backend {
             Backend::RattleO3 => " -O3".to_string(),
             Backend::Llvm => format!(" --llvm --target {}{cpu}", self.target.name()),
             _ => String::new(),
         };
         script += &if self.verdict {
-            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features} \"{remote_source}\" \"$dir/{name}\" >&2\n")
+            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features} {remote_source} \"$dir/{name}\" >&2\n")
         } else {
             format!(
-                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{features} \"{remote_source}\" \"$dir/{name}\" >&2\n",
+                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{features} {remote_source} \"$dir/{name}\" >&2\n",
                 backend = self.backend.name(),
                 target = self.target.name(),
             )
         };
         script += &format!("cat \"$dir/{name}\"\n");
-        let host = BuildHost::choose()?;
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(&host.shell).envs(host.environment.clone()).stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut shell = command.spawn().map_err(|e| format!("cannot start the build shell `{}`: {e}", host.shell))?;
-        shell
-            .stdin
-            .take()
-            .expect("stdin is piped")
-            .write_all(script.as_bytes())
-            .map_err(|e| format!("cannot send the build to `{}`: {e}", host.shell))?;
-        let output = shell.wait_with_output().map_err(|e| format!("the build shell `{}` failed: {e}", host.shell))?;
-        if !output.status.success() || output.stdout.is_empty() {
-            return Err(format!(
-                "the {} build of {} failed {}. The messages above are the toolchain's.\n  {}",
-                self.describe(),
-                self.source.display(),
-                host.place,
-                host.advice
-            ));
-        }
-        write_executable(self.output, &output.stdout)
-    }
-}
-
-/// The shell a fork build runs in: the shell `DANGER_BUILD_HOST` names, or else the toolchain that
-/// `install.sh` unpacked, run here.
-pub(crate) struct BuildHost {
-    pub(crate) shell: String,
-    pub(crate) environment: Vec<(String, PathBuf)>,
-    pub(crate) place: String,
-    pub(crate) advice: &'static str,
-}
-
-impl BuildHost {
-    pub(crate) fn choose() -> Result<BuildHost, String> {
-        if let Ok(shell) = std::env::var("DANGER_BUILD_HOST") {
-            return Ok(BuildHost {
-                place: format!("in DANGER_BUILD_HOST's shell `{shell}`"),
-                shell,
-                environment: Vec::new(),
-                advice: "Check that the shell runs bash on a host with the fork's toolchain, or unset DANGER_BUILD_HOST to use the one install.sh unpacked.",
-            });
-        }
-        let home = crate::home::Home::find()?;
-        let Some(toolchain) = home.toolchain else {
-            return Err("no fork toolchain found, so this danger cannot build with the rattle, rattle-o3 or llvm back end. \
-                 Install one with install.sh and set DANGER_TOOLCHAIN to its lib/danger/toolchain, set DANGER_BUILD_HOST \
-                 to a shell command that runs bash on a host that has one, or build with --backend rustc."
-                .to_string());
-        };
-        if !toolchain.join("bin").join("rattle").is_file() {
-            return Err(format!("the toolchain {} has no bin/rattle; reinstall it with install.sh", toolchain.display()));
-        }
-        let environment = vec![
-            ("RATTLE".to_string(), toolchain.join("bin").join("rattle")),
-            ("RATTLE_SOURCES".to_string(), toolchain.join("rattle")),
-            ("RATTLE_LIBRARY".to_string(), toolchain.join("no-bazel-library")),
-            ("MIR_LLVM".to_string(), toolchain.join("mir-llvm")),
-            ("MIR_CACHE".to_string(), toolchain.join("mir")),
-            ("RATTLE_PROOFS_ROOT".to_string(), toolchain.join("proofs")),
-            ("RATTLE_VERDICTS".to_string(), home.work.join("verdicts")),
-            ("DANGER_BUILD_DIR".to_string(), home.work.join("build")),
-        ];
-        Ok(BuildHost {
-            shell: "bash -s".to_string(),
-            environment,
-            place: format!("with the toolchain in {}", toolchain.display()),
-            advice: "The rattle back ends run on x86-64 Linux only, and llvm needs clang-19 and ld.lld on PATH. \
-                     A verdict build fails when its proof fails; --unproved builds without one.",
-        })
+        let description = format!("{} build of {}", self.describe(), self.source.display());
+        let bytes = host.build(script, &description)?;
+        write_executable(self.output, &bytes)
     }
 }
 
@@ -316,6 +236,7 @@ fn pack_rattle_dir(root: &Path) -> Result<String, String> {
     tar.arg("-C").arg(root).arg("-czf").arg("-");
     #[cfg(target_os = "macos")]
     tar.env("COPYFILE_DISABLE", "1");
+    tar.arg("--");
     for rel in &files {
         tar.arg(rel);
     }
@@ -333,7 +254,11 @@ fn pack_rattle_dir(root: &Path) -> Result<String, String> {
 fn collect_rattle_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
-        let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?.is_symlink() {
+            continue;
+        }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if path.is_dir() {
             if matches!(name, ".git" | "target" | "build") || name.starts_with("bazel-") {
@@ -404,6 +329,32 @@ pub struct ExploreOutput {
     pub stderr: String,
 }
 
+/// Write exact source bytes, even without a final newline. The returned shell
+/// word quotes the user-provided path separately from the host's scratch path.
+fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &str) -> Result<String, String> {
+    if let Some(root) = root {
+        let rel = source.strip_prefix(root).map_err(|_| format!("{} is not inside {}", source.display(), root.display()))?;
+        let rel = rel.to_str().ok_or("expected a UTF-8 source path")?;
+        #[cfg(windows)]
+        let normalized = rel.replace('\\', "/");
+        #[cfg(windows)]
+        let rel = normalized.as_str();
+        let encoded = pack_rattle_dir(root)?;
+        script.push_str(&format!(
+            "mkdir -p \"$dir/crate\"\nbase64 -d > \"$dir/crate.tar.gz\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n\
+             tar -C \"$dir/crate\" -xzf \"$dir/crate.tar.gz\"\n"
+        ));
+        Ok(format!("\"$dir/crate/\"{}", shell_quote(rel)))
+    } else {
+        let input = std::fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+        let encoded = base64_encode(&input);
+        let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("rs");
+        let file = format!("\"$dir/{name}.{ext}\"");
+        script.push_str(&format!("base64 -d > {file} <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"));
+        Ok(file)
+    }
+}
+
 fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\"'\"'"))
 }
@@ -418,21 +369,8 @@ fn validate_feature_name(kind: &str, name: &str) -> Result<(), String> {
 
 impl Explore<'_> {
     pub fn run(&self) -> Result<ExploreOutput, String> {
-        let script = self.build_script()?;
         let host = BuildHost::choose()?;
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(&host.shell).envs(host.environment.clone()).stdin(Stdio::piped());
-        if !self.stream {
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        }
-        let mut shell = command.spawn().map_err(|e| format!("cannot start the build shell `{}`: {e}", host.shell))?;
-        let mut input = shell.stdin.take().ok_or("the build shell has no standard input")?;
-        let writer = std::thread::spawn(move || input.write_all(script.as_bytes()));
-        let output = shell.wait_with_output().map_err(|e| format!("the build shell `{}` failed: {e}", host.shell))?;
-        writer
-            .join()
-            .map_err(|_| "sending the model check failed".to_string())?
-            .map_err(|e| format!("cannot send the model check to `{}`: {e}", host.shell))?;
+        let output = host.run(self.build_script()?, if self.stream { Capture::Stream } else { Capture::Both })?;
         Ok(ExploreOutput {
             exit_code: output.status.code().unwrap_or(1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -510,7 +448,7 @@ impl Explore<'_> {
              sources=${{RATTLE_SOURCES:-$fork_root/rattle/rattle}}\n\
              bazel_library=${{RATTLE_LIBRARY:-$sources/bazel-bin/library}}\n\
              mir_llvm=${{MIR_LLVM:-$fork_root/mir-llvm}}\n\
-             [ -x \"$rattle\" ] || {{ echo \"no Rattle compiler at $rattle: install the toolchain with install.sh, or set RATTLE\" >&2; exit 1; }}\n\
+             [ -x \"$rattle\" ] || {{ echo \"no Rattle compiler at $rattle. Set RATTLE on the build host.\" >&2; exit 1; }}\n\
              crates=(core os access heap global alloc std)\n\
              crate_list=$(IFS=,; echo \"${{crates[*]}}\")\n\
              toolchain_inputs=(\"$rattle\")\n\
@@ -536,27 +474,7 @@ impl Explore<'_> {
              fi\n"
         );
 
-        let remote_source = if let Some(root) = self.project_root {
-            let rel = self.source.strip_prefix(root).map_err(|_| {
-                format!("{} is not inside crate directory {}", self.source.display(), root.display())
-            })?;
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let encoded = pack_rattle_dir(root)?;
-            script += &format!(
-                "mkdir -p \"$dir/crate\"\nbase64 -d > \"$dir/crate.tar.gz\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n\
-                 tar -C \"$dir/crate\" -xzf \"$dir/crate.tar.gz\"\n"
-            );
-            format!("$dir/crate/{rel_str}")
-        } else {
-            let program = std::fs::read_to_string(self.source).map_err(|e| format!("cannot read {}: {e}", self.source.display()))?;
-            if program.contains(END_OF_TEXT) {
-                return Err(format!("{} contains {END_OF_TEXT}, which ends the text sent to the build host", self.source.display()));
-            }
-            let ext = self.source.extension().and_then(|e| e.to_str()).unwrap_or(if self.danger_model { "dg" } else { "rt" });
-            script += &format!("cat > \"$dir/{name}.{ext}\" <<'{END_OF_TEXT}'\n{program}\n{END_OF_TEXT}\n");
-            format!("$dir/{name}.{ext}")
-        };
-
+        let remote_source = stage_source(&mut script, self.source, self.project_root, name)?;
         let mir_flags_str = mir_flags.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
         let defaults_str = defaults.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
         let extra_str = extra.join(" ");
@@ -568,7 +486,7 @@ impl Explore<'_> {
                library_interfaces+=(--interface \"$library/$crate/$crate.rti\" --codegen-interface \"$library/$crate/$crate.rtc\")\n\
                library_mir+=(\"$library/$crate/$crate.rtm\")\n\
              done\n\
-             \"$rattle\" mir {mir_flags_str} --library-crates \"$crate_list\" --crate-name {name} \"${{library_interfaces[@]}}\" --output \"$out/{name}.rtm\" \"{remote_source}\"\n"
+             \"$rattle\" mir {mir_flags_str} --library-crates \"$crate_list\" --crate-name {name} \"${{library_interfaces[@]}}\" --output \"$out/{name}.rtm\" {remote_source}\n"
         );
 
         if self.danger_model {
@@ -588,7 +506,7 @@ impl Explore<'_> {
         }
 
         script += &format!(
-            "exec \"$rattle\" interpret --explore {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
+            "\"$rattle\" interpret --explore {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
         );
         Ok(script)
     }
