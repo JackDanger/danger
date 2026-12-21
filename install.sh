@@ -1,118 +1,121 @@
 #!/usr/bin/env bash
+# Run only after Bash has received the complete installer.
+install_danger() (
 set -euo pipefail
-
-version=0.1.0
-url_template=${DANGER_RELEASE_URL:-https://github.com/JackDanger/danger/releases/download/v{version}/{file}}
-
-usage="usage: install.sh --go-ahead [--version VERSION] [--prefix DIR] [--archive FILE --sums FILE]
-
-Do not run this without the project owner's go-ahead: Danger has no public release yet, and the
-URL below serves nothing until there is one. --go-ahead says that you have that go-ahead.
-
-Installs Danger for this machine, x86-64 or AArch64 Linux. It downloads
-danger-VERSION-TARGET.tar.gz and SHA256SUMS from
-  $url_template
-(DANGER_RELEASE_URL overrides it; {version} and {file} are filled in), checks the archive's
-SHA-256 against SHA256SUMS, and unpacks it into PREFIX/versions/VERSION (PREFIX defaults to
-~/.danger). PREFIX/current then names that version, and PREFIX/bin holds links to its commands.
---archive and --sums install an archive and its SHA256SUMS that you already have.
-
-VERSION defaults to $version. The x86-64 archive holds the fork's prebuilt compiler, proof kits
-and standard library, so nothing is bootstrapped or built with Bazel. The AArch64 archive has the
-danger CLI and the runtime only: the fork's compiler runs on x86-64.
-
-What each part needs on this machine:
-  danger check, danger test   Rust's cargo and rustc (https://rustup.rs)
-  danger build --backend rustc   rustc
-  --backend llvm              clang-19 and ld.lld (Debian and Ubuntu: clang-19 lld-19)
-  --target aarch64 runs       qemu-aarch64 on an x86-64 machine (qemu-user)"
-
-go_ahead= prefix=${DANGER_PREFIX:-$HOME/.danger} archive= sums=
-while [ $# -gt 0 ]; do
-  case $1 in
-    --go-ahead) go_ahead=1; shift ;;
-    --version) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; version=$2; shift 2 ;;
-    --prefix) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; prefix=$2; shift 2 ;;
-    --archive) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; archive=$2; shift 2 ;;
-    --sums) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; sums=$2; shift 2 ;;
+version=0.1.1
+url_template='https://github.com/JackDanger/danger/releases/download/v{version}/{file}'
+url_template=${DANGER_RELEASE_URL:-$url_template}
+prefix=${DANGER_PREFIX:-$HOME/.danger}
+archive= sums=
+fail() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
+usage='usage: install.sh [--prefix DIR] [--version VERSION] [--archive FILE --sums FILE]
+Installs Danger and its runtime under ~/.danger. Set DANGER_NO_RUSTUP=1 to
+skip installing missing Rust and DANGER_NO_PATH=1 to leave shell profiles alone.'
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --go-ahead) shift ;; # compatibility with offline release kits
+    --prefix) prefix=${2:?missing prefix}; shift 2 ;;
+    --version) version=${2:?missing version}; shift 2 ;;
+    --archive) archive=${2:?missing archive}; shift 2 ;;
+    --sums) sums=${2:?missing sums}; shift 2 ;;
     -h|--help) echo "$usage"; exit 0 ;;
-    *) echo "error: unknown option \`$1\`" >&2; echo "$usage" >&2; exit 2 ;;
+    *) fail "$usage" ;;
   esac
 done
-fail() { echo "install.sh: $*" >&2; exit 1; }
-[ -n "$go_ahead" ] || { echo "error: install.sh runs only with the project owner's go-ahead, since Danger is not released yet; pass --go-ahead once you have it" >&2; exit 2; }
-if { [ -n "$archive" ] && [ -z "$sums" ]; } || { [ -z "$archive" ] && [ -n "$sums" ]; }; then
-  fail "--archive and --sums go together"
-fi
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "--version takes a version such as 0.1.0, not \`$version\`"
-
-[ "$(uname -s)" = Linux ] || fail "Danger's archives are for Linux; on $(uname -s), build it from a checkout"
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "invalid version"
 case $(uname -m) in
-  x86_64|amd64) target=x86_64-unknown-linux-gnu ;;
-  aarch64|arm64) target=aarch64-unknown-linux-gnu ;;
-  *) fail "there is no archive for $(uname -m); the archives are for x86-64 and AArch64" ;;
+  x86_64|amd64) arch=x86_64 ;;
+  aarch64|arm64) arch=aarch64 ;;
+  *) fail "unsupported CPU $(uname -m)" ;;
 esac
-for tool in sha256sum tar gzip; do
-  command -v "$tool" > /dev/null || fail "needs $tool on PATH"
-done
-
-file=danger-$version-$target.tar.gz
-mkdir -p "$prefix"
-prefix=$(realpath "$prefix")
-download=$(mktemp -d "$prefix/.download.XXXXXX")
-trap 'find "$download" -mindepth 1 \( -type f -o -type l \) -delete; find "$download" -depth -type d -empty -delete' EXIT
-
-fetch() {
-  local from=$1 to=$2
-  if command -v curl > /dev/null; then
-    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --output "$to" "$from"
-  elif command -v wget > /dev/null; then
-    wget --quiet --https-only --output-document "$to" "$from"
-  else
-    fail "needs curl or wget to download"
-  fi
+ext=
+case $(uname -s) in
+  Linux) target=$arch-unknown-linux-gnu ;;
+  Darwin) target=$arch-apple-darwin ;;
+  MINGW*|MSYS*) target=x86_64-pc-windows-msvc; ext=.exe ;;
+  *) fail "unsupported system $(uname -s)" ;;
+esac
+digest() {
+  if command -v sha256sum >/dev/null; then sha256sum < "$1"
+  else shasum -a 256 < "$1"; fi | awk '{print $1}'
 }
-
-if [ -n "$archive" ]; then
-  [ "$(basename "$archive")" = "$file" ] || fail "$archive is not $file, the archive for this machine and version $version"
-  cp -- "$archive" "$download/$file"
-  cp -- "$sums" "$download/SHA256SUMS"
+fetch() {
+  curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "$2" "$1"
+}
+mkdir -p "$prefix"/{bin,versions}
+prefix=$(cd "$prefix" && pwd -P)
+tmp=$(mktemp -d "$prefix/.install.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+file=danger-$version-$target.tar.gz
+if [ -n "$archive$sums" ]; then
+  [ -f "$archive" ] && [ -f "$sums" ] || fail "provide both --archive and --sums"
+  [ "$(basename "$archive")" = "$file" ] || fail "expected $file"
+  cp "$archive" "$tmp/$file"
+  cp "$sums" "$tmp/SHA256SUMS"
 else
-  for name in "$file" SHA256SUMS; do
-    from=${url_template//\{version\}/$version}
-    from=${from//\{file\}/$name}
-    echo "install.sh: downloading $from" >&2
-    fetch "$from" "$download/$name" || fail "could not download $from. If version $version is released, check the network; if not, ask for the archive and use --archive and --sums"
+  for name in SHA256SUMS "$file"; do
+    url=${url_template//\{version\}/$version}
+    fetch "${url//\{file\}/$name}" "$tmp/$name"
   done
 fi
-expected=$(awk -v file="$file" '$2 == file || $2 == "*" file { print $1 }' "$download/SHA256SUMS")
-[ -n "$expected" ] || fail "SHA256SUMS lists no $file"
-actual=$(sha256sum < "$download/$file" | cut -d' ' -f1)
-[ "$actual" = "$expected" ] || fail "$file has SHA-256 $actual, but SHA256SUMS says $expected: the download is damaged or not the release's, so nothing was installed"
-
-versions=$prefix/versions
-destination=$versions/$version
-[ ! -e "$destination" ] || fail "$destination exists already; move it aside to reinstall version $version"
-mkdir -p "$versions"
-unpacked=$(mktemp -d "$versions/.unpacking.XXXXXX")
-tar -C "$unpacked" -xzf "$download/$file" || fail "could not unpack $file"
-[ -x "$unpacked/danger-$version/bin/danger" ] || fail "$file has no danger-$version/bin/danger"
-mv -T -- "$unpacked/danger-$version" "$destination"
-rmdir -- "$unpacked"
-ln -sfn "versions/$version" "$prefix/current.partial"
-mv -T -- "$prefix/current.partial" "$prefix/current"
-mkdir -p "$prefix/bin"
-for command in "$prefix/current/bin/"*; do
-  ln -sfn "../current/bin/$(basename "$command")" "$prefix/bin/$(basename "$command")"
-done
-
-echo "Installed Danger $version for $target in $destination."
-case ":$PATH:" in
-  *":$prefix/bin:"*) ;;
-  *) echo "Add it to PATH, for example in ~/.profile:  export PATH=\"$prefix/bin:\$PATH\"" ;;
-esac
-command -v cargo > /dev/null || echo "danger check needs cargo, which is not on PATH: install Rust from https://rustup.rs"
-if [ "$target" = x86_64-unknown-linux-gnu ]; then
-  command -v clang-19 > /dev/null || echo "danger build --backend llvm needs clang-19 and ld.lld, which are not on PATH"
+# Pin the default hosted manifest independently of the archive download.
+if [ -z "$archive" ] && [ -z "${DANGER_RELEASE_URL:-}" ] && [ "$version" = 0.1.1 ]; then
+  [ "$(digest "$tmp/SHA256SUMS")" = "92d14513f50f228faafa6126e48b3095a67badc85f3a870194d04bf8d82e7cbf" ] || fail "unexpected checksum manifest"
 fi
-echo "Try it:  danger check $destination/lib/danger/examples/peterson.dg --variant bug"
+expected=$(awk -v file="$file" '$2==file || $2=="*"file {print $1}' "$tmp/SHA256SUMS")
+[ -n "$expected" ] && [ "$(digest "$tmp/$file")" = "$expected" ] || fail "checksum mismatch for $file"
+dest="$prefix/versions/$version"
+if [ ! -d "$dest" ]; then
+  tar -xzf "$tmp/$file" -C "$tmp"
+  stage="$tmp/danger-$version"
+  [ -x "$stage/bin/danger$ext" ] && [ -f "$stage/lib/danger/crates/danger-rt/Cargo.toml" ] || fail "missing CLI or runtime"
+  mv "$stage" "$dest"
+fi
+[ -x "$dest/bin/danger$ext" ] || fail "incomplete installation in $dest"
+if [ -x "$dest/lib/danger/counter$ext" ]; then
+  "$dest/lib/danger/counter$ext" | grep 'observed 4000000'
+fi
+# Git Bash cannot rely on permission to create NTFS symlinks.
+if [ -n "$ext" ]; then
+  printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$dest/bin/danger.exe" > "$tmp/danger"
+  chmod +x "$tmp/danger"
+  mv -f "$tmp/danger" "$prefix/bin/danger"
+else
+  ln -s "versions/$version" "$tmp/current"
+  case $(uname -s) in
+    Darwin) mv -fh "$tmp/current" "$prefix/current" ;;
+    *) mv -Tf "$tmp/current" "$prefix/current" ;;
+  esac
+  for exe in "$dest/bin/"*; do
+    name=$(basename "$exe")
+    ln -s "../current/bin/$name" "$tmp/$name"
+    mv -f "$tmp/$name" "$prefix/bin/$name"
+  done
+fi
+echo "Installed Danger $version for $target in $prefix/bin"
+if [ -z "$archive" ]; then
+  export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+  if ! (rustc -V && cargo -V) >/dev/null 2>&1 && [ "${DANGER_NO_RUSTUP:-0}" != 1 ]; then
+    if [ -n "$ext" ]; then
+      echo "For custom programs install Rust MSVC from https://rustup.rs and Visual Studio C++ Build Tools."
+    else
+      echo "Installing stable Rust for checking and compiling custom programs."
+      fetch https://sh.rustup.rs "$tmp/rustup.sh"
+      sh "$tmp/rustup.sh" -y --profile minimal --default-toolchain stable --no-modify-path
+    fi
+  fi
+  if [ "${DANGER_NO_PATH:-0}" != 1 ]; then
+    case ${SHELL:-} in
+      */zsh) profile="$HOME/.zshrc" ;;
+      *) profile="$HOME/.bashrc" ;;
+    esac
+    printf -v line 'export PATH=%q:%q:$PATH' "$prefix/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"
+    if ! grep -Fqx "$line" "$profile" 2>/dev/null; then
+      printf '\n%s\n' "$line" >> "$profile"
+    fi
+  fi
+fi
+echo "Open a new terminal or use $prefix/bin/danger"
+echo "Try: danger test \"$dest/lib/danger/examples/counter.dg\""
+)
+install_danger "$@"
