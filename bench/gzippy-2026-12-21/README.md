@@ -65,6 +65,36 @@ The sample counts use the function ranges in the executable. For the
 stripped rustc build, the ranges come from the unwind table, matched
 to the symbol-bearing build by prefix and function size.
 
+### Pointer experiment
+
+Could the compiler skip a subtraction when walking a chain of matches?
+The [single-worker search](https://github.com/JackDanger/gzippy/blob/6117fc04/src/compress/ldx/hc_matchfinder.dg#L511)
+moves a pointer by the difference between two signed links. In a scratch
+copy of gzippy, I replaced both uses of
+`matchptr.offset(cur_node4 as isize - prev as isize)` with
+`in_base_ptr.offset(cur_node4 as isize)` and removed the two unused
+`let prev = cur_node4;` bindings. The [proof](../../docs/llvm-backend.md#pointer-updates-in-a-chain-walk)
+covers the arithmetic. The unmodified build reproduced the original
+Danger LLVM executable byte for byte.
+
+| Level 6, one worker | rustc | Rattle O3 | Danger LLVM | LLVM with direct indexing |
+|---|---:|---:|---:|---:|
+| [Median time over 8 rounds](pointer-times.csv), ms | 3,967.15 | 4,717.44 | 4,098.12 | 4,084.40 |
+| [Instructions over 4 rounds](pointer-counts.csv), median billions | 21.92 | 21.70 | 22.27 | 19.19 |
+| Cycles, median billions | 11.80 | 14.20 | 12.34 | 12.28 |
+
+Direct indexing cut the instruction count by 13.8%, but CPU cycles fell
+only 0.5%. It won five of eight rounds, with 0.33% lower median time and
+a 0.11% median improvement within rounds. Both loops still have to load
+the next link before they can follow it. These results give little reason
+to change the compiler. The published port keeps the original loop.
+
+To reproduce this test, build the scratch copy with the same LLVM flags
+and run the harness below on CPU 4 with `--workers 1 --rounds 8 --cases compress-6`.
+Pass the four binaries as `rustc`, `rattle`, `danger-llvm` and `probe`.
+The probe's SHA-256 was `b3d979296224fc774bb7f58a3458d52c0ed148860baf003fcdaa70cdaa04676f`.
+All four produced the same gzip stream as the earlier one-worker run.
+
 ## Other instruction counts
 
 The [informational CI job](https://github.com/JackDanger/gzippy/actions/runs/50914236957)

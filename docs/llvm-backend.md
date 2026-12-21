@@ -140,6 +140,26 @@ the source word. Signed integers have the same low-bit operation. The
 covers a partially filled array, both operand orders, signed values and
 release overflow.
 
+## Pointer updates in a chain walk
+
+In gzippy's single-worker compressor a link is a signed 16-bit byte
+offset. The candidate pointer starts at `base + old`. After reading the
+next link, the loop updates the pointer by `next - old`. Recomputing
+`base + next` would remove the subtraction and the dependency on the
+previous pointer.
+
+[PointerDelta.antt](../proofs/src/PointerDelta.antt) checks the arithmetic.
+`delta_fits` bounds the difference of the widened links to ±65,535.
+`step` preserves the address relation and `same_probes` extends it to
+every position in a finite chain. This assumes a fixed live allocation,
+valid probes and an index width that can represent the difference.
+The proof concerns byte indices. A compiler pass would also need to
+establish those preconditions and preserve provenance.
+
+The [experiment](../bench/gzippy-2026-12-21/README.md#pointer-experiment)
+saved 3.08 billion instructions but won only five of eight rounds.
+Danger still emits the original pointer update.
+
 ## Calls and ABI
 
 Inside the program, the LLVM back end uses its own calling convention. Rattle's native ABI uses

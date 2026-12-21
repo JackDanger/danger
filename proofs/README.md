@@ -94,3 +94,11 @@ the emitter keeps the original wide value available for indexing.
 bound and the LLVM non-null assumption accept the same traces of defined
 addresses. See [reference lowering](../docs/llvm-backend.md#reference-conversions)
 for the target assumptions and the separate mutable-static test.
+
+## Pointer updates
+
+[PointerDelta.antt](src/PointerDelta.antt) proves that walking by signed
+differences and indexing from a fixed base visit the same byte positions.
+It also bounds the difference between two sign-extended 16-bit indices.
+The [LLVM design](../docs/llvm-backend.md#pointer-updates-in-a-chain-walk)
+describes the assumptions and why the emitter still uses the original code.

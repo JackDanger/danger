@@ -10,10 +10,15 @@ HERE = Path(__file__).resolve().parent
 SOURCE = "028bd002c89c9a909ccdbc2af0a223de285348edb014ccc8e27d297f52cb410f"
 CASES = ("compress-1", "compress-6", "decompress")
 BUILDS = ("before", "rustc", "rattle", "danger-llvm")
+PROBE_BUILDS = ("rustc", "rattle", "danger-llvm", "probe")
+LEVEL6_ONE = "febbcf23e7d3425352f210b60f8d7753394606118eb018d6c2ceaba5cf8bde4c"
 
 
-def read_samples(path, workers):
+def read_samples(path, workers, *, probe=False):
     labels = BUILDS + (("previous-llvm", "main") if workers == 8 else ())
+    cases = CASES
+    if probe:
+        labels, cases = PROBE_BUILDS, ("compress-6",)
     rounds = 24 if workers == 8 else 8
     samples = defaultdict(dict)
     positions = Counter()
@@ -26,7 +31,7 @@ def read_samples(path, workers):
             ms, cpu = float(row["wall_ms"]), float(row["cpu_ms"])
             key = case, label
             slot = case, i, j
-            if (int(row["workers"]) != workers or case not in CASES or label not in labels
+            if (int(row["workers"]) != workers or case not in cases or label not in labels
                     or not 1 <= i <= rounds or not 1 <= j <= len(labels)
                     or i in samples[key] or slot in occupied
                     or not all(math.isfinite(t) and t > 0 for t in (ms, cpu))):
@@ -37,9 +42,11 @@ def read_samples(path, workers):
             occupied.add(slot)
             positions[case, label, j] += 1
             samples[key][i] = ms
-    if hashes.get("decompress") != SOURCE:
+    if "decompress" in cases and hashes.get("decompress") != SOURCE:
         raise ValueError(f"Missing or incorrect decoded bytes in {path}")
-    for case in CASES:
+    if workers == 1 and hashes.get("compress-6") != LEVEL6_ONE:
+        raise ValueError(f"Different level 6 gzip stream in {path}")
+    for case in cases:
         for label in labels:
             if any(positions[case, label, j] != rounds // len(labels)
                    for j in range(1, len(labels) + 1)):
@@ -64,16 +71,16 @@ def report(workers):
                   f"paired {median(ratios)-1:+.1%}, {wins}/{len(ratios)} wins")
 
 
-def counters():
+def counters(filename="level6-one.csv", labels=BUILDS):
     columns = ("instructions:u", "cycles:u", "branches:u", "branch-misses:u", "cache-misses:u")
     samples = defaultdict(dict)
     positions = defaultdict(set)
     occupied = set()
-    with (HERE / "level6-one.csv").open(newline="") as data:
+    with (HERE / filename).open(newline="") as data:
         for row in csv.DictReader(data):
             i, j, label = int(row["round"]), int(row["position"]), row["build"]
             counts = [int(row[key]) for key in columns]
-            if (label not in BUILDS or i not in range(1, 5) or j not in range(1, 5)
+            if (label not in labels or i not in range(1, 5) or j not in range(1, 5)
                     or (i, j) in occupied or i in samples[label] or j in positions[label]
                     or min(counts) <= 0):
                 raise ValueError(f"Invalid counter run: {row}")
@@ -84,8 +91,20 @@ def counters():
         raise ValueError("Incomplete performance counters")
     print("Level 6, one worker, median user-space counts")
     print(*columns)
-    for label in BUILDS:
+    for label in labels:
         print(label, *(f"{median(v):,.0f}" for v in zip(*samples[label].values())))
+
+
+def pointer_probe():
+    samples, labels = read_samples(HERE / "pointer-times.csv", 1, probe=True)
+    runs = {label: samples["compress-6", label] for label in labels}
+    times = {label: median(run.values()) for label, run in runs.items()}
+    print("Level 6 pointer experiment, one worker, median ms")
+    print("  ".join(f"{b} {ms:,.2f}" for b, ms in times.items()))
+    ratios = [runs["probe"][i] / ms for i, ms in runs["danger-llvm"].items()]
+    print(f"Direct vs delta: time {times['probe']/times['danger-llvm']-1:+.2%}, "
+          f"paired {median(ratios)-1:+.2%}, {sum(r < 1 for r in ratios)}/{len(ratios)} wins")
+    counters("pointer-counts.csv", labels)
 
 
 def profiles():
@@ -110,3 +129,4 @@ if __name__ == "__main__":
         report(n)
     counters()
     profiles()
+    pointer_probe()
