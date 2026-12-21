@@ -7,7 +7,7 @@ I use this to assert thread and process schedules that even the most exhaustive 
 
 Ask your agent "rewrite the queuing parts of this in danger" and it'll show you the exact state combinations and whether your code violates its invariants.
 
-It runs anywhere Rust runs. If you're building on x86, you can use Rattle's superfast backend for your dev cycle (until someone ports that to RISC, _hint_ _hint_ people):
+It runs anywhere Rust runs. If you're building on x86, you can use Rattle's superfast backend for your dev cycle (until someone ports that to RISC, [_hint_](https://github.com/xymoxy/rattle) [_hint_](https://github.com/roscopeco/rattle/tree/arm64-verified) people):
 
 ```
 danger build --backend rattle
@@ -23,16 +23,17 @@ curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh |
 
 Median **milliseconds per run** on my AMD EPYC 7282. Lower is faster
 
-| Workload | Danger via rustc | Danger via Rattle O3 | Rattle O3 | rustc -O |
-|---|---:|---:|---:|---:|
-| Shared counter | 1.24 | 0.56 | 43.38 | 49.32 |
-| Peterson’s lock | 20.12 | 18.01 | 29.15 | 34.87 |
-| Single-slot handoff | 12.86 | 11.40 | 24.54 | 36.96 |
-| Fixed-input checksum | 1.24 | 0.54 | 25.83 | 27.70 |
-| Self-delivery | 8.03 | 6.50 | 11.28 | 15.22 |
-| Two-thread stream | 2.96 | 2.17 | 4.88 | 11.10 |
-| Single-owner mutex | 1.18 | 0.88 | 22.86 | 24.37 |
-| [Eight workers, runtime inputs](bench/agent/blocks/README.md) | 26.44 | 23.34 | 83.32 | 84.81 |
+| Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc |
+|---|---:|---:|---:|---:|---:|---:|
+| Shared counter | _0.79_ | 57.20 | 45.77 | _1.16_ | 42.89 | 42.12 |
+| Peterson’s lock | _34.04_ | 39.38 | 50.98 | _19.69_ | 27.81 | 34.73 |
+| Single-slot handoff | _28.11_ | 28.78 | 39.21 | _23.18_ | 23.24 | 36.94 |
+| Fixed-input checksum | _0.78_ | 34.81 | 35.21 | _1.14_ | 26.50 | 27.63 |
+| Self-delivery | _4.59_ | 9.92 | 12.31 | _7.91_ | 11.21 | 14.60 |
+| Two-thread stream | _1.71_ | 5.00 | 5.08 | _2.67_ | 4.99 | 10.76 |
+| Single-owner mutex | _0.73_ | 24.83 | 25.07 | _1.12_ | 22.79 | 24.31 |
+| [Eight workers, runtime inputs](bench/agent/blocks/README.md) | — | — | — | _24.20_ | 83.18 | 85.08 |
+
 
 The first seven workloads ran on two cores sharing L3 cache. The last used eight physical cores. On cores in **different L3 caches**.
 
@@ -49,7 +50,9 @@ Danger is a superset of Rust + a superset of Rattle with keywords like `invarian
       || count == 2 * ROUNDS;
 ```
 
-Check out `danger demo` to see it use that `invariant` at compile time to spot the race condition in `&&`.
+That expression translates to "whenever both workers have finished, the counter must equal twice the number of rounds", checkable at _compile time_.
+
+Check out `danger demo` to see it use that `invariant` to spot the race condition in `&&`.
 
 ## Use your Rust code
 
