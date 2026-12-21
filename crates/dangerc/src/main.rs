@@ -40,6 +40,7 @@ struct Invocation {
     quick: bool,
     json: bool,
     verbose: bool,
+    on_host: bool,
     backend: Option<Backend>,
     target: Option<Target>,
     release: bool,
@@ -90,6 +91,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         quick: false,
         json: false,
         verbose: false,
+        on_host: false,
         backend: None,
         target: None,
         release: false,
@@ -114,6 +116,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--quick" => invocation.quick = true,
             "--verbose" => invocation.verbose = true,
             "--json" => invocation.json = true,
+            "--on-host" => invocation.on_host = true,
             "--backend" => invocation.backend = Some(Backend::parse(&args.next().ok_or("--backend takes a name")?)?),
             "--target" => invocation.target = Some(Target::parse(&args.next().ok_or("--target takes a name")?)?),
             "--release" => invocation.release = true,
@@ -241,7 +244,7 @@ impl Source {
         Err(format!("{} has no `variant {v};` ({declared})", self.display))
     }
 
-    fn build_native(&self, invocation: &Invocation) -> Result<PathBuf, String> {
+    fn drive_native(&self, invocation: &Invocation) -> Result<ExitCode, String> {
         self.known_variants(&invocation.variants)?;
         let backend = invocation.backend.unwrap_or(Backend::Rustc);
         let target = invocation.target.unwrap_or_else(|| if backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
@@ -252,7 +255,7 @@ impl Source {
             let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
             self.home.work.join("danger-build/bin").join(&self.key).join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", self.stem, backend.name()))
         });
-        backend::Build {
+        let build = backend::Build {
             source: &self.native_source(),
             project_root: None,
             crate_name: &self.stem,
@@ -263,9 +266,14 @@ impl Source {
             target_cpu: invocation.target_cpu.as_deref(),
             verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release)),
             output: &output,
+        };
+        if invocation.on_host { return build.execute(&invocation.passthrough); }
+        build.run()?;
+        if invocation.command == "build" {
+            println!("{}", output.display());
+            return Ok(ExitCode::SUCCESS);
         }
-        .run()?;
-        Ok(output)
+        backend::run_program(&output, backend, target, &invocation.passthrough)
     }
 
     fn build_checker(&self, variants: &[String]) -> Result<PathBuf, String> {
@@ -368,9 +376,14 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         output: invocation.output.clone(),
         selection: invocation.selection.clone(),
     };
-    let Some(executable) = cargo::build(&request)? else {
-        println!("{}: every crate compiles", request.manifest.display());
-        return Ok(ExitCode::SUCCESS);
+    let on_host = invocation.on_host.then_some(invocation.passthrough.as_slice());
+    let executable = match cargo::build(&request, on_host, invocation.verbose)? {
+        cargo::Product::Library => {
+            println!("{}: every crate compiles", request.manifest.display());
+            return Ok(ExitCode::SUCCESS);
+        }
+        cargo::Product::Executable(file) => file,
+        cargo::Product::Ran(code) => return Ok(code),
     };
     if invocation.command == "build" {
         println!("{}", executable.display());
@@ -549,7 +562,7 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
         "test" => &["--test"],
         _ => &[],
     };
-    backend::Build {
+    let build = backend::Build {
         source: &direct.source,
         project_root: direct.project_root.as_deref(),
         crate_name: &direct.crate_name,
@@ -560,8 +573,9 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
         target_cpu: invocation.target_cpu.as_deref(),
         verdict,
         output: &output,
-    }
-    .compile(invocation.edition.as_deref().unwrap_or("2021"), options)?;
+    };
+    if invocation.on_host { return build.execute(&invocation.passthrough); }
+    build.compile(invocation.edition.as_deref().unwrap_or("2021"), options)?;
     match invocation.command.as_str() {
         "build" => {
             println!("{}", output.display());
@@ -643,23 +657,20 @@ fn drive() -> Result<ExitCode, String> {
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
         return Ok(cli::report::check(&invocation, "mir", output));
     }
-    source.generate(invocation.model.as_deref())?;
+    if invocation.command == "check" && source.program.unwinds {
+        return Err(UNWIND_NOTICE.into());
+    }
+    source.generate(invocation.model.as_deref()).map_err(|message| {
+        if source.program.unwinds {
+            format!("experimental unwind program. The local frontend cannot lower this source.\n{message}")
+        } else { message }
+    })?;
     if invocation.command == "emit" {
         println!("{}", source.crate_dir.display());
         return Ok(ExitCode::SUCCESS);
     }
-    if invocation.command == "build" {
-        println!("{}", source.build_native(&invocation)?.display());
-        return Ok(ExitCode::SUCCESS);
-    }
-    if invocation.command == "check" && source.program.unwinds && !invocation.json {
-        print!("{}", UNWIND_NOTICE);
-    }
-    if invocation.command == "run" {
-        let binary = source.build_native(&invocation)?;
-        let backend = invocation.backend.unwrap_or(Backend::Rustc);
-        let target = invocation.target.unwrap_or_else(|| if backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
-        return backend::run_program(&binary, backend, target, &invocation.passthrough);
+    if matches!(invocation.command.as_str(), "build" | "run") {
+        return source.drive_native(&invocation);
     }
     let mut run = Command::new(source.build_checker(&invocation.variants)?);
     run.args(&invocation.passthrough);
@@ -679,14 +690,9 @@ fn drive() -> Result<ExitCode, String> {
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
-/// What the prototype prints in place of the `panics` line of an unwind verdict
-/// (`docs/unwinding.md`, section 8): it runs a step under `catch_unwind` and calls every panic a
-/// failure, so it cannot hold a thread partway through a tail.
-const UNWIND_NOTICE: &str = concat!(
-    "  meaning:    unwind (reference: MIR interpreter, compiler/interpreter)\n",
-    "  panics:     unwind crate: caught panics are not explored\n",
-    "              every panic is reported as a violation here; use --explorer mir to check caught panics\n",
-);
+/// The local checker catches every panic as a violation. It cannot track
+/// unwinding through a stack frame or a user's `catch_unwind`.
+const UNWIND_NOTICE: &str = "unwind crate: caught panics are not explored by the local checker. No verdict was produced.\n  Unwinding is experimental. A compatible fork build is required for --explorer mir.";
 
 fn verdict_of(output: &str) -> Option<Verdict> {
     for line in output.lines() {

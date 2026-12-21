@@ -255,7 +255,7 @@ impl<'a> Report<'a> {
             }
             println!("{summary}");
             if self.deferred > 0 {
-                println!("Unwinding requires the MIR explorer. Run the same command with --explorer mir.");
+                println!("Unwinding is experimental. No local verdict was produced.\nOnly compatible fork builds can check these models with --explorer mir.");
             }
         }
         if self.failed == 0 {

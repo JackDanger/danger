@@ -76,6 +76,71 @@ impl BuildHost {
         Ok(path.display().to_string())
     }
 
+    /// Only requested probes contact the host. No sources or user-provided
+    /// flags are sent. Ignore extraneous shell output, including possible
+    /// credentials or connection strings in a host's startup diagnostics.
+    pub(crate) fn probe(&self, backend: Option<super::Backend>) -> Result<String, String> {
+        let script = r#"set -eu
+fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
+rattle=${RATTLE:-$fork_root/rattle/rattle/build/rattle}
+sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
+mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
+fail_probe() { printf 'danger-probe %s\n' "$1"; exit 2; }
+[[ $(uname -s) == Linux ]] || fail_probe linux
+[[ -x $rattle ]] || fail_probe compiler
+for tool in tar base64 sha256sum mktemp; do command -v "$tool" >/dev/null || fail_probe tools; done
+if [[ ! -f $sources/library/core/src/lib.rt || ! -f $sources/library/std/src/lib.rt ]]; then
+  toolchain=$(sha256sum <"$rattle" | cut -c1-16)
+  [[ -s ${MIR_CACHE:-$fork_root/mir}/$toolchain/debug/std/std.rtm ]] || fail_probe library
+fi
+help=$("$rattle" --help 2>&1 || true)
+[[ $help == *--library-crates* ]] || fail_probe incompatible
+printf 'danger-probe ready\n'
+[[ $help != *--explore* ]] || printf 'danger-probe explorer\n'
+[[ $help != *--danger-model* ]] || printf 'danger-probe models\n'
+if [[ -x $mir_llvm/target/release/mir-llvm && -x $mir_llvm/compile.sh ]] &&
+  command -v "${CLANG:-clang-19}" >/dev/null && (command -v ld.lld >/dev/null || command -v ld.lld-19 >/dev/null); then
+  printf 'danger-probe llvm\n'
+fi
+kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/current-release}
+if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe proof-kit\n'; fi
+"#;
+        let output = self.run(script.to_owned(), Capture::Both)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let features: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("danger-probe "))
+            .collect();
+        if !output.status.success() || !features.contains(&"ready") {
+            return Err(match features.first().copied() {
+                Some("linux") => "Rattle builds need a Linux host. Set DANGER_BUILD_HOST to a Linux shell.",
+                Some("compiler") => "No Rattle compiler found on the build host. Set RATTLE to the executable.",
+                Some("incompatible") => "The compiler did not run or recognize --help. Check RATTLE and the host architecture.",
+                Some("library") => "Missing Rattle standard library. Set RATTLE_SOURCES to the matching rattle/ directory on the build host.",
+                Some("tools") => "The Linux host needs tar, base64, sha256sum and mktemp.",
+                _ => "Could not probe Rattle. Check that the configured build host accepts a Bash script on stdin.",
+            }.into());
+        }
+        if backend == Some(super::Backend::Llvm) && !features.contains(&"llvm") {
+            return Err(
+                "The build host needs a built MIR_LLVM, clang-19 and lld for --backend llvm."
+                    .into(),
+            );
+        }
+        let mut capabilities = vec!["Linux compiler"];
+        for (feature, label) in [
+            ("explorer", "MIR explorer"),
+            ("models", ".dg models"),
+            ("llvm", "LLVM"),
+            ("proof-kit", "release proof kit present"),
+        ] {
+            if features.contains(&feature) {
+                capabilities.push(label);
+            }
+        }
+        Ok(capabilities.join(", "))
+    }
+
     pub(crate) fn choose() -> Result<Self, String> {
         if let Ok(shell) = env::var("DANGER_BUILD_HOST") {
             if !shell.trim().is_empty() {

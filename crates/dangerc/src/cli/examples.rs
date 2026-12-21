@@ -56,8 +56,8 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
                 "mpmc_queue" => "A queue with multiple producers and consumers",
                 "paxos" => "Agreement in single-decree Paxos",
                 "termination" => "Distributed termination detection",
-                "unwind_linear" => "Linear resources during unwinding (MIR)",
-                "unwind_worker" => "Worker panics and unwinding (MIR)",
+                "unwind_linear" => "Linear resources during unwinding (experimental)",
+                "unwind_worker" => "Worker panics and unwinding (experimental)",
                 _ => "",
             };
             println!("  {name:<20} {description}");

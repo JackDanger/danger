@@ -1,4 +1,6 @@
 mod host;
+mod remote;
+pub(super) use remote::RemoteBuild;
 pub(crate) use host::{BuildHost, Capture};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -114,7 +116,7 @@ impl Build<'_> {
         self.compile("2021", &[])
     }
 
-    pub fn compile(&self, edition: &str, rust_options: &[&str]) -> Result<(), String> {
+    fn validate(&self) -> Result<(), String> {
         if self.target == Target::Aarch64 && matches!(self.backend, Backend::Rattle | Backend::RattleO3) {
             return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", self.backend.name()));
         }
@@ -131,13 +133,23 @@ impl Build<'_> {
         if self.backend == Backend::Rustc && self.source.extension().is_some_and(|e| e == "rt") {
             return Err("rustc cannot compile Rattle (.rt) programs; use --backend rattle, --backend rattle-o3, or --backend llvm".to_string());
         }
+        Ok(())
+    }
+
+    pub fn execute(&self, args: &[String]) -> Result<std::process::ExitCode, String> {
+        self.validate()?;
+        self.remote_build()?.execute(args)
+    }
+
+    pub fn compile(&self, edition: &str, rust_options: &[&str]) -> Result<(), String> {
+        self.validate()?;
         if let Some(dir) = self.output.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
         let started = Instant::now();
         match self.backend {
             Backend::Rustc => self.rustc(edition, rust_options)?,
-            _ => self.on_build_host()?,
+            _ => write_executable(self.output, &self.remote_build()?.download(false)?)?,
         }
         eprintln!("danger: {} back end {:.2} s", self.describe(), started.elapsed().as_secs_f64());
         Ok(())
@@ -178,7 +190,7 @@ impl Build<'_> {
 
     /// Sends the program (or crate directory) and `scripts/rattle-build.sh` to the build host's
     /// shell, which builds it there and writes the executable to standard output.
-    fn on_build_host(&self) -> Result<(), String> {
+    fn remote_build(&self) -> Result<RemoteBuild, String> {
         let host = BuildHost::choose()?;
         for variant in self.variants {
             validate_feature_name("variant", variant)?;
@@ -216,10 +228,13 @@ impl Build<'_> {
                 target = self.target.name(),
             )
         };
-        script += &format!("cat \"$dir/{name}\"\n");
-        let description = format!("{} build of {}", self.describe(), self.source.display());
-        let bytes = host.build(script, &description)?;
-        write_executable(self.output, &bytes)
+        Ok(RemoteBuild {
+            host,
+            script,
+            output: name.to_owned(),
+            description: format!("{} build of {}", self.describe(), self.source.display()),
+            target: self.target,
+        })
     }
 }
 
@@ -539,7 +554,7 @@ pub fn run_program(path: &Path, backend: Backend, target: Target, args: &[String
         cmd.arg(&binary);
         cmd
     } else if !cfg!(target_os = "linux") {
-        return Err(format!("built {} for {} Linux. Run it on Linux or set DANGER_RUNNER to an executable that accepts the binary path and arguments.", path.display(), target.name()));
+        return Err(format!("built {} for {} Linux. Run it on Linux, add --on-host, or set DANGER_RUNNER to an executable that accepts the binary path and arguments.", path.display(), target.name()));
     } else if target != Target::host() {
         let mut cmd = Command::new(format!("qemu-{}", target.name()));
         cmd.arg(&binary);

@@ -1036,8 +1036,11 @@ integration build reports its errors, and none of the *Done when* tests below ha
   possible break of a guarded value, on any path. That covers `Helpers.antt`'s case and refuses
   every repair guard. A mark clears a function's `unsafe` reasons. It never clears a linear site,
   a coroutine or `extern "C"`.
-- **`danger test` defers an unwind file's expectations,** and `scripts/fork-model.sh` judges
-  them, because the prototype cannot explore a caught panic.
+- **`danger test` defers an unwind file's expectations.** The local checker cannot explore
+  a caught panic, so `danger check` refuses a verdict. The two bundled examples are
+  experimental. With the compiler tested on 2026-12-21, `--explorer mir` rejected
+  `expect [] => barrier;` in `unwind_linear.dg` and the lock reads in the `balanced`
+  invariant in `unwind_worker.dg`. Neither set of expectations has a confirmed verdict.
 
 **Closed since, as written:**
 

@@ -75,7 +75,7 @@ else
   [ ! -e "$bazel_library/std/std.rti" ] || toolchain_inputs+=("$bazel_library/std/std.rti")
   toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
   library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
-    [ -z "$unwinds" ] || library=$library-unwind
+  [ -z "$unwinds" ] || library=$library-unwind
   "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
     "${panic_options[@]}" --output "$library"
   lib_flags=() named=()

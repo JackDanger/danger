@@ -8,6 +8,20 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     let checking = matches!(cmd, "check" | "test");
     let local_rust =
         rust && inv.explorer.is_none() && inv.backend.unwrap_or(Backend::Rustc) == Backend::Rustc;
+    if inv.on_host {
+        if cmd != "run" || inv.output.is_some() {
+            return Err(
+                "--on-host is for run. Omit --output to execute without downloading.".into(),
+            );
+        }
+        let rattle_input = !cargo && !rust && !inv.file.extension().is_some_and(|v| v == "dg");
+        if inv.backend == Some(Backend::Rustc) || (inv.backend.is_none() && !rattle_input) {
+            return Err(
+                "--on-host needs a Rattle backend. Try `danger run --backend rattle --on-host`."
+                    .into(),
+            );
+        }
+    }
     if inv.json && (!checking || local_rust) {
         return Err("--json is for model checks and tests. For Rust builds use --message-format=json with Cargo. To explore Rust use `danger check --explorer mir --json`.".into());
     }

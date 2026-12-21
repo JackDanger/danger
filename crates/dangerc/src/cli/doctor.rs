@@ -31,11 +31,13 @@ struct Row {
 
 pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     let mut json = false;
+    let mut probe = false;
     let mut backend = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--json") => json = true,
+            Some("--probe") => probe = true,
             Some("--backend") => {
                 backend = Some(Backend::parse(
                     args.next()
@@ -46,8 +48,11 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
             Some(s) if s.starts_with("--backend=") => {
                 backend = Some(Backend::parse(&s["--backend=".len()..])?)
             }
-            _ => return Err("usage: danger doctor [--backend NAME] [--json]".into()),
+            _ => return Err("usage: danger doctor [--backend NAME] [--probe] [--json]".into()),
         }
+    }
+    if probe && backend == Some(Backend::Rustc) {
+        return Err("--probe tests the Rattle host. Omit --probe to inspect rustc locally.".into());
     }
     let rust = backend.is_none_or(|b| b == Backend::Rustc);
     let mut rows = Vec::new();
@@ -91,14 +96,19 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         }),
     }
     let (state, detail) = match BuildHost::choose() {
+        Ok(host) if probe => match host.probe(backend) {
+            Ok(info) => ("ok", info),
+            Err(e) => ("error", e),
+        },
         Ok(host) => match host.description(backend) {
             Ok(info) => ("configured", info),
             Err(e) => ("error", e),
         },
-        Err(e) if !rust => ("error", e),
+        Err(e) if !rust || probe => ("error", e),
         Err(e)
             if std::env::var_os("DANGER_TOOLCHAIN").is_some()
                 || std::env::var_os("RATTLE_SOURCES").is_some()
+                || std::env::var_os("DANGER_FORK_ROOT").is_some()
                 || std::env::var_os("RATTLE").is_some() =>
         {
             ("warning", e)

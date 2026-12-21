@@ -16,7 +16,7 @@ mod tokens;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use crate::backend::{self, Backend, LIBRARY_SCRIPT};
@@ -572,7 +572,7 @@ fn prepare(
 
 /// Sends the prepared crates to the build host, builds them there, and returns what the build
 /// wrote to its standard output: the executable, or `compiled` for `--lib`.
-fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Request, work: &Path) -> Result<Vec<u8>, String> {
+fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Request, work: &Path) -> Result<backend::RemoteBuild, String> {
     let archive = work.join("crates.tar.gz");
     let status = Command::new("tar")
         .arg("-C")
@@ -615,11 +615,16 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
          tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
          cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
          cat > \"$dir/{runner_name}\" <<'{END_OF_TEXT}'\n{runner_body}{END_OF_TEXT}\n\
-         bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n\
-         cat \"$dir/{program}.out\"\n",
+         bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n",
         base64(&bytes)
     );
-    host.build(script, &format!("{} build of {program}", request.backend.name()))
+    Ok(backend::RemoteBuild {
+        host,
+        script,
+        output: format!("{program}.out"),
+        description: format!("{} build of {program}", request.backend.name()),
+        target: request.target,
+    })
 }
 
 /// The small subset of rustc-backed builds that request a specific output
@@ -681,11 +686,16 @@ fn with_cargo(request: &Request) -> Result<Option<PathBuf>, String> {
     Ok(Some(output.clone()))
 }
 
-/// Builds the package, and returns the executable's path, or for `--lib`, `None`.
-pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
+pub enum Product {
+    Library,
+    Executable(PathBuf),
+    Ran(ExitCode),
+}
+
+pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -> Result<Product, String> {
     // Fail before vendoring a workspace or running any build scripts.
     if request.backend == Backend::Rustc {
-        return with_cargo(request);
+        return Ok(with_cargo(request)?.map_or(Product::Library, Product::Executable));
     }
     let host = backend::BuildHost::choose()?;
     let started = Instant::now();
@@ -693,15 +703,16 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
     let graph = Graph::load(&request.manifest, &work, &request.selection)?;
     let root_pkg = graph.package(&graph.root)?;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
-    eprintln!("danger: cargo vendor and metadata {:.1} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len());
+    if verbose { eprintln!("danger: cargo vendor and metadata {:.1} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len()); }
     let (units, macros) = units(&graph, request)?;
     let started = Instant::now();
     let bin_name = if request.lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
     let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), request.release, has_dg)?;
-    eprintln!("danger: build scripts (cargo check) {:.1} s, {} ran", started.elapsed().as_secs_f64(), outputs.len());
+    if verbose { eprintln!("danger: build scripts (cargo check) {:.1} s, {} ran", started.elapsed().as_secs_f64(), outputs.len()); }
     let started = Instant::now();
     let crates = host::build(&graph, &outputs, &work, &macros)?;
     let prepared = prepare(&graph, request.release, &work, &units, &outputs, &crates, None)?;
+    if verbose {
     eprintln!(
         "danger: {} procedural macro crates, {} expansions, {} crates prepared {:.1} s",
         crates.len(),
@@ -709,15 +720,17 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
         units.len(),
         started.elapsed().as_secs_f64()
     );
-    let started = Instant::now();
-    let built = on_build_host(host, &prepared, request, &work)?;
-    eprintln!("danger: {} back end {:.1} s", request.backend.name(), started.elapsed().as_secs_f64());
-    if request.lib {
-        if built != b"compiled\n" {
-            return Err("the build host did not say the crates compiled".to_string());
-        }
-        return Ok(None);
     }
+    let started = Instant::now();
+    let remote = on_build_host(host, &prepared, request, &work)?;
+    if let Some(args) = run_on_host {
+        drop(_lock);
+        return remote.execute(args).map(Product::Ran);
+    }
+    let built = remote.download(request.lib)?;
+    let proof = if request.verdict { "with a verdict" } else { "unproved" };
+    eprintln!("danger: {} ({proof}) back end {:.1} s", request.backend.name(), started.elapsed().as_secs_f64());
+    if request.lib { return Ok(Product::Library); }
     let output = request.output.clone().unwrap_or_else(|| {
         let release = if request.release { "-release" } else { "" };
         work.join(format!("{}-{}{release}", prepared.program, request.backend.name()))
@@ -726,7 +739,7 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     backend::write_executable(&output, &built)?;
-    Ok(Some(output))
+    Ok(Product::Executable(output))
 }
 
 fn shell_quote(word: &str) -> String {

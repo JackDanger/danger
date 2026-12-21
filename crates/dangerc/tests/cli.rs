@@ -414,6 +414,8 @@ fn deferred_checks_are_labeled_and_explain_how_to_run_them() {
         "unwinds.dg",
         include_str!("../../../examples/unwind_linear.dg"),
     );
+    assert!(error(p.run(&["check", "unwinds.dg"])).contains("No verdict was produced"));
+    assert!(stdout(p.run(&["example"])).contains("experimental"));
     let out = stdout(p.run(&["test", "unwinds.dg"]));
     assert!(
         out.contains("deferred") && out.contains("--explorer mir"),
@@ -464,4 +466,63 @@ fn like_named_sources_have_independent_generated_crates_and_executables() {
     assert!(Path::new(stdout(output).trim())
         .join("src/check.rs")
         .is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn probes_require_opt_in_and_never_echo_startup_output() {
+    let p = Project::new("probe");
+    let remote = r#"cat > probe-input; echo secret-from-shell; echo private-data >&2; printf 'danger-probe ready\ndanger-probe explorer\n'"#;
+    let mut cmd = p.cmd();
+    cmd.env("DANGER_BUILD_HOST", remote).arg("doctor");
+    let plain = stdout(cmd.output().unwrap());
+    assert!(plain.contains("not probed") && !p.0.join("probe-input").exists());
+    let result = cmd.args(["--json", "--probe"]).output().unwrap();
+    assert!(result.stderr.is_empty());
+    let json = stdout(result);
+    assert!(!json.contains("secret-from-shell") && !json.contains("private-data"));
+    assert!(json.contains("MIR explorer"));
+    assert!(!fs::read_to_string(p.0.join("probe-input"))
+        .unwrap()
+        .contains("tar -C"));
+    let result = cmd.args(["--backend", "llvm"]).output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains("MIR_LLVM"));
+}
+
+#[cfg(unix)]
+#[test]
+fn host_execution_quotes_argv_and_never_implicitly_runs_or_downloads_junk() {
+    let p = Project::new("on-host");
+    p.file("app.rt", "fn main() {}");
+    let mut cmd = p.cmd();
+    cmd.env("DANGER_BUILD_HOST", r#"cat > script; exit 19"#)
+        .args([
+            "run",
+            "app.rt",
+            "--on-host",
+            "--",
+            "--help",
+            "two words",
+            "a'b",
+            "$(touch unwanted)",
+        ]);
+    let output = cmd.output().unwrap();
+    assert_eq!(output.status.code(), Some(19));
+    let shell = fs::read_to_string(p.0.join("script")).unwrap();
+    assert!(shell.contains("'--help' 'two words' 'a'\"'\"'b' '$(touch unwanted)' </dev/null"));
+    assert!(!shell.contains("cat \"$dir/app\""));
+    let bad = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", "cat >/dev/null; printf banner")
+        .args(["build", "app.rt", "--output", "artifact"])
+        .output()
+        .unwrap();
+    assert!(error(bad).contains("Linux executable"));
+    assert!(!p.0.join("artifact").exists());
+    assert!(error(p.run(&["run", "app.rt", "-o", "download", "--on-host"])).contains("--output"));
+    p.file("app.rs", RUST);
+    assert!(error(p.run(&["run", "app.rs", "--on-host"])).contains("--backend rattle"));
 }

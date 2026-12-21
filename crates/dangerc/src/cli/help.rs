@@ -43,6 +43,7 @@ Backends  --backend NAME
 Common options
   -r, --release              Enable release settings
   -o, --output PATH          Set the output file for a Danger build
+  -v, --verbose              Show build stages and timings
       --edition YEAR         Set the Rust edition of a .rs file (default 2021)
       --variant NAME         Select a .dg variant (repeatable)
       --target-cpu CPU       Select a CPU for rustc or LLVM
@@ -85,11 +86,13 @@ Arguments after -- go directly to the program, including --help.
       --variant NAME     Select a Danger variant
       --backend NAME     rustc, rattle, rattle-o3 or llvm
       --target ARCH      Linux target for Rattle or LLVM
+      --on-host          Run on the configured Rattle build host without
+                         downloading. Uses a temporary directory, no stdin.
 
   danger run --bin server -- --port 8080
   danger run hello.rs -- Alice
   danger run counter.dg --release
-  danger run src/main.rt
+  danger run src/main.rt --on-host
 
 See danger help build for build options. Rattle and LLVM produce Linux
 executables. See danger help backends for running on another platform.";
@@ -181,7 +184,9 @@ Ordinary Cargo projects use rustc. The Rattle backends support a subset
 of Rust. Mixed .dg modules and MIR exploration need the Danger fork.
 LLVM also needs mir-llvm, clang and lld. Proofs require a matching kit.
 
-Use danger doctor for local paths and danger help build for proof flags.";
+Use danger doctor for local paths or danger doctor --probe to contact
+the configured host without sending project files. See danger help build
+for proof flags.";
 
 pub(super) fn page(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -193,7 +198,7 @@ pub(super) fn page(name: &str) -> Option<&'static str> {
         "backends" => BACKENDS,
         "demo" => "See a lost update in the bundled counter model.\n\nUsage: danger demo [--trace | --source]\n\n  --trace    Show the complete failing schedule\n  --source   Print the exact .dg source without compiling it\n\nThe demo succeeds when the atomic variant passes and the racy one fails.",
         "example" => "Browse bundled Danger models or save one to edit.\n\nUsage: danger example [NAME] [--path | -o FILE]\n\n  danger example                       List models\n  danger example counter               Print the source\n  danger example counter --path        Print the installed source path\n  danger example counter -o count.dg   Create a new file without overwriting\n  danger test count.dg                 Check all its expectations",
-        "doctor" => "Inspect the current project and toolchain.\n\nUsage: danger doctor [--backend NAME] [--json]\n\nChecks Rust tools and the checker runtime by default. Rattle is optional.\nUse --backend to require a specific backend. Remote configuration is\nreported without contacting the host or printing its shell command.",
+        "doctor" => "Inspect the current project and toolchain.\n\nUsage: danger doctor [--backend NAME] [--probe] [--json]\n\nChecks Rust tools and the checker runtime by default. Rattle is optional.\nUse --backend to require a specific backend. By default this checks\nlocal configuration only. Add --probe to contact the Rattle host and\ncheck the compiler, libraries and optional tools without sending source.",
         "emit" => "Write the native Rust program and its model checker.\n\nUsage: danger emit FILE.dg [--model NAME]\n\nPrints the generated crate directory. The native program is NAME.rs and\nthe checker is src/check.rs. DANGER_TARGET_DIR selects the cache root.\n\n  danger emit counter.dg",
         "version" => "Usage: danger --version\n\nPrint the installed release and platform.",
         _ => return None,

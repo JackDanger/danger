@@ -13,4 +13,4 @@ if ((${#failed[@]} > 0)); then
     echo "expectations failed in: ${failed[*]}"
     exit 1
 fi
-echo "every expectation in every example holds in both atomicity modes"
+echo "All executed checks matched. Deferred and skipped expectations have no verdict."

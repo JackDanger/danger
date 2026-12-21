@@ -13,16 +13,19 @@ if [[ -n ${danger_model:-} && $rattle_help != *--danger-model* ]]; then
   echo "This Rattle compiler cannot lower .dg models. For a standalone .dg file omit --explorer mir. For a Cargo model configure the Danger fork." >&2
   exit 2
 fi
-if [[ ! -f $sources/library/core/src/lib.rt ]]; then
-  echo "No Rattle standard library at $sources/library. Set RATTLE_SOURCES to the rattle/ directory of the matching checkout." >&2
-  exit 1
-fi
+require_sources() {
+  if [[ ! -f $sources/library/core/src/lib.rt ]]; then
+    echo "No Rattle standard library at $sources/library. Set RATTLE_SOURCES to the rattle/ directory of the matching checkout." >&2
+    exit 1
+  fi
+}
 
 # Source inputs can go straight to rattle build. No prebuilt .rti files
 # needed, and no standard-library MIR for a build that won't interpret it.
 named=()
 lib_flags=()
 if [[ ${backend:-} == rattle* && ! -x $mir_llvm/library.sh && -z ${check:-} ]]; then
+  require_sources
   for crate in "${crates[@]}"; do
     deps=${below_lib[$crate]// /,}
     named+=("$crate=$sources/library/$crate/src/lib.rt${deps:+,$deps}")
@@ -38,6 +41,8 @@ toolchain_inputs=("$rattle")
 toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
 library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
 if [[ -n ${unwinds:-} ]]; then library=$library-unwind; fi
+# A prebuilt kit can legitimately have no checkout or library source.
+if [[ ! -s $library/std/std.rtm ]]; then require_sources; fi
 if [[ -x $mir_llvm/library.sh ]]; then
   "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" \
     --mode "$build_mode" "${panic_options[@]}" --output "$library"
