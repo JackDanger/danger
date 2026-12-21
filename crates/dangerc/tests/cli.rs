@@ -1193,3 +1193,95 @@ fn mixed_crates_do_not_hide_real_dependency_and_build_script_errors() {
     stdout(run());
     assert!(p.0.join("sent").exists());
 }
+
+#[test]
+fn cargo_positional_run_preserves_help_flags_and_literal_separators() {
+    let p = Project::new("positional");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    let expected = "first|two words|--|--help|--backend|invalid";
+    for prefix in [
+        &["run", "--quiet"][..],
+        &["r", "--bin", "tiny-app", "--offline"],
+        &["run", "--manifest-path=Cargo.toml", "--offline"],
+        &["run", "Cargo.toml", "--quiet"],
+        &["run", "--edition", "2021", "src/main.rs"],
+    ] {
+        let args = [
+            prefix,
+            &["first", "two words", "--", "--help", "--backend", "invalid"],
+        ]
+        .concat();
+        assert_eq!(stdout(p.run(&args)).trim(), expected, "{prefix:?}");
+    }
+    assert_eq!(
+        stdout(p.run(&["run", "--quiet", "--", "input.rs", "--help"])).trim(),
+        "input.rs|--help"
+    );
+    assert_eq!(
+        stdout(p.run(&["run", "--cargo", "--quiet", "input.rs", "--help"])).trim(),
+        "input.rs|--help"
+    );
+    assert!(error(p.run(&["run", "missing.rs"])).contains("cannot find"));
+    assert!(stdout(p.run(&["run", "src/main.rs", "--help"])).contains("Usage: danger run"));
+}
+
+#[test]
+fn standalone_libraries_produce_linkable_rlibs() {
+    let p = Project::new("lib");
+    let code = "pub fn answer() -> u32 { 42 }";
+    p.file("lib.rs", code);
+    let default = stdout(p.run(&["build", "lib.rs", "--release"]));
+    let lib = Path::new(default.trim());
+    assert!(lib.is_file() && lib.extension().unwrap() == "rlib");
+    p.file("helpers.rs", code);
+    let path = stdout(p.run(&[
+        "build",
+        "--lib",
+        "helpers.rs",
+        "--output",
+        "libhelpers.rlib",
+    ]));
+    assert_eq!(path.trim(), "libhelpers.rlib");
+    p.file("client.rs", "fn main(){println!(\"{}\",helpers::answer())}");
+    let exe = format!("client{}", std::env::consts::EXE_SUFFIX);
+    let out = Command::new("rustc")
+        .current_dir(&p.0)
+        .args([
+            "--edition=2021",
+            "client.rs",
+            "--extern",
+            "helpers=libhelpers.rlib",
+            "-o",
+            &exe,
+        ])
+        .output()
+        .unwrap();
+    stdout(out);
+    assert_eq!(
+        stdout(Command::new(p.0.join(exe)).output().unwrap()).trim(),
+        "42"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn program_help_does_not_skip_the_chosen_rustup_toolchain() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("toolchain-main");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file("tools/rustup", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+    fs::set_permissions(p.0.join("tools/rustup"), fs::Permissions::from_mode(0o755)).unwrap();
+    let argv = stdout(
+        p.cmd()
+            .env("PATH", p.0.join("tools"))
+            .args(["+my-toolchain", "run", "serve", "--help"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        argv.starts_with("run\nmy-toolchain\n") && argv.ends_with("\nrun\n--\nserve\n--help\n"),
+        "{argv}"
+    );
+}

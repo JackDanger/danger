@@ -38,8 +38,9 @@ Usage: danger build [PATH] [OPTIONS]
 
 PATH defaults to the current project. Pass a directory, Cargo.toml,
 or a .rs, .rt or .dg file. Cargo builds keep the usual target directory.
-Single-file builds print the path of the executable. A .rs file builds
-on its own. Pass the project directory to include Cargo dependencies.
+Single-file builds print the path of the artifact. A .rs file builds
+on its own. A standalone lib.rs or --lib builds a Rust library (.rlib).
+Pass the project directory to include Cargo dependencies.
 
 Backends  --backend NAME
   rustc       Local Rust compiler (default for Cargo, .rs and .dg)
@@ -91,7 +92,8 @@ Usage: danger run [PATH] [OPTIONS] [-- PROGRAM_ARGS...]
 
 In a Cargo project, use the same flags as cargo run. PATH can also be a
 .rs, .dg or .rt file or a Rattle directory containing src/main.rt.
-Arguments after -- go directly to the program, including --help.
+The first program argument starts the argument list, as with Cargo.
+Use -- before flags or paths that look like source files or projects.
 
   -r, --release          Enable release settings
       --bin NAME         Select a Cargo executable
@@ -102,7 +104,7 @@ Arguments after -- go directly to the program, including --help.
       --on-host          Run on the configured Rattle build host without
                          downloading. Uses a temporary directory, no stdin.
 
-  danger run --bin server -- --port 8080
+  danger run --bin server serve --port 8080
   danger run hello.rs -- Alice
   danger run counter.dg --release
   danger run src/main.rt --on-host

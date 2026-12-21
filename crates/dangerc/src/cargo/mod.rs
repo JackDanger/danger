@@ -10,6 +10,7 @@ mod json;
 mod metadata;
 mod native;
 pub use native::dispatch;
+pub(crate) use native::protect_program_args;
 mod rewrite;
 mod scripts;
 mod stage;

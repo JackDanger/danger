@@ -46,6 +46,68 @@ fn takes_value(flag: &str) -> bool {
     )
 }
 
+/// Cargo treats the first positional run argument and everything that
+/// follows it as program input. Delimit that tail before help, rustup or
+/// backend selection can consume any of it. A recognized Danger path is
+/// still the input unless the caller selected a manifest or --cargo.
+pub(crate) fn protect_program_args(args: &mut Vec<OsString>) -> Result<(), String> {
+    let command = usize::from(
+        args.first()
+            .is_some_and(|s| s.as_encoded_bytes().starts_with(b"+")),
+    );
+    if !matches!(
+        args.get(command).and_then(|s| s.to_str()),
+        Some("run" | "r")
+    ) {
+        return Ok(());
+    }
+    let mut input = false;
+    let mut i = command + 1;
+    while i < args.len() {
+        let value = &args[i];
+        if value == "--" || value == "-h" || value == "--help" {
+            break;
+        }
+        if value.as_encoded_bytes().starts_with(b"-") && value != "-" {
+            let word = value.to_str().unwrap_or_default();
+            let (flag, inline) = word
+                .split_once('=')
+                .map_or((word, false), |(flag, _)| (flag, true));
+            if matches!(flag, "--cargo" | "--manifest-path") {
+                input = true;
+            }
+            if !inline
+                && (takes_value(flag)
+                    || matches!(
+                        flag,
+                        "--backend"
+                            | "--target-cpu"
+                            | "-o"
+                            | "--output"
+                            | "--variant"
+                            | "--edition"
+                            | "--model"
+                            | "--spec"
+                            | "--module"
+                            | "--explorer"
+                            | "--max-states"
+                    ))
+            {
+                i += 1;
+            }
+        } else if !input && looks_like_input(Path::new(value)) {
+            input = true;
+        } else {
+            if input || crate::cli::project()?.is_some() {
+                args.insert(i, "--".into());
+            }
+            break;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn danger_options(args: &mut Vec<OsString>, project: Option<PathBuf>) -> Result<(), String> {
     let cmd = args[0].to_string_lossy().into_owned();
     let mut input = None;

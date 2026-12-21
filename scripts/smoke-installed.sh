@@ -59,6 +59,9 @@ grep -F "fn main()" "rattle app/src/main.rt"
 "$cli" r rust-app --offline --quiet | grep -F 'Hello, world!'
 "$cli" cargo metadata --manifest-path rust-app/Cargo.toml --no-deps --format-version 1 > metadata
 grep -F 'rust-app' metadata >/dev/null
+echo 'pub fn answer() -> i32 { 42 }' > helpers.rs
+"$cli" build helpers.rs --lib --edition 2024 -o libhelpers.rlib
+test -s libhelpers.rlib
 mkdir -p app/src
 cat > app/src/main.rs <<'RS'
 fn main() { println!("arg={}", std::env::args().nth(1).unwrap()); }
@@ -72,4 +75,5 @@ cd app
 "$cli" check --offline
 "$cli" build --backend=rustc --locked
 "$cli" run --quiet -- 'hello world' | grep -F 'arg=hello world'
+"$cli" run --quiet first --help | grep -F 'arg=first'
 "$cli" test two_plus_two -- --exact | grep -F '1 passed'

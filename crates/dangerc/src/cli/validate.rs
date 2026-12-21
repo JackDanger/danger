@@ -65,11 +65,13 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     if inv.trust_deps && !cargo {
         return Err("--trust-deps applies only to Cargo packages".into());
     }
-    if inv.lib && (inv.bin.is_some() || cmd == "run" || inv.output.is_some()) {
-        return Err("--lib cannot be combined with --bin, run or --output".into());
+    if inv.lib && (inv.bin.is_some() || cmd == "run" || (cargo && inv.output.is_some())) {
+        return Err("--lib cannot be combined with --bin, run or a Cargo --output".into());
     }
-    if inv.lib && !(cargo || (local_rust && cmd == "check")) {
-        return Err("--lib applies to Cargo projects and standalone Rust type checks".into());
+    if inv.lib && !(cargo || (local_rust && matches!(cmd, "check" | "build"))) {
+        return Err(
+            "--lib applies to Cargo projects or standalone Rust build and check with rustc".into(),
+        );
     }
     if !cargo && (inv.bin.is_some() || inv.module.is_some() || inv.selection != Default::default())
     {

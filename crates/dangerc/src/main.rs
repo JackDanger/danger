@@ -536,21 +536,28 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
     }
     let target = invocation.target.unwrap_or_else(|| if backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
     let verdict = invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release));
+    let library = backend == Backend::Rustc
+        && (invocation.lib || direct.source.file_name().is_some_and(|name| name == "lib.rs"));
     let home = Home::find()?;
     let output = invocation.output.clone().unwrap_or_else(|| {
         let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
         let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
         let release = if invocation.release { "-release" } else { "" };
+        let base = home.work.join("danger-build/bin").join(home::source_key(&direct.source));
+        if library && invocation.command == "build" {
+            return base.join(format!("lib{}{variants}{release}.rlib", direct.crate_name));
+        }
         let suffix = match invocation.command.as_str() {
             "check" => ".rmeta".into(),
             "test" => format!("-tests{}",std::env::consts::EXE_SUFFIX),
             _ if backend == Backend::Rustc => std::env::consts::EXE_SUFFIX.into(),
             _ => String::new(),
         };
-        home.work.join("danger-build/bin").join(home::source_key(&direct.source)).join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", direct.crate_name, backend.name()))
+        base.join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", direct.crate_name, backend.name()))
     });
     let options: &[&str] = match invocation.command.as_str() {
-        "check" if invocation.lib || direct.source.file_name().is_some_and(|name| name == "lib.rs") => &["--emit=metadata", "--crate-type=lib"],
+        "build" if library => &["--crate-type=lib"],
+        "check" if library => &["--emit=metadata", "--crate-type=lib"],
         "check" => &["--emit=metadata"],
         "test" => &["--test"],
         _ => &[],
@@ -590,6 +597,7 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
 
 fn drive() -> Result<ExitCode, String> {
     let mut raw = std::env::args_os().skip(1).collect::<Vec<_>>();
+    cargo::protect_program_args(&mut raw)?;
     if let Some(result) = cli::projects::route(&mut raw)? {
         return Ok(result);
     }

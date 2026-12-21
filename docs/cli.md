@@ -24,7 +24,7 @@ Use `danger cargo COMMAND` for an exact Cargo invocation, including project-spec
 
 ### Rust projects
 
-Ordinary Cargo commands keep the original flags, environment, output, diagnostics and exit status. The `--` separator protects arguments meant for your program or test harness.
+Ordinary Cargo commands keep the original flags, environment, output, diagnostics and exit status. In `danger run serve --help` both `serve` and `--help` go to your program. Use `--` when the first argument is a flag, source filename or project path, for example `danger run -- input.rs`. Tests use `--` to separate harness options.
 
 ```sh
 danger build --release --locked --workspace
@@ -40,12 +40,13 @@ For alternate Cargo builds and MIR checks, `--locked` requires an up-to-date loc
 
 ```sh
 danger check lib.rs --edition 2024
+danger build --lib helpers.rs -o libhelpers.rlib
 danger run hello.rs -- 'two words'
 danger build hello.rs --release -o bin/hello
 danger test hello.rs -- --list
 ```
 
-Single `.rs` files default to Rust 2021. `danger check lib.rs` checks a library automatically. Add `--lib` to check a library with another filename. Use `--edition 2024` for Rust 2024 with rustc, a Rattle backend or the MIR explorer. Cargo reads each crate’s edition from its manifest. For a crate with dependencies, pass the package directory so Cargo resolves the dependency graph. Select a backend explicitly with `danger build --backend NAME` or `danger run --backend NAME`. See [backend setup](backends.md) before sending sources to a build host.
+Single `.rs` files default to Rust 2021. `danger check lib.rs` checks a library automatically. `danger build lib.rs` writes an `.rlib` and prints its path. Add `--lib` to check or build a library with another filename using rustc. Use `--edition 2024` for Rust 2024 with rustc, a Rattle backend or the MIR explorer. Cargo reads each crate’s edition from its manifest. For a crate with dependencies, pass the package directory so Cargo resolves the dependency graph. Select a backend explicitly with `danger build --backend NAME` or `danger run --backend NAME`. See [backend setup](backends.md) before sending sources to a build host.
 
 ## Check a model
 
