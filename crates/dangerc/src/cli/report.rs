@@ -194,6 +194,8 @@ impl<'a> Report<'a> {
         if !inv.json {
             let engine = if explorer == "mir" {
                 "MIR explorer"
+            } else if crate::cargo::manifest_of(&inv.file).is_some() {
+                "standalone .dg files, without Cargo dependencies"
             } else {
                 "local checker"
             };
@@ -223,6 +225,8 @@ impl<'a> Report<'a> {
         ];
         if self.explorer == "mir" {
             args.extend(["--explorer".into(), "mir".into()]);
+        } else if module.is_some() {
+            args.extend(["--explorer".into(), "local".into()]);
         }
         if case.mode == "fine" || (case.spec.is_some() && inv.fine) {
             args.push("--fine".into());

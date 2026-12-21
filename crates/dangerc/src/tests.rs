@@ -708,7 +708,8 @@ fn bulk_send_only_for_pure_fifo_producers() {
 fn explorer_flag_parses_and_validates_for_check_and_test() {
     assert_eq!(Explorer::parse("prototype"), Ok(Explorer::Prototype));
     assert_eq!(Explorer::parse("mir"), Ok(Explorer::Mir));
-    assert!(Explorer::parse("bogus").unwrap_err().contains("use prototype or mir"));
+    assert_eq!(Explorer::parse("local").unwrap(), Explorer::Prototype);
+    assert!(Explorer::parse("bogus").unwrap_err().contains("use local (prototype) or mir"));
 
     let inv_default = crate::parse_args_from(["check", "examples/peterson.dg"].into_iter().map(String::from)).unwrap();
     assert_eq!(inv_default.explorer, None);
@@ -836,7 +837,7 @@ fn check_accepts_rattle_files_and_crate_dirs_and_validates_options() {
         .unwrap();
     assert!(err_test_rt.contains("`danger test` takes a .dg file"), "got: {err_test_rt}");
 
-    // Cargo package rejects `--explorer prototype`.
+    // A Rust-only Cargo package has no standalone Danger model to explore.
     let cargo_dir = tempfile_dir("cargo-check-explorer");
     let manifest = cargo_dir.join("Cargo.toml");
     std::fs::write(&manifest, "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();

@@ -321,10 +321,8 @@ impl Source {
         })?;
         if !status.success() {
             return Err(format!(
-                "rustc rejected the Rust that {} became, so there is nothing to check.\n  \
-                 Danger's own rules passed; rustc's type and borrow checker did not. Its messages above point into {}, \
-                 where the code from a process body, a function or a predicate keeps its shape: find the line rustc names there, \
-                 then fix the same code in {}.",
+                "could not compile the checker for {}. See the Rust diagnostic above and the generated file {}.\n  \
+                 The local checker compiles one .dg file in isolation. If {} uses Cargo dependencies or Danger operations inside Rust functions, check its package with --explorer mir.",
                 self.display,
                 self.crate_dir.join("src").join("check.rs").display(),
                 self.display
@@ -340,19 +338,8 @@ impl Source {
 /// `danger build`, `danger run`, `danger check`, and `danger test` of a Cargo package.
 fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, String> {
     match invocation.command.as_str() {
-        "check" => {
-            if invocation.explorer == Some(Explorer::Prototype) {
-                return Err("Cargo packages use the MIR explorer; omit --explorer or pass --explorer mir".to_string());
-            }
-            let output = cargo::check(invocation, &manifest)?;
-            return Ok(cli::report::check(invocation, "mir", output));
-        }
-        "test" => {
-            if invocation.explorer == Some(Explorer::Prototype) {
-                return Err("Cargo packages use the MIR explorer; omit --explorer or pass --explorer mir".to_string());
-            }
-            return suite::cargo(invocation, manifest);
-        }
+        "check" => return cargo::check(invocation, &manifest),
+        "test" => return suite::cargo(invocation, manifest),
         "build" | "run" => {}
         other => return Err(format!("danger {other} reads a .dg file; a Cargo package takes build, run, check or test")),
     }
@@ -635,18 +622,22 @@ fn drive() -> Result<ExitCode, String> {
     if let Some(direct) = direct_source_of(&invocation.file) {
         return drive_direct_source(&invocation, direct);
     }
-    let mut source = Source::load(&invocation.file)?;
+    drive_model(&invocation, &invocation.file)
+}
+
+fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {
+    let mut source = Source::load(file)?;
     source.show_timings = invocation.verbose;
     source.validate_case(&invocation.variants, invocation.model.as_deref(), invocation.spec.as_deref())?;
     let _lock = if invocation.list || invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
     let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
     if invocation.command == "test" {
-        return suite::file(&invocation, &source);
+        return suite::file(invocation, &source);
     }
     if invocation.command == "check" && explorer == Explorer::Mir {
         let started = Instant::now();
         let output = backend::Explore {
-            source: &invocation.file,
+            source: file,
             project_root: None,
             crate_name: &source.stem,
             danger_model: true,
@@ -659,7 +650,7 @@ fn drive() -> Result<ExitCode, String> {
         }
         .run()?;
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
-        return Ok(cli::report::check(&invocation, "mir", output));
+        return Ok(cli::report::check(invocation, "mir", output));
     }
     if invocation.command == "check" && source.program.unwinds {
         return Err(UNWIND_NOTICE.into());
@@ -674,7 +665,7 @@ fn drive() -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if matches!(invocation.command.as_str(), "build" | "run") {
-        return source.drive_native(&invocation);
+        return source.drive_native(invocation);
     }
     let mut run = Command::new(source.build_checker(&invocation.variants)?);
     run.args(&invocation.passthrough);
@@ -688,7 +679,7 @@ fn drive() -> Result<ExitCode, String> {
     }
     if invocation.json {
         let output = run.output().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
-        return Ok(cli::report::check(&invocation, "prototype", output.into()));
+        return Ok(cli::report::check(invocation, "prototype", output.into()));
     }
     let status = run.status().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))

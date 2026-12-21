@@ -17,7 +17,7 @@ fn shell_quote(word: &str) -> String {
 pub(crate) fn check(
     request: &Invocation,
     manifest: &Path,
-) -> Result<backend::ExploreOutput, String> {
+) -> Result<std::process::ExitCode, String> {
     let package_dir = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
     let modules = model_modules(&package_dir)?;
     let rust = modules.is_empty();
@@ -30,7 +30,7 @@ pub(crate) fn check(
         return Err(format!("{} contains no .dg models under src/. Pass a .dg file or select a package with -p NAME.", manifest.display()));
     }
     if rust && request.explorer != Some(Explorer::Mir) {
-        return Err("no .dg models found. Add --explorer mir to explore a Rust binary, or --cargo for a Rust type check.".into());
+        return Err("no .dg models found. Cargo packages use the MIR explorer for Rust binaries. Add --explorer mir, or --cargo for a Rust type check.".into());
     }
     if rust && request.lib {
         return Err(
@@ -72,12 +72,25 @@ pub(crate) fn check(
     };
 
     let module = (!rust).then_some(chosen_module.as_str());
-    if !rust && (!request.variants.is_empty() || request.model.is_some() || request.spec.is_some())
+    if !rust
+        && (request.explorer == Some(Explorer::Prototype)
+            || !request.variants.is_empty()
+            || request.model.is_some()
+            || request.spec.is_some())
     {
         let (_, path) = modules
             .iter()
             .find(|(name, _)| name == &chosen_module)
             .ok_or("missing model file")?;
+        if request.explorer == Some(Explorer::Prototype) {
+            if !request.json {
+                eprintln!(
+                    "Checking {} as a standalone model without Cargo dependencies.",
+                    path.display()
+                );
+            }
+            return crate::drive_model(request, path);
+        }
         let source = crate::Source::load(path)?;
         source.validate_case(
             &request.variants,
@@ -85,11 +98,12 @@ pub(crate) fn check(
             request.spec.as_deref(),
         )?;
     }
-    prepare_check(request, manifest, module)?.run(
+    let output = prepare_check(request, manifest, module)?.run(
         &request.variants,
         request.model.as_deref(),
         request.spec.as_deref(),
-    )
+    )?;
+    Ok(crate::cli::report::check(request, "mir", output))
 }
 
 pub(crate) struct CheckProgram {
@@ -111,7 +125,13 @@ pub(crate) fn prepare_check(
     let rust = module.is_none();
     let chosen_module = module.unwrap_or_default();
     let stream = request.command == "check" && !request.json;
-    let host = backend::BuildHost::choose()?;
+    let host = backend::BuildHost::choose().map_err(|message| {
+        if module.is_some() {
+            format!("{message}\n  For self-contained .dg modules add --explorer local. Use --cargo for Rust alone.")
+        } else {
+            message
+        }
+    })?;
     let (work, _lock) = crate::home::project_cache(manifest)?;
     let graph = Graph::load(manifest, &work, &request.selection)?;
     let root_pkg = graph.package(&graph.root)?;

@@ -115,7 +115,7 @@ Model options
   --model NAME      Choose a named set of .dg model parameters
   --spec NAME       Check a .dg specification on its own
   --module PATH     Select a Cargo model, for example queue::worker
-  --explorer NAME   prototype (local .dg) or mir (Rattle toolchain)
+  --explorer NAME   local (standalone .dg) or mir (Rattle toolchain)
   --fine            Explore smaller steps
   --max-states N    Limit exploration. An incomplete search is not a pass.
   --no-liveness     Skip liveness checks for a model
@@ -128,6 +128,10 @@ Examples
   danger check counter.dg --variant racy
   danger check src/main.rt -- --preemptions 2
   danger check --module work_queue --spec WorkAccounting
+  danger check --module queue --explorer local
+
+Mixed packages use MIR by default. --explorer local (alias prototype)
+checks the selected file by itself, without Cargo features or dependencies.
 
 A Rust type check alone gives no concurrency verdict. Use danger test
 to compare the results of several variants with their expect lines.";
@@ -146,7 +150,7 @@ Model options
   --list            Show expected verdicts and replay commands without
                     compiling or contacting a build host
   --quick           Skip expectations marked #[slow]
-  --explorer NAME   prototype (local .dg) or mir (Rattle toolchain)
+  --explorer NAME   local (standalone .dg) or mir (Rattle toolchain)
   --module PATH     Select a model in a Cargo project
   --fine            Use smaller steps in MIR. Local tests run both modes.
   --max-states N    Limit each search
@@ -159,7 +163,8 @@ Model options
   danger test -- --list         List Rust tests
   danger test counter.dg --list --json
   danger test counter.dg
-  danger test --module work_queue";
+  danger test --module work_queue
+  danger test --explorer local  Check self-contained .dg modules in src/";
 
 const BACKENDS: &str = "Choose a compiler with danger build --backend NAME.
 

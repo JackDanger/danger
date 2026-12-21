@@ -112,7 +112,19 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
                 .into(),
         );
     }
-    if !cargo && !rust && inv.explorer != Some(Explorer::Mir) && cmd == "test" && inv.fine {
+    if cargo
+        && inv.explorer == Some(Explorer::Prototype)
+        && (inv.lib
+            || inv.bin.is_some()
+            || !inv.selection.features.is_empty()
+            || inv.selection.no_default_features)
+    {
+        return Err("--explorer local checks standalone .dg files. Cargo targets and features need --explorer mir.".into());
+    }
+    if ((!cargo && !rust && inv.explorer.is_none()) || inv.explorer == Some(Explorer::Prototype))
+        && cmd == "test"
+        && inv.fine
+    {
         return Err(
             "local tests already run both atomicity modes. Omit --fine or use --explorer mir."
                 .into(),

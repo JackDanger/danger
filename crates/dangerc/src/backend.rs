@@ -49,9 +49,9 @@ pub enum Explorer {
 impl Explorer {
     pub fn parse(name: &str) -> Result<Explorer, String> {
         match name {
-            "prototype" => Ok(Explorer::Prototype),
+            "local" | "prototype" => Ok(Explorer::Prototype),
             "mir" => Ok(Explorer::Mir),
-            other => Err(format!("no explorer {other}: use prototype or mir")),
+            other => Err(format!("no explorer {other}: use local (prototype) or mir")),
         }
     }
 }

@@ -675,3 +675,49 @@ echo 'RESULT: PASS, 10 states'
         assert_eq!(calls.lines().filter(|s| *s == task).count(), 1, "{calls}");
     }
 }
+
+#[test]
+fn self_contained_cargo_models_can_be_checked_without_rattle_or_a_crate_build() {
+    let p = Project::new("standalone-models");
+    p.file("Cargo.toml", APP);
+    p.file(
+        "src/main.rs",
+        "compile_error!(\"must not build the crate\");",
+    );
+    p.file(
+        "src/infra/count.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    let local = |args: &[&str]| {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", "exit 98")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let plan = stdout(local(&["test", "--explorer=local", "--json", "--list"]));
+    assert!(plan.contains(r#""--explorer","local","--module","infra::count""#));
+    let json = stdout(local(&["test", "--explorer=local", "--json"]));
+    assert!(
+        json.contains("\"passed\":4,\"failed\":0") && json.contains("infra::count"),
+        "{json}"
+    );
+    let result = local(&[
+        "check",
+        "--explorer",
+        "local",
+        "--module",
+        "infra::count",
+        "--variant",
+        "racy",
+        "--json",
+    ]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains("violates nothing_lost"));
+    assert!(
+        error(local(&["test", "--explorer=local", "--features=abc"])).contains("Cargo targets")
+    );
+    assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("cache/danger-cargo").exists());
+}

@@ -70,12 +70,24 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
             ));
         }
     }
-    let mut report = Report::start(inv, "mir");
+    let local = inv.explorer == Some(Explorer::Prototype);
+    let mut report = Report::start(inv, if local { "prototype" } else { "mir" });
     for (module, path) in modules {
         if selected.as_ref().is_some_and(|name| name != &module) {
             continue;
         }
-        let source = Source::load(&path)?;
+        let mut source = Source::load(&path)?;
+        source.show_timings = inv.verbose;
+        let label = if module.is_empty() { "<root>" } else { &module };
+        if local {
+            let _lock = if inv.list {
+                None
+            } else {
+                Some(crate::home::lock(&source.crate_dir)?)
+            };
+            file_cases(inv, &source, &mut report, Some(label))?;
+            continue;
+        }
         let mut cases = cases(&source, &mut report, inv, false);
         if cases.is_empty() && source.program.expectations.is_empty() {
             cases.push(Case {
@@ -89,7 +101,6 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
         for case in &cases {
             source.validate_case(&case.variants, case.model.as_deref(), case.spec.as_deref())?;
         }
-        let label = if module.is_empty() { "<root>" } else { &module };
         if inv.list {
             for case in &cases {
                 report.plan(Some(label), case);
@@ -113,19 +124,30 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
 }
 
 pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String> {
+    let local = inv.explorer != Some(Explorer::Mir);
+    let mut report = Report::start(inv, if local { "prototype" } else { "mir" });
+    file_cases(inv, source, &mut report, None)?;
+    Ok(report.finish())
+}
+
+fn file_cases(
+    inv: &Invocation,
+    source: &Source,
+    report: &mut Report<'_>,
+    module: Option<&str>,
+) -> Result<(), String> {
+    let local = inv.explorer != Some(Explorer::Mir);
     if source.program.expectations.is_empty() {
         return Err(format!("{} has no `expect` lines. Add one per variant, such as `expect [] => pass;`, or run `danger check`.",source.display));
     }
-    let local = inv.explorer != Some(Explorer::Mir);
-    let mut report = Report::start(inv, if local { "prototype" } else { "mir" });
-    let cases = cases(source, &mut report, inv, local);
+    let cases = cases(source, report, inv, local);
     let mut weak = false;
     let mut previous: Option<&Case> = None;
     let mut binary = PathBuf::new();
     for case in &cases {
         source.validate_case(&case.variants, case.model.as_deref(), case.spec.as_deref())?;
         if inv.list {
-            report.plan(None, case);
+            report.plan(module, case);
             continue;
         }
         let started = Instant::now();
@@ -178,10 +200,10 @@ pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String
             .run()?
         };
         drop(progress);
-        report.record(None, case, output, started.elapsed());
+        report.record(module, case, output, started.elapsed());
     }
     if weak && !inv.json {
         println!("The checker explores weak memory orderings that native runs can miss.");
     }
-    Ok(report.finish())
+    Ok(())
 }
