@@ -398,12 +398,15 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
     if !invocation.variants.is_empty() {
         return Err("a Cargo build has no variants; use --features or `danger check --variant`".to_string());
     }
-    let target = invocation.target.unwrap_or(if backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
+    let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
     if backend == Backend::Rustc && target != Target::host() {
         return Err(format!("the rustc back end builds for this machine only, not {}", target.name()));
     }
-    if target == Target::Aarch64 && matches!(backend, Backend::Rattle | Backend::RattleO3) {
-        return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", backend.name()));
+    if verdict && target == Target::Aarch64 && matches!(backend, Backend::Rattle | Backend::RattleO3) {
+        return Err(format!(
+            "the {} back end does not support --verdict on aarch64 yet; pass --unproved, build for x86_64, or use --backend llvm",
+            backend.name()
+        ));
     }
     if invocation.lib && (invocation.bin.is_some() || invocation.command == "run") {
         return Err("--lib builds no program, so it takes neither --bin nor run".to_string());
