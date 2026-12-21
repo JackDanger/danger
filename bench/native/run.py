@@ -12,9 +12,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--danger", default="./danger")
 parser.add_argument("--before", help="optional older Danger executable")
 parser.add_argument("--csv", type=Path, help="write all measured times in milliseconds")
+parser.add_argument("--task", choices=("inbox", "ordinary_lock", "stream"), help="time only one workload")
 args = parser.parse_args()
 root = Path(__file__).resolve().parent
-expected = {"inbox": b"sum 25493856", "ordinary_lock": b"count 2000000"}
+expected = {"inbox": b"sum 25493856", "ordinary_lock": b"count 2000000", "stream": b"digest 9024581596163622560"}
 
 with tempfile.TemporaryDirectory() as tmp:
     programs = {}
@@ -25,7 +26,7 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([*command, binary], check=True)
         programs[name] = (binary, expected[task])
 
-    for task in expected:
+    for task in ([args.task] if args.task else expected):
         source = root / f"{task}.dg"
         subprocess.run([args.danger, "test", source], check=True)
         for label, compiler in [("before", args.before), ("danger", args.danger)]:
