@@ -1039,15 +1039,34 @@ integration build reports its errors, and none of the *Done when* tests below ha
 - **`danger test` defers an unwind file's expectations,** and `scripts/fork-model.sh` judges
   them, because the prototype cannot explore a caught panic.
 
-**Not written yet:**
+**Closed since, as written:**
+
+- **U4.** An assignment over a place that is never empty swaps the new value in with
+  `core::mem::replace`, then drops the old value. A panic in that drop then leaves the new value
+  for the caller's cleanup.
+- **U6.** `mir-llvm`'s `@rattle.root` and the interpreter catch a panic at `main`'s root, which
+  exits with status 101. Rattle's threads catch their panics, and `join` raises the payload again.
+  The dialect `Condvar` gives `Err` on a poisoned mutex.
+- **U7 and U8.** `unwind_differential.sh` runs the mixing and erase tests.
+  `differential.sh --identity-before` runs the `.ll` identity test, and `scripts/bench-quiet.sh`
+  adds an unwind release build.
+- **U9.** `#[may_panic]` procs and `panicked(P)` reach the fork's model build. The prototype reads
+  `panicked(P)` as always false.
+- **U10.**
+  - The hidden `Drop` witness is `core::panicking::unwind::InTail<T>`. `mir-llvm` turns it into the
+    concrete type's drop, an abort for a linear type, or a leak where it cannot build the witness.
+  - `retain` and `sort_by` have `#[unwinds]` twins that never leave a broken state between calls.
+    `sort_by` sorts indices with no `unsafe`, so it may trail `rustc` on large sorts: the U8 gate
+    decides.
+
+**Still missing:**
 
 | Milestone | Missing |
 |---|---|
-| U4 | The `Replace` tail and checks after the elaborator's own drops |
-| U6 | Running `main` under `attempt`, so an uncaught panic exits 132 where `rustc` exits 101. Rattle's own `join` re-raising. The dialect `Condvar`'s poisoning. `LazyLock` and `OnceLock` stay barriers. `Mutex<dyn Trait>` has no unwind form. |
-| U8 | `tests/ll_identity.sh` is not wired into CI, and no bench run has measured the gate |
-| U9 | `panicked(..)` in the fork's explorer and Danger's lowering. The explorer matches a tail's left movers by name. |
-| U10 | The hidden `Drop` witness, `#[unwinds]` on `retain` and `sort_by`, the full footprint goal in `compiler/proving`, and the helper-return goal (the `guarded-pointer` rule stands in for it) |
+| U4 | Checks after the elaborator's own drops: a panic there leaks the frame's other values |
+| U6 | `LazyLock` and `OnceLock` stay barriers. `Mutex<dyn Trait>` has no unwind form. Detached Rattle threads still abort. |
+| U9 | The explorer matches a tail's left movers by name |
+| U10 | The interpreter still leaks what `InTail` drops. Tuples, and impls with a bound other than `Drop`, leak. The full footprint goal in `compiler/proving`, and the helper-return goal (the `guarded-pointer` rule stands in for it) |
 
 ## Open questions, by risk
 
