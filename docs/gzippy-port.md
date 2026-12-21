@@ -61,6 +61,10 @@ The port built with Danger LLVM compressed Silesia at level 1 in 398 ms,
 down from 448 ms before the scheduling changes. At level 6 the median
 fell from 1,010 to 892 ms. Decoding the reference gzip took 187 ms,
 down from 264 ms. All builds produced the same bytes in each workload.
+On [five more gzip streams](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#five-more-gzip-streams),
+decode times ranged from 9.2% lower on mixed files to 3.1% higher
+on a different encoding of Silesia. [Tuning both compilers for Zen 2](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#tuning-for-the-test-cpu)
+helped LLVM compress at level 6 but slowed its reference decode.
 
 The fastest level 6 build used the new scheduler and rustc at 870 ms.
 The updated code built through Cargo and through `danger build` produced

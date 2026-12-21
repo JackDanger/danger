@@ -56,7 +56,7 @@ In [gzippy](docs/gzippy-port.md#run-the-current-port), a compressor worker can c
 
 The port built with Danger LLVM cut compression time by 11.1% at level 1 and 11.6% at level 6. The fastest level 6 build used the new scheduler and rustc, the default for `danger build --release`. Switching the port from rustc to LLVM cost 2.5% at that level.
 
-The LLVM build decoded one reference stream in 29.3% less time than the original gzippy. [Results vary by input](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#direct-cli-builds). The Linux Rattle and LLVM builds use the port’s replacement libraries and `--unproved`. The scheduler proofs cover specific decisions in the code.
+The LLVM build decoded the reference gzip in 29.3% less time than the original gzippy. A [second encoding of the same bytes](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#five-more-gzip-streams) took 3.1% longer. The Linux Rattle and LLVM builds use the port’s replacement libraries and `--unproved`. The scheduler proofs cover specific decisions in the code.
 
 Two compiler changes also sped up gzippy without changing its source.
 
