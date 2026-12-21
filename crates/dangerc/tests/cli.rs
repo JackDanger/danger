@@ -87,6 +87,18 @@ fn every_help_page_works_without_a_project_or_toolchain() {
 }
 
 #[test]
+fn welcome_finds_the_project_without_executing_tools() {
+    let p = Project::new("welcome");
+    let welcome = || stdout(p.cmd().env("PATH", "").output().unwrap());
+    assert!(welcome().contains("danger run FILE.rs"));
+    p.file("src/main.rt", "fn main() {}");
+    assert!(welcome().contains("Rattle project"));
+    p.file("Cargo.toml", APP);
+    assert!(welcome().contains("Cargo project"));
+    assert!(!p.0.join("cache").exists() && !p.0.join("target").exists());
+}
+
+#[test]
 fn doctor_explains_optional_tools_and_does_not_connect_or_echo_commands() {
     let p = Project::new("doctor");
     let out = stdout(
@@ -279,6 +291,20 @@ struct Foo { spec: bool }
     let err = error(p.run(&["check", "--module", "model"]));
     assert!(err.contains("Rattle") && err.contains("doctor"), "{err}");
     stdout(p.run(&["check", "--cargo"]));
+    stdout(p.run(&["check", "--locked", "--offline", "-j", "2"]));
+    stdout(p.run(&["check", "--all-targets", "--manifest-path=Cargo.toml"]));
+    let test = stdout(p.run(&["test", "small_test"]));
+    assert!(test.contains("small_test") && !test.contains("other_case"));
+    let list = stdout(p.run(&["test", "--", "--list"]));
+    assert!(list.contains("small_test") && list.contains("other_case"));
+    for args in [
+        ["check", "--locked", "--module=model"],
+        ["check", "--module=model", "--locked"],
+    ] {
+        assert!(error(p.run(&args)).contains("--locked"));
+    }
+    assert!(error(p.run(&["check", "--backend=rustc"])).contains("--explorer"));
+    assert!(error(p.run(&["check"])).contains("Rattle"));
     stdout(p.run(&["test", "--cargo", "--", "--list"]));
     assert!(!p.0.join("target/danger-cargo").exists());
 }
@@ -304,6 +330,10 @@ fn reject_contradictory_or_ignored_options_before_compiling() {
         (vec!["check", "input.dg", "--max-states=0"], "positive"),
         (vec!["check", "input.dg", "--max-states", "-5"], "positive"),
         (vec!["check", "input.dg", "--module=x"], "Cargo.toml"),
+        (
+            vec!["check", "input.dg", "--spec=Missing"],
+            "no `spec Missing`",
+        ),
         (vec!["build", "input.dg", "--quick"], "danger test"),
         (
             vec![

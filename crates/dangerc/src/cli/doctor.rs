@@ -152,7 +152,7 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
             );
         }
         if ok && rust {
-            println!("\nTry `danger demo` to compile and run the bundled checker.");
+            println!("\nTry `danger demo` to see a lost update and its failing schedule.");
         }
     }
     Ok(if ok {

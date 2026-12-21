@@ -130,9 +130,14 @@ fn danger_options(args: &mut Vec<OsString>, project: Option<PathBuf>) -> Result<
                 options.push(flag.into())
             }
             _ => {
+                let hint = if matches!(cmd.as_str(), "check" | "test") {
+                    format!(" For a Cargo project, omit the model options and use `danger {cmd} --cargo`.")
+                } else {
+                    String::new()
+                };
                 return Err(format!(
-                    "unsupported option `{text}` for this input. See `danger {cmd} --help`."
-                ))
+                    "unsupported option `{text}` for this input.{hint} See `danger {cmd} --help`."
+                ));
             }
         }
     }
@@ -170,6 +175,10 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
     let checking = matches!(cmd, "check" | "test");
     let mut danger = cmd == "emit";
     let mut force_cargo = false;
+    // In a mixed package the bare check/test commands discover models.
+    // Cargo-only options and Rust test filters unambiguously request Cargo.
+    // Explicit model options still select Danger, in either argument order.
+    let mut cargo_only = false;
     let mut backend = false;
     let mut explicit_manifest = None;
     let mut positional = None;
@@ -177,6 +186,16 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
     let mut iter = args[1..].iter().peekable();
     while let Some(arg) = iter.next() {
         if arg == "--" {
+            if cmd == "test"
+                && iter.peek().is_some_and(|s| {
+                    !matches!(
+                        s.to_str(),
+                        Some("--max-states" | "--no-liveness" | "--preemptions" | "--fine")
+                    )
+                })
+            {
+                cargo_only = true;
+            }
             forwarded.push(arg.clone());
             forwarded.extend(iter.cloned());
             break;
@@ -187,6 +206,9 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
             .map_or((text, None), |(k, v)| (k, Some(v)));
         match flag {
             "--backend" => {
+                if checking {
+                    return Err("--backend selects a compiler for build or run. Use --explorer mir to explore schedules.".into());
+                }
                 if backend {
                     return Err("choose only one --backend".into());
                 }
@@ -210,6 +232,10 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 break;
             }
             _ if takes_value(flag) => {
+                cargo_only |= !matches!(
+                    flag,
+                    "--manifest-path" | "--bin" | "--package" | "-p" | "--features" | "-F"
+                );
                 forwarded.push(arg.clone());
                 let value = inline.map(OsString::from).or_else(|| {
                     let value = iter.next()?;
@@ -233,7 +259,10 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 forwarded.push(manifest.into_os_string());
                 continue;
             }
-            _ => {}
+            _ => {
+                cargo_only |=
+                    !matches!(flag, "--lib" | "--verbose" | "-v" | "--no-default-features");
+            }
         }
         forwarded.push(arg.clone());
     }
@@ -255,7 +284,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 danger = true;
             } else if let Some(dir) = path.parent() {
                 if checking {
-                    danger = !super::model_modules(dir)?.is_empty();
+                    danger = !cargo_only && !super::model_modules(dir)?.is_empty();
                 } else if positional.is_some() && !super::dg_modules(dir)?.is_empty() {
                     // An explicit mixed package must not silently drop its .dg modules.
                     super::metadata::ensure_shared_roots(path)?;

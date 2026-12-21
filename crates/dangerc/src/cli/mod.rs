@@ -59,7 +59,26 @@ pub(crate) fn unknown(name: &str) -> String {
 
 pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
     let Some((command, options)) = args.split_first() else {
-        println!("{}\n\n  danger demo      See a lost update and its failing schedule\n  danger doctor    Inspect your toolchain\n  danger --help    List commands",crate::version());
+        println!("{}\n", crate::version());
+        match project()? {
+            Some(path) if path.is_dir() => {
+                println!("Rattle project  {}\n", path.display());
+                println!("  danger build     Compile src/main.rt for Linux");
+                println!("  danger check     Explore the program with Rattle");
+                println!("  danger help backends    Configure a toolchain or build host\n");
+            }
+            Some(manifest) => {
+                println!("Cargo project  {}\n", manifest.display());
+                println!("  danger build     Compile with Cargo");
+                println!("  danger check     Type-check Rust or explore a .dg model");
+                println!("  danger test      Run Rust tests or model expectations\n");
+            }
+            None => {
+                println!("  danger run FILE.rs     Compile and run a single Rust file");
+                println!("  danger build FILE.rt   Compile a Rattle program for Linux\n");
+            }
+        }
+        println!("  danger demo      See a lost update and its failing schedule\n  danger doctor    Inspect your toolchain\n  danger --help    List commands");
         return Ok(Some(ExitCode::SUCCESS));
     };
     let command = command.to_str().ok_or("expected a UTF-8 command name")?;

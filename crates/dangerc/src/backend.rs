@@ -112,8 +112,9 @@ pub fn verdict_by_default(backend: Backend, target: Target, release: bool) -> bo
 }
 
 impl Build<'_> {
+    #[cfg(test)]
     pub fn run(&self) -> Result<(), String> {
-        self.compile("2021", &[])
+        self.compile("2021", &[], false)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -141,7 +142,7 @@ impl Build<'_> {
         self.remote_build()?.execute(args)
     }
 
-    pub fn compile(&self, edition: &str, rust_options: &[&str]) -> Result<(), String> {
+    pub fn compile(&self, edition: &str, rust_options: &[&str], verbose: bool) -> Result<(), String> {
         self.validate()?;
         if let Some(dir) = self.output.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -151,7 +152,11 @@ impl Build<'_> {
             Backend::Rustc => self.rustc(edition, rust_options)?,
             _ => write_executable(self.output, &self.remote_build()?.download(false)?)?,
         }
-        eprintln!("danger: {} back end {:.2} s", self.describe(), started.elapsed().as_secs_f64());
+        if verbose {
+            eprintln!("danger: {} back end {:.2} s", self.describe(), started.elapsed().as_secs_f64());
+        } else if self.backend != Backend::Rustc {
+            eprintln!("danger: {}", self.describe());
+        }
         Ok(())
     }
 

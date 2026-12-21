@@ -268,7 +268,7 @@ impl Source {
             output: &output,
         };
         if invocation.on_host { return build.execute(&invocation.passthrough); }
-        build.run()?;
+        build.compile("2021", &[], invocation.verbose)?;
         if invocation.command == "build" {
             println!("{}", output.display());
             return Ok(ExitCode::SUCCESS);
@@ -575,7 +575,7 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
         output: &output,
     };
     if invocation.on_host { return build.execute(&invocation.passthrough); }
-    build.compile(invocation.edition.as_deref().unwrap_or("2021"), options)?;
+    build.compile(invocation.edition.as_deref().unwrap_or("2021"), options, invocation.verbose)?;
     match invocation.command.as_str() {
         "build" => {
             println!("{}", output.display());
@@ -623,6 +623,11 @@ fn drive() -> Result<ExitCode, String> {
     }
     let mut source = Source::load(&invocation.file)?;
     source.show_timings = invocation.verbose;
+    if let Some(spec) = &invocation.spec {
+        if !source.program.specs.iter().any(|sp| sp.name == *spec) {
+            return Err(format!("{}: no `spec {spec}`", source.display));
+        }
+    }
     let _lock = if invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
     let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
     if invocation.command == "test" {
@@ -633,11 +638,6 @@ fn drive() -> Result<ExitCode, String> {
         if let Some(m) = &invocation.model {
             if !source.program.models.iter().any(|mc| mc.name.as_deref() == Some(m.as_str())) {
                 return Err(format!("{}: no `model {m} {{ .. }}` block", source.display));
-            }
-        }
-        if let Some(s) = &invocation.spec {
-            if !source.program.specs.iter().any(|sp| sp.name == *s) {
-                return Err(format!("{}: no `spec {s}`", source.display));
             }
         }
         let started = Instant::now();

@@ -2,10 +2,12 @@
 setlocal
 where cargo >nul 2>&1 || goto missing
 where rustc >nul 2>&1 || goto missing
-set "CARGO_TARGET_DIR=%~dp0target"
-cargo build --quiet --locked --release --manifest-path "%~dp0Cargo.toml" -p dangerc
-if errorlevel 1 exit /b 1
-"%CARGO_TARGET_DIR%\release\danger.exe" %*
+pushd "%~dp0" || exit /b 1
+cargo build --quiet --locked --release --target-dir "%~dp0target" -p dangerc
+set "build_status=%errorlevel%"
+popd
+if not "%build_status%"=="0" exit /b %build_status%
+"%~dp0target\release\danger.exe" %*
 exit /b %errorlevel%
 
 :missing

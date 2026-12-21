@@ -105,6 +105,7 @@ Usage: danger check [PATH] [OPTIONS] [-- EXPLORER_OPTIONS...]
   Danger .dg    Explore one model locally, including its invariants
   Rattle .rt    Explore compiled MIR with a configured Rattle toolchain
   Mixed Cargo   Explore a .dg module in its parent crate with Rattle
+                Cargo-only options such as --locked select cargo check.
 
 Model options
   --cargo           Force cargo check, even in a mixed project
@@ -135,7 +136,8 @@ const TEST: &str = "Run Rust tests or check the expected results of a model.
 
 Usage: danger test [PATH] [OPTIONS] [-- TEST_OPTIONS...]
 
-Rust projects accept cargo test flags and filters. A standalone .rs file
+In mixed projects, Rust filters and Cargo-only flags select cargo test.
+Use --module to request a specific model. A standalone .rs file
 uses rustc --test. A .dg test checks every expect line. Finding a declared
 violation counts as a successful test. Use danger check for its trace.
 
@@ -146,6 +148,7 @@ Model options
   --module PATH     Select a model in a Cargo project
   --fine            Use smaller steps in MIR. Local tests run both modes.
   --max-states N    Limit each search
+  --no-liveness     Skip liveness checks for a model
   --json            Emit one JSON object with all results and counts
   -v, --verbose     Show compiler and test timings
 
