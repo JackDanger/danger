@@ -125,10 +125,8 @@ impl Manifest {
                 "target" => target = Some(value.to_string()),
                 "git_rev" => git_rev = Some(value.to_string()),
                 "rattle_sha256" => rattle_sha256 = Some(value.to_string()),
-                "mir_llvm_sha256" => {
-                    if !value.is_empty() && value != "none" {
-                        mir_llvm_sha256 = Some(value.to_string());
-                    }
+                "mir_llvm_sha256" if !value.is_empty() && value != "none" => {
+                    mir_llvm_sha256 = Some(value.to_string());
                 }
                 _ => {}
             }
