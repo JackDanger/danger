@@ -28,6 +28,14 @@ pub struct Program {
     pub expectations: Vec<Expectation>,
     /// `#![panic(unwind)]`: a panic unwinds, and only the fork's explorer judges what a caught one does.
     pub unwinds: bool,
+    /// Rely-guarantee contracts (`requires` / `guarantees`).
+    pub contracts: Vec<Contract>,
+    /// Drift-resistant model-to-Rust bindings (`binds "path::item";`).
+    pub bindings: Vec<RustBinding>,
+    /// Recovery blocks for crash-consistency analysis (`recovery { .. }`).
+    pub recoveries: Vec<RecoveryBlock>,
+    /// Explicit stratification of invariants (`local` vs `assumed`).
+    pub invariant_scopes: Vec<(String, InvariantScope)>,
 }
 
 impl Program {
@@ -110,6 +118,42 @@ pub enum SharedKind {
     Mutex { inner: Tokens },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvariantScope {
+    Local,
+    Assumed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractKind {
+    Requires,
+    Guarantees,
+}
+
+/// Top-level rely-guarantee contract (`requires NAME: EXPR;` / `guarantees NAME: EXPR;`).
+#[derive(Debug, Clone)]
+pub struct Contract {
+    pub kind: ContractKind,
+    pub name: String,
+    #[allow(dead_code)]
+    pub expr: Tokens,
+    pub line: u32,
+}
+
+/// Drift-resistant binding from a `.dg` model to a Rust item (`binds "src/file.rs::Item";`).
+#[derive(Debug, Clone)]
+pub struct RustBinding {
+    pub target: String,
+    pub line: u32,
+}
+
+/// Crash-recovery block (`recovery { .. }`) for durability analysis.
+#[derive(Debug, Clone)]
+pub struct RecoveryBlock {
+    pub body: Tokens,
+    pub line: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Shared {
     pub name: String,
@@ -119,6 +163,7 @@ pub struct Shared {
     pub level: Option<u32>,
     pub align: Option<u32>,
     pub havoc: bool,
+    pub durable: bool,
     pub line: u32,
 }
 

@@ -5,6 +5,7 @@ mod checker_cache;
 mod cli;
 mod diag;
 mod demo;
+mod formal;
 mod gen;
 mod home;
 mod helpers;
@@ -682,6 +683,9 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
 
 fn drive() -> Result<ExitCode, String> {
     let mut raw = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if raw.first().and_then(|s| s.to_str()).is_some_and(|c| matches!(c, "verify" | "formal")) {
+        return drive_verify(&raw[1..]);
+    }
     cargo::protect_program_args(&mut raw)?;
     if let Some(result) = cli::projects::route(&mut raw)? {
         return Ok(result);
@@ -717,6 +721,61 @@ fn drive() -> Result<ExitCode, String> {
         return drive_direct_source(&invocation, direct);
     }
     drive_model(&invocation, &invocation.file)
+}
+
+fn drive_verify(raw: &[std::ffi::OsString]) -> Result<ExitCode, String> {
+    let mut path: Option<PathBuf> = None;
+    let mut model = formal::MemoryModel::Rc11;
+    let mut synthesize = false;
+    let mut json = false;
+    let mut strict = false;
+    let mut iter = raw.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.to_str().ok_or("arguments to `danger verify` must be UTF-8")?;
+        match s {
+            "--arch" | "--memory-model" => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .ok_or("--arch takes x86_64, aarch64, or rc11")?;
+                model = formal::MemoryModel::parse(value)
+                    .ok_or_else(|| format!("unknown memory model `{value}` (expected x86_64, aarch64, or rc11)"))?;
+            }
+            "--synthesize-orderings" | "--synthesize" => synthesize = true,
+            "--json" => json = true,
+            "--strict" => strict = true,
+            "-h" | "--help" => {
+                println!(
+                    "Run unified formal verification on .dg models.\n\n\
+                     Usage: danger verify [PATH] [OPTIONS]\n\n\
+                     Options\n\
+                       --arch MODEL              x86_64, aarch64, or rc11 (default: rc11)\n\
+                       --synthesize-orderings    Compute weakest sound memory ordering per atomic op\n\
+                       --json                    Emit structured JSON output\n\
+                       --strict                  Exit non-zero on warnings as well as errors"
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag `{flag}` for `danger verify`"));
+            }
+            other => {
+                if path.is_some() {
+                    return Err("`danger verify` takes at most one PATH".into());
+                }
+                path = Some(PathBuf::from(other));
+            }
+        }
+    }
+    let target = path.unwrap_or_else(|| PathBuf::from("."));
+    let report = formal::analyze_path(&target, model, synthesize)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_text(synthesize));
+    }
+    let failed = report.error_count() > 0 || (strict && report.warning_count() > 0);
+    Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
 fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {

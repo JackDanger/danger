@@ -88,6 +88,40 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                     program.transitions.push(invariant);
                 }
             }
+            "local" | "assumed" if p.peek_at_is(1, "invariant") => {
+                let scope = if word == "local" { InvariantScope::Local } else { InvariantScope::Assumed };
+                p.expect_attrs_empty(&attrs, &word)?;
+                p.bump();
+                p.bump();
+                let invariant = p.named_predicate()?;
+                program.invariant_scopes.push((invariant.name.clone(), scope));
+                program.invariants.push(invariant);
+            }
+            "requires" | "guarantees" if next_is_ident => {
+                let kind = if word == "requires" { ContractKind::Requires } else { ContractKind::Guarantees };
+                p.expect_attrs_empty(&attrs, &word)?;
+                p.bump();
+                let name = p.ident()?;
+                p.expect(":")?;
+                let expr = p.until(&[";"])?;
+                p.expect(";")?;
+                program.contracts.push(Contract { kind, name, expr, line });
+            }
+            "binds" if p.tokens.get(p.at + 1).is_some_and(|t| t.kind == Kind::Literal) => {
+                p.expect_attrs_empty(&attrs, "binds")?;
+                p.bump();
+                let raw = p.tokens[p.at].text.clone();
+                p.bump();
+                p.expect(";")?;
+                let target = raw.trim_matches('"').to_owned();
+                program.bindings.push(RustBinding { target, line });
+            }
+            "recovery" if p.peek_at_is(1, "{") => {
+                p.expect_attrs_empty(&attrs, "recovery")?;
+                p.bump();
+                let body = p.braced()?;
+                program.recoveries.push(RecoveryBlock { body, line });
+            }
             "property" if next_is_ident => {
                 p.expect_attrs_empty(&attrs, "property")?;
                 p.bump();
@@ -499,11 +533,13 @@ impl Parser {
         if level.is_some() && !matches!(kind, SharedKind::Mutex { .. }) {
             return Err(Error::at(line, format!("`{name}`: only a `Mutex` has a level")));
         }
-        let mut shared = Shared { name, ty, kind, init, level, align: None, havoc: false, line };
+        let mut shared = Shared { name, ty, kind, init, level, align: None, havoc: false, durable: false, line };
         for group in attribute_groups(attrs) {
             let text = render(&group);
             if text == "# [ model ( havoc ) ]" {
                 shared.havoc = true;
+            } else if text == "# [ durable ]" {
+                shared.durable = true;
             } else if text == "# [ wake ]" {
             } else if text.starts_with("# [ align (") && group.len() == 7 {
                 let align = literal_u32(group.get(4), line, "`#[align(N)]`")?;
@@ -512,7 +548,7 @@ impl Parser {
                 }
                 shared.align = Some(align);
             } else {
-                return Err(Error::at(line, format!("a `shared` item takes `#[align(N)]`, `#[wake]` or `#[model(havoc)]`, not `{text}`")));
+                return Err(Error::at(line, format!("a `shared` item takes `#[align(N)]`, `#[durable]`, `#[wake]` or `#[model(havoc)]`, not `{text}`")));
             }
         }
         if shared.havoc && matches!(shared.kind, SharedKind::Mutex { .. }) {
