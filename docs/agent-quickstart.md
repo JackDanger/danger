@@ -1,16 +1,16 @@
 # Agent Quickstart: Using Danger with Claude Code & Codex
 
-Drop this workflow into any Rust repo to give your coding agent an exhaustive concurrency checker that catches lost updates, races, deadlocks, and liveness bugs in milliseconds.
+In a Rust checkout, run `danger` to see the available checks. A bare `danger check` type-checks Rust when no models are present. With models under `src/` it explores their default cases. Use `danger test --json` to compare declared expectations, including fault cases.
 
 ## What works out of the box (macOS, Linux, Windows)
 
-- **Local model checker (`danger check` / `danger test --json`):** Exhaustively explores every thread schedule and atomic ordering of a `.dg` model using your local `cargo`/`rustc`. Zero extra backend required.
+- **Local model checker (`danger check` / `danger test --json`):** Explores the bounded schedules of each self-contained `.dg` model using local `cargo` and `rustc`. It checks sequentially consistent schedules. It does not cover every weak-memory execution.
 - **Ordinary Cargo wrapper (`danger build` / `check` / `test`):** Delegates untouched to your installed `cargo`/`rustc` with zero runtime overhead. Plain `danger check --workspace --json` gives agents structured JSON around `cargo check` (`outcome: "type_checked"`), **not** schedule exploration.
 - **Optional Linux x86-64 Rattle backend:** Direct Rust MIR exploration (`--explorer mir`), mixed `.rs` + `mod foo;` `.dg` crates ([`examples/mixed_cargo`](../examples/mixed_cargo)), and whole-program memory-safety proofs (`--verdict`) require a Linux Rattle toolchain (see [backends.md](backends.md)).
 
 ## Copy-paste prompt for Claude Code / Codex
 
-> Run `danger demo --source` (or `danger example mpmc_queue -o models/queue.dg`) to inspect `.dg` syntax. Then write a small, self-contained `.dg` model in `models/` for the concurrent handoff in `<file.rs>`. Keep `model { ... }` bounds small (2–3 threads/items), add an `invariant` stating the safety property, and add a `variant bug;` that deliberately breaks it. Iterate with `danger test models/<name>.dg --json` until `complete == true && failed == 0`, then summarize the failing counterexample, the fix, and any modeling assumptions.
+> Run `danger demo --source` (or `danger example mpmc_queue -o src/queue.dg`) to inspect `.dg` syntax. Then write a small, self-contained `.dg` model in `src/` for the concurrent handoff in `<file.rs>`. Keep `model { ... }` bounds small (2–3 threads/items), add an `invariant` stating the safety property, and add a `variant bug;` that deliberately breaks it. Iterate with `danger test src/<name>.dg --json` until `complete == true && failed == 0`, then summarize the failing counterexample, the fix, and any modeling assumptions.
 
 ## Drop-in `CLAUDE.md` / `AGENTS.md` snippet
 
@@ -67,14 +67,14 @@ expect [racy] => violates nothing_lost;
 
 ```sh
 # Run every expect line (coarse + fine) and fail CI/agent loop unless all match with full verdicts
-danger test models/queue.dg --json > results.json && \
+danger test src/queue.dg --json > results.json && \
   jq -e '.complete and .failed == 0 and .passed > 0' results.json
 
 # Inspect a single failing trace in human-readable form
-danger check models/queue.dg --variant bug
+danger check src/queue.dg --variant bug
 
 # Or in JSON (check .outcome, .verdict, .states, .stdout)
-danger check models/queue.dg --variant bug --json
+danger check src/queue.dg --variant bug --json
 ```
 
 See [cli.md](cli.md) for the full JSON schema and exit codes.

@@ -42,7 +42,7 @@ I spent months performance tuning [gzippy](https://github.com/JackDanger/gzippy)
 The source model matters. Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. These results cover the measured programs and machine.
 ## See a lost update
 
-Danger is a superset of Rust + a superset of Rattle with keywords like `invariant`:
+Run `danger demo` to see two workers lose an increment. The [source](bench/agent/counter/counter.dg) uses Danger’s `invariant` declaration to name a rule. The author chose the name `nothing_lost`.
 
 ```
   invariant nothing_lost:
@@ -50,13 +50,18 @@ Danger is a superset of Rust + a superset of Rattle with keywords like `invarian
       || count == 2 * ROUNDS;
 ```
 
-That expression translates to "whenever both workers have finished, the counter must equal twice the number of rounds", checkable at _compile time_.
+Once both workers finish, the counter must equal twice the number of rounds. The `&&` checks whether both workers finished. The race happens when they both read the same count before either stores its increment.
 
-Check out `danger demo` to see it use that `invariant` to spot the race condition in `&&`.
+The demo runs two model checkers compiled from this file. Try `danger demo --trace` to see the exact schedule that breaks the rule. It works offline without Rust.
 
 ## Use your Rust code
 
-Run `danger` inside your project to see commands for the package it found. It doesn’t build anything. For a Cargo workspace, start with the commands you already use.
+Run `danger` in a checkout to see what it found. Then run `danger check`.
+
+- **Rust package** — Danger runs Cargo and tells you what was type-checked. Try `danger demo` to see a model without adding files to the package.
+- **Package with concurrency models** — Danger discovers the models under `src/` and checks each default case. A standard install runs self-contained models locally. Use `danger test` for all expected results, including deliberately broken variants, or `danger check --cargo` for Rust alone.
+
+For a Cargo workspace you can use the commands you already know.
 
 ```sh
 danger build --release
@@ -102,7 +107,7 @@ If your program imports another local Rattle crate, try `danger build --rattle-d
 
 For supported Rust code, try `danger build --backend rattle` or `danger check --explorer mir --bin server`. From a Mac, you can build and run on a [configured Linux host](docs/backends.md) with `danger run --on-host`.
 
-The standard installer includes the local checker. Rattle supports a subset of Rust and needs its own toolchain. The [Danger fork](docs/rattle-fork.md) adds in-crate checking and native builds of [mixed Rust and Danger packages](examples/mixed_cargo). For self-contained `.dg` models in a Cargo package, `danger test --explorer local` checks each module in isolation with your local Rust tools.
+The standard installer includes the local checker. Rattle supports a subset of Rust and needs its own toolchain. The [Danger fork](docs/rattle-fork.md) adds in-crate checking and native builds of [mixed Rust and Danger packages](examples/mixed_cargo). With a configured Rattle toolchain, Danger checks Cargo models in their parent crate. You can still choose `--explorer local` for self-contained modules.
 
 
 ## Where to go next

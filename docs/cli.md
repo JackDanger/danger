@@ -11,7 +11,7 @@ Run `danger` to see commands for the nearest project. Use `danger help build` fo
 | Standalone `.dg` | Generate native Rust and compile it | Local model checker | Compare expectations in coarse and fine modes |
 | Rattle program or a directory with `src/main.rt` | Rattle on Linux | Rattle MIR explorer | Use `danger check` |
 | Rattle library (`lib.rt` or `--lib`) | Compile without linking. Only programs can run. | Type-check the library | Use a program to explore schedules |
-| Cargo package containing model declarations in `src/*.dg` or subdirectories | Select a [fork backend](backends.md) to compile mixed sources | MIR in the parent crate | MIR expectations and specifications |
+| Cargo package containing model declarations in `src/*.dg` or subdirectories | Select a [fork backend](backends.md) to compile mixed sources | Check all default models | Compare all model expectations and specifications |
 
 With no path, Danger looks for the nearest `Cargo.toml`, `src/main.rt` or `src/lib.rt`, starting at your working directory. Cargo takes precedence in a directory with both. You can always pass a source file, directory or manifest. A `.dg` extension alone doesn't make a Rust-compatible Cargo source a model.
 
@@ -35,7 +35,7 @@ Use `danger cargo COMMAND` for an exact Cargo invocation, including project-spec
 
 ### Rust projects
 
-Ordinary Cargo commands keep the original flags, environment, output, diagnostics and exit status. In `danger run serve --help` both `serve` and `--help` go to your program. Use `--` when the first argument is a flag, source filename or project path, for example `danger run -- input.rs`. Tests use `--` to separate harness options.
+Cargo commands keep your flags, environment, diagnostics and exit status. A bare `danger check` also explains the scope on standard error. Use `--cargo` or the usual Cargo flags for unmodified Cargo output. In `danger run serve --help` both `serve` and `--help` go to your program. Use `--` when the first argument is a flag, source filename or project path, for example `danger run -- input.rs`. Tests use `--` to separate harness options.
 
 ```sh
 danger build --release --locked --workspace
@@ -78,15 +78,25 @@ danger check counter.dg --variant racy
 
 ### Model modules in a Rust package
 
+Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.
+
+With a standard installation, `danger check` checks the default case of each discovered model under `src/` locally, using Rust. Each file runs in isolation. `danger test` compares every declared case with its expected outcome. An intentionally broken default fails `check` even if `test` expects that failure. To run Cargo alone, use `danger check --cargo` or `danger test --cargo`.
+
+From [gzippy’s Danger branch](https://github.com/JackDanger/gzippy/tree/danger), try the following commands.
+
 ```sh
+danger check
 danger test --list
-danger test --explorer local
-danger check --explorer local --module infra::queue
+danger test
+danger check --module priority_dispatch
+danger check --variant reverse_priority
 ```
 
-Use *local* for self-contained modules. Danger checks each file on its own, without compiling its parent crate. The CLI also accepts `prototype` for this explorer.
+The last command deliberately fails and prints a counterexample. `--module` accepts a full module path, source path or unique short name. A unique `--variant`, `--model` or `--spec` also selects the module. If the selection is ambiguous, use `--module` to choose.
 
-The default for mixed packages is *mir*. It checks the module in its crate with the [Danger fork](rattle-fork.md). Use it for cross-module calls, Cargo dependencies, or Danger operations inside ordinary Rust functions. Try the [mixed example](../examples/mixed_cargo) from a Danger checkout.
+When you configure a Rattle toolchain or build host, Danger uses its MIR explorer by default. This checks modules in the parent crate and can send sources to that host. It requires the [Danger fork](rattle-fork.md). Use it for cross-module calls, Cargo dependencies and Danger operations inside ordinary Rust functions. Specify `--explorer local` for isolated models or `--explorer mir` to require the in-crate check. Danger never retries a failed MIR run with a weaker local check.
+
+You can preview the [mixed example](../examples/mixed_cargo) without setting up a host. The other commands require the fork.
 
 ```sh
 danger test examples/mixed_cargo --list
@@ -116,7 +126,8 @@ danger test counter.dg --json > results.json &&
 |---|---|
 | `test --list --json` | `planned`, `skipped`, `deferred` and `cases[]`. No checks run. |
 | `test --json` | `passed`, `failed`, `skipped`, `deferred`, `complete` and `results[]`. Each result includes `expected`, `matched`, `outcome`, `verdict`, `states`, `elapsed_ms` and `replay`. |
-| Model `check --json` | `outcome`, `verdict`, `states`, `exit_code`, `stdout` and `stderr`. Setup failures have an `error` field. |
+| Several models, `check --json` | `kind: "model_checks"`, `explorer`, `passed`, `failed`, `complete` and `results[]`. Each result has a module, mode, state count and replay arguments. Only a clean sweep reports an aggregate `pass`. Inspect each result for failures, incomplete searches or errors. |
+| One model, `check --json` | `outcome`, `verdict`, `states`, `exit_code`, `stdout` and `stderr`. Setup failures have an `error` field. |
 | Cargo `check --json` | `kind: "type_check"`, `compiler: "cargo"` and `input` naming the manifest. `library` is true for `--lib` and null otherwise because Cargo can select many targets. Both `verdict` and `states` are null. |
 | Standalone type check, e.g. `danger check lib.rs --json` or `danger check math --lib --json` | `kind: "type_check"`, `compiler`, `library`, `outcome`, `exit_code`, `stdout` and `stderr`. Success is `type_checked`. Both `verdict` and `states` are null. |
 | `doctor --json` | The CLI version, `ok` and `checks[]`. Use `--backend NAME` to require a particular compiler. |
