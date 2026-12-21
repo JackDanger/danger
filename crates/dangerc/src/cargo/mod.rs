@@ -6,6 +6,8 @@ pub mod cfg;
 mod host;
 mod json;
 mod metadata;
+mod native;
+pub use native::host_build;
 mod rewrite;
 mod scripts;
 mod tokens;
@@ -660,9 +662,17 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
     eprintln!("danger: cargo vendor and metadata {:.1} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len());
     if request.backend == Backend::Rustc {
-        if has_dg {
+        // Cargo passes explicit target paths straight to rustc. A package can
+        // opt into shared syntax with .dg roots and #[path] for its children.
+        // Keep guarding .rs roots against silently ignoring Danger modules.
+        let selected_bins = root_pkg.bins.iter().filter(|bin| {
+            !request.lib && request.bin.as_ref().is_none_or(|name| name == &bin.name)
+        });
+        let shared_roots = root_pkg.lib.iter().chain(selected_bins)
+            .all(|target| target.root.extension().is_some_and(|ext| ext == "dg"));
+        if has_dg && !shared_roots {
             return Err(
-                "this Cargo package contains Danger (.dg) modules, which rustc does not read directly; \
+                "this Cargo package mixes Rust roots with Danger (.dg) modules; \
                  build it with --backend llvm, --backend rattle-o3, or --backend rattle"
                     .to_string(),
             );

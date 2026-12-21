@@ -80,6 +80,9 @@ const USAGE: &str = "usage:
       `.rt` programs, `--backend` defaults to `rattle` (`rattle-o3` with `--release`, `llvm` with
       `--target aarch64`); `--verdict` proves the crate against the pinned proof kit and its own
       `proofs/*.antt` files before linking.
+  danger build [Cargo build options]
+      Run cargo build in the current workspace with the same flags, diagnostics and output paths.
+      Use a positional file or directory for Danger-specific options such as --backend.
   danger build <Cargo.toml or folder> [--bin NAME | --lib] [--backend NAME] [--target NAME]
                [--release] [--verdict [--trust-deps] | --unproved] [--target-cpu NAME]
                [--features LIST] [--no-default-features] [--output PATH]
@@ -736,6 +739,9 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
 }
 
 fn drive() -> Result<ExitCode, String> {
+    if let Some(result) = cargo::host_build(&std::env::args_os().skip(1).collect::<Vec<_>>())? {
+        return Ok(result);
+    }
     let mut args = std::env::args().skip(1).peekable();
     match args.peek().map(String::as_str) {
         None => {

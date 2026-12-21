@@ -1,6 +1,8 @@
 # Danger
 
-`danger` is a drop-in replacement for `rustc`, built on [Rattle](https://github.com/anthropics/rattle), that adds formal modeling for safety and speed.
+`danger build` is a drop-in replacement for `cargo build`. It uses your installed Cargo and rustc for ordinary Rust projects. Danger also adds formal modeling and compiler backends built on [Rattle](https://github.com/anthropics/rattle).
+
+Run `danger build --release --locked` from your workspace. Cargo reads the same manifests and configuration and writes to the usual target directory. To try the Rattle compiler explicitly, run `danger build . --backend rattle`. That path has separate toolchain requirements and supports a subset of Rust.
 
 * Compiler guarantees eliminate wasted instructions
 * Dev uses Rattle's instant build on x86
