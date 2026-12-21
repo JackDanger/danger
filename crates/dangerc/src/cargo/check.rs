@@ -49,13 +49,17 @@ pub(crate) fn check(
         selected.module = Some(models::label(name).into());
         selected.explorer = Some(explorer);
         if local {
+            let source = crate::Source::load(path)?;
+            if let Some(reason) = models::reason(&source.program) {
+                return Err(models::need_mir(name, &reason));
+            }
             if !request.json {
                 eprintln!(
                     "Checking {} locally as a standalone model, without Cargo dependencies.",
                     models::label(name)
                 );
             }
-            return crate::drive_model(&selected, path);
+            return crate::drive_loaded_model(&selected, path, source);
         }
         if !request.variants.is_empty() || request.model.is_some() || request.spec.is_some() {
             crate::Source::load(path)?.validate_case(
@@ -72,6 +76,11 @@ pub(crate) fn check(
         return Ok(crate::cli::report::check(&selected, "mir", output));
     }
 
+    if !local {
+        // Without a toolchain there is no value in repeating this setup
+        // error once for every module in the package.
+        backend::BuildHost::choose()?;
+    }
     let engine = if local { "local" } else { "mir" };
     let report = crate::cli::report::Report::start(request, engine);
     Ok(report.defaults(&modules, |name, path| {

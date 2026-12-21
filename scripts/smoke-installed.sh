@@ -103,3 +103,17 @@ grep -F 'danger check' welcome >/dev/null
 "$cli" run --quiet -- 'hello world' | grep -F 'arg=hello world'
 "$cli" run --quiet first --help | grep -F 'arg=first'
 "$cli" test two_plus_two -- --exact | grep -F '1 passed'
+
+# A fresh package should explain the coverage of its Rust-only check.
+# Adding standalone models should work without Rattle on every platform.
+"$cli" check 2>rust-check
+grep -F 'No thread schedules were checked' rust-check >/dev/null
+"$cli" example counter -o src/first.dg
+"$cli" example counter -o src/second.dg
+"$cli" > models
+grep -F '2 concurrency models' models >/dev/null
+"$cli" check --json > checks.json
+grep -F '"kind":"model_checks"' checks.json >/dev/null
+grep -F '"passed":2,"failed":0,"complete":true' checks.json >/dev/null
+"$cli" test --list --json > cases.json
+grep -F '"explorer":"local","planned":8' cases.json >/dev/null

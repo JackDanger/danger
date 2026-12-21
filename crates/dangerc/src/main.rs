@@ -691,7 +691,10 @@ fn drive() -> Result<ExitCode, String> {
 }
 
 fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {
-    let mut source = Source::load(file)?;
+    drive_loaded_model(invocation, file, Source::load(file)?)
+}
+
+fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source) -> Result<ExitCode, String> {
     source.show_timings = invocation.verbose;
     source.validate_case(&invocation.variants, invocation.model.as_deref(), invocation.spec.as_deref())?;
     let _lock = if invocation.list || invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };

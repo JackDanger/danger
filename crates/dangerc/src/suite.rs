@@ -63,7 +63,14 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
         return Err(format!("{} has no .dg models under src/. Use {action} or `danger check --explorer mir` to explore a binary.", manifest.display()));
     }
     let modules = cargo::models::select(inv, modules)?;
-    let local = cargo::models::explorer(inv) == Explorer::Prototype;
+    // A preview of a MIR-only project remains useful before setup. No
+    // connection is made and the replay commands explicitly select MIR.
+    let mir_plan = inv.list
+        && inv.explorer.is_none()
+        && modules.iter().any(|(_, path)| {
+            Source::load(path).is_ok_and(|s| cargo::models::reason(&s.program).is_some())
+        });
+    let local = !mir_plan && cargo::models::explorer(inv) == Explorer::Prototype;
     if local && inv.fine {
         return Err(
             "local tests already run both atomicity modes. Omit --fine or use --explorer mir."

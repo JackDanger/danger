@@ -184,6 +184,7 @@ impl CargoGuide {
         }
         println!();
         if blocked > 0 {
+            hint("danger test --list", "Preview cases before toolchain setup");
             hint("danger help backends", "Set up the Danger fork of Rattle");
             hint(
                 "danger doctor --backend rattle --probe",
@@ -196,7 +197,14 @@ impl CargoGuide {
             } else {
                 "Explore all models with Rattle"
             };
-            hint("danger check", action);
+            if blocked == 0 {
+                hint("danger check", action);
+            } else {
+                hint(
+                    "danger check",
+                    "Run available models and report blocked ones",
+                );
+            }
             if ready && blocked == 0 {
                 hint(
                     "danger test",

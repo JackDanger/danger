@@ -2057,3 +2057,38 @@ fn all_models_check_keeps_failures_failures_even_if_expected_and_continues() {
     );
     assert_eq!(report.lines().count(), 1);
 }
+
+#[test]
+fn users_can_preview_a_mir_only_model_before_setting_up_the_host() {
+    let p = Project::new("preflight-mir");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file(
+        "src/work_queue.dg",
+        include_str!("../../../examples/mixed_cargo/src/work_queue.dg"),
+    );
+    let show = stdout(p.cmd().env("PATH", "").output().unwrap());
+    assert!(
+        show.contains("needs Rattle") && show.contains("danger test --list"),
+        "{show}"
+    );
+    let plan = stdout(
+        p.cmd()
+            .env("PATH", "")
+            .args(["test", "--list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        plan.contains(r#""explorer":"mir""#) && plan.contains(r#""planned":3"#),
+        "{plan}"
+    );
+    let failure = error(p.run(&["check"]));
+    assert!(
+        failure.contains("submit")
+            && failure.contains("danger doctor")
+            && !failure.contains("Checking work_queue locally"),
+        "{failure}"
+    );
+    assert!(!p.0.join("target").exists() && !p.0.join("cache").exists());
+}
