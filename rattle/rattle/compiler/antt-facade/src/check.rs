@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Runs antt on a project.
 
@@ -463,6 +464,15 @@ fn options(
         _ => |_, _| false,
     };
 
+    let mut base = CheckOptions::on(stack);
+    if let Ok(steps) = std::env::var("ANTT_STEP_LIMIT") {
+        if let Ok(steps) = steps.parse::<u64>() {
+            if steps > 0 {
+                base.limits = base.limits.with_max_steps(steps);
+            }
+        }
+    }
+
     let stand_ins = project.stand_in_tables.iter();
     let stand_ins = stand_ins.map(|it| passes::Table::Bytes(it.as_slice().into()));
     CheckOptions {
@@ -477,7 +487,7 @@ fn options(
         }))),
         keeps_records,
         session_wanted: !project.computed.is_empty(),
-        ..CheckOptions::on(stack)
+        ..base
     }
 }
 

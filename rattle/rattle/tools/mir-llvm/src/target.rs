@@ -65,7 +65,7 @@ const AARCH64_RUNTIME_SYSTEM_CALLS: &[&str] = &[
     "futimesat", "pipe", "eventfd", "epoll_create", "inotify_init", "epoll_wait", "time", "getpgrp",
     "poll", "select", "openat", "openat2", "pipe2", "mq_open", "fcntl_getfl", "semctl_stat", "epoll_pwait",
     "epoll_pwait2", "epoll_ctl_add", "epoll_ctl_mod",
-    "fork",
+    "fork", "openat_raw",
 ];
 
 #[cfg(test)]
@@ -120,6 +120,12 @@ const AARCH64_SAME_ABI_SYSTEM_CALLS: &[&str] = &[
     "timerfd_gettime", "timerfd_settime", "times", "truncate", "umask", "uname", "unlinkat",
     "utimensat", "write", "writev",
     "execve", "kill", "rt_sigaction", "rt_sigprocmask", "wait4",
+    "mmap_raw", "munmap", "mprotect", "mremap", "mlock", "munlock",
+    "mbind", "set_mempolicy", "get_mempolicy",
+    "shmget", "shmat", "shmdt", "shmctl",
+    "process_vm_readv", "process_vm_writev", "memfd_create_raw",
+    "ioctl_raw", "sendmsg_raw", "recvmsg_raw",
+    "set_flush_to_zero",
 ];
 
 #[cfg(test)]

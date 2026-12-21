@@ -26,7 +26,39 @@ enum {
 };
 #endif
 
+enum { SYS_RATTLE_SET_FTZ = 0x7fff0001 };
+
+u64 rattle_set_flush_to_zero(u64 enable) {
+#if defined(__x86_64__)
+    u32 old_mxcsr = 0;
+    __asm__ volatile("stmxcsr %0" : "=m"(old_mxcsr));
+    u32 new_mxcsr = enable ? (old_mxcsr | 0x8040u) : (old_mxcsr & ~0x8040u);
+    __asm__ volatile("ldmxcsr %0" : : "m"(new_mxcsr));
+    return (u64)old_mxcsr;
+#elif defined(__aarch64__)
+    u64 old_fpcr = 0;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(old_fpcr));
+    u64 new_fpcr = enable ? (old_fpcr | (1ul << 24)) : (old_fpcr & ~(1ul << 24));
+    __asm__ volatile("msr fpcr, %0" : : "r"(new_fpcr));
+    return old_fpcr;
+#else
+    (void)enable;
+    return 0;
+#endif
+}
+
+u32 rattle_enable_flush_to_zero(void) {
+    return (u32)rattle_set_flush_to_zero(1);
+}
+
+u32 rattle_disable_flush_to_zero(void) {
+    return (u32)rattle_set_flush_to_zero(0);
+}
+
 i64 rattle_system_call(i64 number, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+    if (__builtin_expect(number == SYS_RATTLE_SET_FTZ, 0)) {
+        return (i64)rattle_set_flush_to_zero((u64)a);
+    }
 #if defined(__x86_64__)
     i64 result;
     register i64 r10 __asm__("r10") = d;
@@ -205,6 +237,10 @@ i64 rattle_aarch64_open(i64 path, i64 flags, i64 mode, i64 d, i64 e, i64 f) {
 
 i64 rattle_aarch64_openat(i64 directory, i64 path, i64 flags, i64 mode, i64 e, i64 f) {
     return call6(SYS_openat, as_int(directory), path, (i64)open_flags_from_x86((u32)flags), mode, 0, 0);
+}
+
+i64 rattle_aarch64_openat_raw(i64 directory, i64 path, i64 flags, i64 mode, i64 e, i64 f) {
+    return rattle_aarch64_openat(directory, path, flags, mode, e, f);
 }
 
 i64 rattle_aarch64_openat2(i64 directory, i64 path, i64 how, i64 size, i64 e, i64 f) {

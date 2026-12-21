@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Jack Danger for Danger, 2026
 
 # Takes ANTT JOBS FOLDER OUT AXIOM,.. FOLDER=PROJECT.. -- CHECKED.., and checks the library that is placed at FOLDER.
 # Each CHECKED is the OUT of a library below it, which antt takes on trust.
@@ -45,7 +46,11 @@ for checked; do
 done
 
 antt=$PWD/$antt
-if ! said=$(cd "$work/tree" && ANTT_CACHE_DIR=$work/cache "$antt" check -j "$jobs" "$folder/src" 2>&1); then
+step_limit_args=()
+if [ -n "${ANTT_STEP_LIMIT:-}" ]; then
+  step_limit_args=(--step-limit "$ANTT_STEP_LIMIT")
+fi
+if ! said=$(cd "$work/tree" && ANTT_CACHE_DIR=$work/cache "$antt" check "${step_limit_args[@]}" -j "$jobs" "$folder/src" 2>&1); then
   grep -v ' 0 rejected, 0 with holes$' <<<"$said" >&2
   exit 1
 fi

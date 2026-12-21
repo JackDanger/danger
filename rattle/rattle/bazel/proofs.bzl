@@ -11,7 +11,7 @@ changes which thread locals a function needs.
 """
 
 load(":checked.bzl", "CHECKED_ATTRIBUTES", "actions_for")
-load(":limits.bzl", "has_debug_assertions", "limit_words", "panic_words")
+load(":limits.bzl", "has_debug_assertions", "limit_words", "panic_words", "proof_step_limit_value")
 load(":logic.bzl", "LogicInfo", unchecked_logic = "logic")
 load(":malloc.bzl", "MALLOC_TUNING")
 
@@ -135,11 +135,14 @@ def _prover_action(ctx, step, logic, output, threads, arguments, inputs, other_o
     for name, root in logic.roots.items():
         common.add("--logic", "%s=%s" % (name, root.dirname))
 
+    step_limit = proof_step_limit_value(ctx, getattr(ctx.attr, "proof_step_limit", ""))
+    env = MALLOC_TUNING | ({"ANTT_STEP_LIMIT": step_limit} if step_limit else {})
+
     return dict(
         arguments = [common] + arguments,
         inputs = depset(inputs + [logic.hashes], transitive = [logic.sources]),
         outputs = [output] + other_outputs,
-        env = MALLOC_TUNING,
+        env = env,
         execution_requirements = reserved,
         mnemonic = "Rattle" + step.title().replace("-", ""),
         progress_message = "Checking the %s of %%{label}" % step,
@@ -299,6 +302,7 @@ PROOF_ATTRIBUTES = CHECKED_ATTRIBUTES | {
     "proofs": attr.label_list(doc = "The files of its proofs/.", allow_files = [".antt"]),
     "proved": attr.bool(doc = "Whether building it checks its proofs.", default = True),
     "processor": attr.string(values = ["", "x86-64-v3", "x86-64-v4+vbmi2+vnni+vpopcntdq"], doc = "With `x86-64-v4+vbmi2+vnni+vpopcntdq`, its `asm fn`s for that processor run their code. A program and the crates below it that have such functions have to agree, and a verdict with such code holds only there. An unproved build ignores this."),
+    "proof_step_limit": attr.string(doc = "Per-declaration AnTT step limit override (sets ANTT_STEP_LIMIT; empty uses --//bazel:proof_step_limit or AnTT's 50,000,000 default)."),
     "sliced": attr.bool(doc = "Whether each verdict takes only the items that the program's unsliced crates reach, and links and type checks those again. That is faster for a large library of which programs use little."),
     "specs": attr.label_list(doc = "The files of its specs/ and lemmas/.", allow_files = [".antt"]),
     "unproved": attr.string_list(doc = "Modules, like `io-error`, that its theorem leaves out, but for what the others use. A program that needs the rest gets no verdict."),
@@ -329,6 +333,7 @@ checked_logic = rule(
         "base": attr.label(doc = "The checked_logic of a logic that this one adds to.", providers = [LogicInfo]),
         "logic": attr.label(providers = [LogicInfo]),
         "_rattle": attr.label(default = "//bazel:rattle", executable = True, cfg = "target"),
+        "_proof_step_limit": attr.label(default = "//bazel:proof_step_limit"),
     },
 )
 

@@ -1,7 +1,10 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Jack Danger for Danger, 2026
 
 """Libraries that are written in antt alone."""
+
+load(":limits.bzl", "proof_step_limit_value")
 
 AnttLibraryInfo = provider(
     doc = "An antt library.",
@@ -27,12 +30,15 @@ def _library_impl(ctx):
     arguments.add_all(layout)
     arguments.add("--")
     arguments.add_all(below, expand_directories = False)
+    step_limit = proof_step_limit_value(ctx, ctx.attr.step_limit)
+    env = {"ANTT_STEP_LIMIT": step_limit} if step_limit else {}
     ctx.actions.run(
         executable = ctx.executable._check,
         arguments = [arguments],
         inputs = depset(transitive = [sources, below]),
         tools = [ctx.executable._antt, ctx.file._lay_out],
         outputs = [checked],
+        env = env,
         execution_requirements = {"cpu:%d" % ctx.attr.jobs: ""},
         use_default_shell_env = True,
         mnemonic = "AnttCheck",
@@ -51,10 +57,12 @@ _library = rule(
         "jobs": attr.int(default = 1),
         "project": attr.label(allow_single_file = [".json"], mandatory = True),
         "srcs": attr.label_list(allow_files = [".antt"], mandatory = True),
+        "step_limit": attr.string(default = ""),
         # With cfg = "exec", Bazel would build antt's crates a second time.
         "_antt": attr.label(default = "@antt_src//:antt", executable = True, cfg = "target"),
         "_check": attr.label(default = "//bazel:check_antt.sh", allow_single_file = True, executable = True, cfg = "exec"),
         "_lay_out": attr.label(default = "//bazel:lay_out.sh", allow_single_file = True),
+        "_proof_step_limit": attr.label(default = "//bazel:proof_step_limit"),
     },
 )
 
@@ -85,7 +93,7 @@ def antt_own_library(name, folder, deps = [], tags = []):
 
 _ALWAYS = [Label("//antt:" + it) for it in ["collections", "native", "seplogic", "std", "text"]]
 
-def antt_library(name, deps = [], axioms = [], jobs = 1, folder = None, project = "antt-project.json", tags = [], visibility = ["//visibility:public"]):
+def antt_library(name, deps = [], axioms = [], jobs = 1, folder = None, project = "antt-project.json", step_limit = "", tags = [], visibility = ["//visibility:public"]):
     """The package's project file and src/. Building it checks every module, and NAME_test passes if that does.
 
     Args:
@@ -105,6 +113,7 @@ def antt_library(name, deps = [], axioms = [], jobs = 1, folder = None, project 
         folder = folder or native.package_name(),
         jobs = jobs,
         project = project,
+        step_limit = step_limit,
         tags = tags,
         visibility = visibility,
         deps = _ALWAYS + deps,
