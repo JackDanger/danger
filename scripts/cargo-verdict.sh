@@ -27,8 +27,38 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
+abs_path() {
+  local p=$1
+  if [ -e "$p" ]; then
+    realpath "$p"
+  else
+    local parent
+    parent=$(dirname -- "$p")
+    mkdir -p "$parent"
+    printf '%s/%s\n' "$(cd "$parent" && pwd -P)" "$(basename -- "$p")"
+  fi
+}
+hash256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+deps_of() {
+  case "$1" in
+    core) echo "" ;;
+    os) echo "core" ;;
+    access) echo "core os" ;;
+    heap) echo "core access os" ;;
+    global) echo "core" ;;
+    alloc) echo "core global" ;;
+    std) echo "core access alloc global heap os" ;;
+    *) echo "unknown library crate $1" >&2; return 1 ;;
+  esac
+}
 # The proof compiler runs from the kit. Resolve inputs before changing cwd.
-dir=$(realpath "${positional[0]}") output=$(realpath "${positional[1]}")
+dir=$(realpath "${positional[0]}") output=$(abs_path "${positional[1]}")
 case $backend in
   rattle|rattle-o3|llvm) ;;
   *) echo "$usage" >&2; exit 2 ;;
@@ -195,10 +225,12 @@ done
 # Rattle's standalone library pipeline and check the theorems explicitly.
 if [ -n "$check" ] || [ "${#trusted_boundary[@]}" -gt 0 ]; then
   all_contracts=("${base_contracts[@]}")
-  declare -A check_types=()
-  for name in "${proved_crates[@]}"; do check_types[$name]=1; done
   for name in "${names[@]}"; do
-    if [[ -n ${check_types[$name]:-} ]]; then
+    is_proved=
+    for p in ${proved_crates[@]+"${proved_crates[@]}"}; do
+      if [[ $p == "$name" ]]; then is_proved=1; break; fi
+    done
+    if [[ -n $is_proved ]]; then
       in_kit typing --crate-name "$name" --output "$out/$name.typed" --threads 8 \
         --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
         "${all_contracts[@]}" "$out/$name.theorem" || {
@@ -251,7 +283,7 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
     exit 0
   fi
 
-  sha256=$(sha256sum "$out/verdict" | cut -d' ' -f1)
+  sha256=$(hash256 "$out/verdict")
   mir_llvm=$(resolve_mir_llvm)
   clang=$(resolve_clang)
   command -v "$clang" > /dev/null || { echo "an --llvm build needs $clang on PATH" >&2; exit 1; }
@@ -288,7 +320,6 @@ echo "  Linking without a whole-program verdict because the listed dependencies 
 
 # The kit includes matching sources and theorem inputs. It doesn't carry
 # the .rts files and unverified objects that a prebuilt Rattle link needs.
-declare -A below_lib=([core]="" [os]="core" [access]="core os" [heap]="core access os" [global]="core" [alloc]="core global" [std]="core access alloc global heap os")
 for crate in "${crates[@]}"; do
   [[ -s $kit/src/library/$crate/src/lib.rt ]] || {
     echo "cargo-verdict: --trust-deps needs the $crate sources in $kit/src/library. Update the proof kit on the build host." >&2
@@ -299,7 +330,8 @@ case $backend in
   rattle|rattle-o3)
     named=() inputs=() optimize=()
     for crate in "${crates[@]}"; do
-      deps=${below_lib[$crate]// /,}
+      deps=$(deps_of "$crate")
+      deps=${deps// /,}
       named+=("$crate=library/$crate/src/lib.rt${deps:+,$deps}")
       [[ -z $release ]] || optimize+=(--no-debug-assertions "$crate")
     done
@@ -309,7 +341,7 @@ case $backend in
       inputs+=("${names[$i]}=${roots[$i]},$deps")
     done
     [ "$backend" = rattle-o3 ] && optimize+=(-O3)
-    in_kit build --unproved "${optimize[@]}" "${options[@]}" --crate-name "$program" --output "$output" \
+    in_kit build --unproved ${optimize[@]+"${optimize[@]}"} ${options[@]+"${options[@]}"} --crate-name "$program" --output "$output" \
       --library-crates "$crate_list" "${named[@]}" "${inputs[@]}"
     exit 0 ;;
   llvm)
@@ -318,7 +350,7 @@ case $backend in
     command -v "$clang" > /dev/null || { echo "the llvm back end needs $clang on PATH" >&2; exit 1; }
     build_mode=debug
     [ -n "$release" ] && build_mode=release
-    kit_mir=$(realpath -m "${MIR_CACHE:-$fork_root/mir}/kit-$(basename "$kit")/$build_mode")
+    kit_mir=$(abs_path "${MIR_CACHE:-$fork_root/mir}/kit-$(basename "$kit")/$build_mode")
     if [ ! -s "$kit_mir/std.rtm" ]; then
       # A concurrent link must see either the complete kit or a cache miss.
       mkdir -p "$(dirname "$kit_mir")"
@@ -327,15 +359,28 @@ case $backend in
         trap 'if [[ -d $temporary ]]; then find "$temporary" -depth -delete; fi' EXIT
         for c in "${crates[@]}"; do
           lib_ifaces=()
-          for b in ${below_lib[$c]}; do
+          for b in $(deps_of "$c"); do
             lib_ifaces+=(--interface "$kit/library/$b/$b.rti" --codegen-interface "$kit/library/$b/$b.rtc")
           done
           lib_flags=()
           [ -z "$release" ] || lib_flags=(--no-debug-assertions "$c")
-          in_kit mir --library-crates "$crate_list" --crate-name "$c" "${lib_flags[@]}" "${lib_ifaces[@]}" \
+          in_kit mir --library-crates "$crate_list" --crate-name "$c" ${lib_flags[@]+"${lib_flags[@]}"} ${lib_ifaces[@]+"${lib_ifaces[@]}"} \
             --output "$temporary/$c.rtm" "$kit/src/library/$c/src/lib.rt"
         done
-        mv -T -- "$temporary" "$kit_mir" 2>/dev/null || [[ -s $kit_mir/std.rtm ]]
+        if mv -T -- "$temporary" "$kit_mir" 2>/dev/null; then
+          :
+        else
+          lock="$kit_mir.lock"
+          while ! mkdir "$lock" 2>/dev/null; do
+            [[ -s $kit_mir/std.rtm ]] && break
+            sleep 0.05
+          done
+          if [[ ! -d $kit_mir ]]; then
+            mv -- "$temporary" "$kit_mir" 2>/dev/null || true
+          fi
+          rmdir "$lock" 2>/dev/null || true
+        fi
+        [[ -s $kit_mir/std.rtm ]]
       )
     fi
     library_mir=()
