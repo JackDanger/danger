@@ -23,10 +23,11 @@ fn executable(file: &Path) -> bool {
 }
 
 const GITHUB_RELEASES_BASE: &str = "https://github.com/JackDanger/danger/releases/download";
+const GITHUB_RELEASES_LATEST: &str = "https://github.com/JackDanger/danger/releases/latest";
 const MANIFEST_FORMAT: &str = "danger-rattle-toolchain-v1";
 const DEFAULT_VERSION: &str = match option_env!("DANGER_RELEASE_VERSION") {
     Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
+    None => "latest",
 };
 
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -227,6 +228,51 @@ pub(crate) fn parse_sha256_file(text: &str, filename: Option<&str>) -> Result<St
     Ok(entries[0].0.clone())
 }
 
+pub(crate) fn parse_latest_tag_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let tag = trimmed
+        .rsplit_once("/tag/")
+        .map(|(_, tag)| tag)
+        .ok_or_else(|| format!("could not determine latest release version from `{trimmed}`"))?;
+    let ver = tag.strip_prefix('v').unwrap_or(tag);
+    if ver.is_empty()
+        || !ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(format!("invalid release tag `{tag}` from `{trimmed}`"));
+    }
+    Ok(ver.to_string())
+}
+
+fn resolve_latest_version() -> Result<String, String> {
+    let output = Command::new("curl")
+        .args([
+            "-fsSLI",
+            "--retry",
+            "3",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "-o",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            "-w",
+            "%{url_effective}",
+            GITHUB_RELEASES_LATEST,
+        ])
+        .output()
+        .map_err(|e| format!("cannot run curl to resolve latest Danger release: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "could not resolve latest Danger release from {GITHUB_RELEASES_LATEST}: {}",
+            stderr.trim()
+        ));
+    }
+    let effective = String::from_utf8_lossy(&output.stdout);
+    parse_latest_tag_url(&effective)
+}
+
 pub(crate) fn release_urls(version: &str, target: &str) -> Result<(String, String), String> {
     let ver = version.strip_prefix('v').unwrap_or(version);
     if ver.is_empty()
@@ -403,7 +449,7 @@ fn run_status(args: &[OsString]) -> Result<ExitCode, String> {
 
     if matches!(active, ActiveToolchain::None) {
         println!("\nNext steps:");
-        println!("  danger toolchain install --version {DEFAULT_VERSION}");
+        println!("  danger toolchain install");
         println!("  danger toolchain install --archive /path/to/danger-rattle-<ver>-{target}.tar.gz");
         println!("  # Or use a remote Linux host: export DANGER_BUILD_HOST='ssh HOST bash -s'");
     }
@@ -452,7 +498,7 @@ fn resolve_toolchain_path(target: &str) -> Result<PathBuf, String> {
     }
     Err(format!(
         "no prebuilt Rattle toolchain is installed for {target}.\n  \
-         Install one with `danger toolchain install --version {DEFAULT_VERSION}` \
+         Install one with `danger toolchain install` \
          or `danger toolchain install --archive FILE`."
     ))
 }
@@ -618,7 +664,14 @@ fn run_install(args: &[OsString]) -> Result<ExitCode, String> {
             opts.force,
         )?
     } else {
-        let version = opts.version.as_deref().unwrap_or(DEFAULT_VERSION);
+        let requested = opts.version.as_deref().unwrap_or(DEFAULT_VERSION);
+        let resolved;
+        let version = if requested == "latest" {
+            resolved = resolve_latest_version()?;
+            resolved.as_str()
+        } else {
+            requested
+        };
         let (archive_url, sha_url) = release_urls(version, &target)?;
         let dl = TempDir::new(&std::env::temp_dir(), "danger-tc-release")?;
         let filename = archive_url.rsplit('/').next().unwrap_or("archive.tar.gz");
@@ -1224,6 +1277,12 @@ mod tests {
         );
         assert_eq!(s, format!("{a}.sha256"));
         assert!(release_urls("../bad", "x86_64-unknown-linux-gnu").is_err());
+        assert_eq!(
+            parse_latest_tag_url("https://github.com/JackDanger/danger/releases/tag/v0.1.21")
+                .unwrap(),
+            "0.1.21"
+        );
+        assert!(parse_latest_tag_url("https://github.com/JackDanger/danger/releases").is_err());
     }
 
     #[test]
