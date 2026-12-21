@@ -541,3 +541,22 @@ fn a_single_selective_or_timed_site_rules_out_batching_for_the_whole_inbox() {
         assert!(!rs.contains("__mailboxes.receive_fifo("));
     }
 }
+
+#[test]
+fn only_single_owner_unconditional_range_locks_can_span_iterations() {
+    let body = "for i in 0..COUNT { lock n = count { *n += 1; } }";
+    let shared = "param COUNT: u64 = 3; shared count: Mutex<u64> = 0;";
+    let (fast, model) = compiles(&format!("{shared} proc p {{ {body} }}"));
+    assert!(fast.contains("let mut __held = __g.count.lock().unwrap();"));
+    assert!(fast.contains("__scope.as_deref_mut()"));
+    assert!(model.contains("danger_rt::Pending::Unlock(0)"));
+    for source in [
+        format!("{shared} proc p[k in 0..2] {{ {body} }}"),
+        format!("{shared} proc p {{ {body} }} proc q {{ if true {{ lock n = count {{ }} }} }}"),
+        format!("{shared} proc p {{ {body} lock n = count until *n > 0 {{ }} }}"),
+        format!("#![panic(unwind)]\n{shared} proc p {{ {body} }}"),
+    ] {
+        let (native, _) = compiles(&source);
+        assert!(!native.contains("__range"), "{source}");
+    }
+}

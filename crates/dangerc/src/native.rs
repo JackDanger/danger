@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::ast::*;
@@ -29,13 +29,16 @@ pub fn standalone(program: &Program, symbols: &Symbols, name: &str) -> String {
 
 // A writer without an 'until' still has to wake predicates in other processes.
 // Analyze the entire native program, including nested arms and timeout bodies.
-fn collect_waits(body: &[Stmt], waits: &mut BTreeSet<String>) {
+fn collect_locks(body: &[Stmt], waits: &mut BTreeSet<String>, used: &mut BTreeSet<String>) {
     for stmt in body {
-        if let StmtKind::Lock { lock, until: Some(_), .. } = &stmt.kind {
-            waits.insert(lock.clone());
+        if let StmtKind::Lock { lock, until, .. } = &stmt.kind {
+            used.insert(lock.clone());
+            if until.is_some() {
+                waits.insert(lock.clone());
+            }
         }
         for child in stmt.children() {
-            collect_waits(child, waits);
+            collect_locks(child, waits, used);
         }
     }
 }
@@ -114,9 +117,20 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
     out.push_str(&gen::pid_module(program));
 
     let mut waits = BTreeSet::new();
+    // Count processes, not lock sites. An indexed declaration can have
+    // many runtime owners even when its checked model has just one.
+    let mut owners = BTreeMap::new();
     for proc in &program.procs {
-        collect_waits(&proc.body, &mut waits);
+        let mut used = BTreeSet::new();
+        collect_locks(&proc.body, &mut waits, &mut used);
+        for lock in used {
+            let eligible = proc.index.is_none() && !proc.may_panic && !program.unwinds;
+            owners.entry(lock).and_modify(|unique| *unique = false).or_insert(eligible);
+        }
     }
+    let exclusive: BTreeSet<_> = owners.into_iter()
+        .filter_map(|(lock, unique)| (unique && !waits.contains(&lock)).then_some(lock))
+        .collect();
     for s in &program.shared {
         if let Some(align) = s.align {
             writeln!(out, "#[repr(align({align}))]\npub struct __Aligned_{}<T>(pub T);", s.name).unwrap();
@@ -202,7 +216,7 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
             out.push_str("    let __inbox: &mut std::collections::VecDeque<(usize, __Message)> = Box::leak(Box::new(std::collections::VecDeque::new()));\n");
         }
         let mut emitter = Emitter {
-            out: String::new(), depth: 1, symbols, proc, aligned: &aligned, waits: &waits, batched: &batched, delivery, fresh: 0,
+            out: String::new(), depth: 1, symbols, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, fresh: 0,
         };
         emitter.stmts(&proc.body);
         out.push_str(&emitter.out);
@@ -265,6 +279,7 @@ struct Emitter<'a> {
     proc: &'a Proc,
     aligned: &'a [String],
     waits: &'a BTreeSet<String>,
+    exclusive: &'a BTreeSet<String>,
     batched: &'a BTreeSet<String>,
     delivery: Delivery,
     fresh: usize,
@@ -335,6 +350,37 @@ impl Emitter<'_> {
         self.stmts(body);
         self.depth -= 1;
         self.line("}");
+    }
+
+    // Keep the guard across backedges only for a plain, single-owner
+    // lock that is the entire loop body. Never evaluate the bounds twice.
+    // Restrict the range to integers so iterator code cannot run under the lock.
+    fn locked_range(&mut self, var: &str, iter: &[Token], body: &[Stmt]) -> bool {
+        let [Stmt { kind: StmtKind::Lock { guard, lock, until: None, body }, .. }] = body else {
+            return false;
+        };
+        let [start, dots, end] = iter else { return false };
+        if !self.exclusive.contains(lock) || !dots.is("..") || start.text != "0"
+            || !(end.text.parse::<u64>().is_ok() || self.symbols.params.contains_key(&end.text)) {
+            return false;
+        }
+        self.line("{");
+        self.depth += 1;
+        self.line(&format!("let __range = {};", render(iter)));
+        self.line("if !__range.is_empty() {");
+        self.depth += 1;
+        self.line(&format!("let mut __held = __g.{lock}.lock().unwrap();"));
+        self.line(&format!("for {var} in __range {{"));
+        self.depth += 1;
+        // The protected reference must still expire on each iteration.
+        self.line("let mut __scope = Some(&mut *__held);");
+        self.line(&format!("let {guard} = __scope.as_deref_mut().unwrap();"));
+        self.stmts(body);
+        for _ in 0..3 {
+            self.depth -= 1;
+            self.line("}");
+        }
+        true
     }
 
     fn stmts(&mut self, stmts: &[Stmt]) {
@@ -461,7 +507,11 @@ impl Emitter<'_> {
             }
             StmtKind::While { cond, body } => self.block(&format!("while {}", render(cond)), body),
             StmtKind::Loop { body } => self.block("loop", body),
-            StmtKind::For { var, iter, body } => self.block(&format!("for {var} in {}", render(iter)), body),
+            StmtKind::For { var, iter, body } => {
+                if !self.locked_range(var, iter, body) {
+                    self.block(&format!("for {var} in {}", render(iter)), body);
+                }
+            }
             StmtKind::Match { scrutinee, arms } => {
                 self.line(&format!("match {} {{", render(scrutinee)));
                 self.depth += 1;
