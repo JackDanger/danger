@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! A call through an `extern "C" fn` becomes a call of a foreign function of its own, which takes the
 //! pointer first. So it is checked and lowered as an import is.
@@ -13,19 +14,26 @@ use crate::closures::shapes::{numbered, unbound};
 use crate::context::Context;
 use crate::writer::Writer;
 use base::checked::to_u32;
-use base::{ItemId, Span};
+use base::{ItemId, Name, Span};
 use types::{
     FullName, Head, Implementation, Inline, Item, ItemKind, Owner, Signature, Ty, Visibility,
 };
 use walk::Preorder;
 
+#[derive(Clone, Drop)]
+pub(crate) enum PointedKind {
+    Pointed,
+    Upcast,
+    Variadic(Name, u32),
+}
+
 /// The function for one call.
-#[derive(Clone, Copy)]
+#[derive(Clone, Drop)]
 pub(crate) struct PointedCall {
     span: Span,
     shape: Ty,
     lifetime_count: usize,
-    is_upcast: bool,
+    kind: PointedKind,
 }
 
 /// Gives the function and its number of lifetimes. It has its caller's generics, and then a lifetime
@@ -41,7 +49,7 @@ pub(crate) fn declare(
 {
     let (pointer, mut end) = shape_of(cx, span, ty);
     let shape = function_shape(cx, pointer, &mut end);
-    add_call(cx, span, shape, end, false, calls)
+    add_call(cx, span, shape, end, PointedKind::Pointed, calls)
 }
 
 /// The same for an upcast between two pointers. It has a lifetime for each one in the first.
@@ -59,9 +67,38 @@ pub(crate) fn declare_upcast(
     let wanted = shape_of(cx, span, to).0;
     let Some(shape) = upcast_shape(&mut cx.memory.writer, pointer, wanted) else {
         cx.wrong_shape();
-        return add_call(cx, span, pointer, end, true, calls);
+        return add_call(cx, span, pointer, end, PointedKind::Upcast, calls);
     };
-    add_call(cx, span, shape, end, true, calls)
+    add_call(cx, span, shape, end, PointedKind::Upcast, calls)
+}
+
+/// Declares a call-site `extern "C"` import item for a C variadic call with its concrete arguments.
+pub(crate) fn declare_variadic(
+    cx: &mut Context<'_>,
+    span: Span,
+    symbol: Name,
+    fixed: u32,
+    result_ty: Ty,
+    arg_tys: &[Ty],
+    calls: &mut Vec<PointedCall>,
+) -> (ItemId, usize)
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    cx.memory.writer.need_shapes();
+    let inherited = cx.header().generics().lifetime_count();
+    let interrupted = cx.memory.writer.number_from(inherited);
+    let mut parts = Vec::new();
+    parts.push(cx.ask(numbered(span, result_ty)).written());
+    for &arg_ty in arg_tys {
+        parts.push(cx.ask(numbered(span, arg_ty)).written());
+    }
+    let end = cx.memory.writer.number_from(interrupted);
+    let head = Head::Function {
+        binds: 0,
+        is_unsafe: false,
+    };
+    let shape = cx.memory.writer.make_shape(head, &[], &parts);
+    add_call(cx, span, shape, end, PointedKind::Variadic(symbol, fixed), calls)
 }
 
 /// With the number of lifetimes, which includes the caller's.
@@ -81,7 +118,7 @@ fn add_call(
     span: Span,
     shape: Ty,
     end: u32,
-    is_upcast: bool,
+    kind: PointedKind,
     calls: &mut Vec<PointedCall>,
 ) -> (ItemId, usize) {
     let (id, lifetime_count) = (path(cx, calls.len()).id(), end as usize);
@@ -89,7 +126,7 @@ fn add_call(
         span,
         shape,
         lifetime_count,
-        is_upcast,
+        kind,
     });
     (id, lifetime_count)
 }
@@ -180,37 +217,64 @@ pub(crate) fn add_items(cx: &mut Context<'_>, calls: &[PointedCall], items: &mut
     ensures typed { Extends cx.old.types cx.new.types }
 {
     for index in 0..calls.len() {
-        let Some(item) = item_of(cx, index, calls[index]) else {
+        let Some(item) = item_of(cx, index, &calls[index]) else {
             return cx.wrong_shape();
         };
-        if !calls[index].is_upcast && foreign::check(cx.types.items(), &item).is_err() {
+        if !matches!(calls[index].kind, PointedKind::Upcast)
+            && foreign::check(cx.types.items(), &item).is_err()
+        {
             cx.report(calls[index].span, Error::CannotCross);
         }
         items.push(item);
     }
 }
 
-fn item_of(cx: &mut Context<'_>, index: usize, call: PointedCall) -> Option<Item>
+fn item_of(cx: &mut Context<'_>, index: usize, call: &PointedCall) -> Option<Item>
     ensures typed { Extends cx.old.types cx.new.types }
 {
     let (parent, own_path) = (cx.header(), path(cx, index));
     let writer = &mut cx.memory.writer;
     writer.start(parent.generics().parameters().len());
-    let (generics, implementation) = if call.is_upcast {
-        let generics = writer.generics_of_upcast(parent, call.lifetime_count);
-        (generics, Implementation::Upcast)
-    } else {
-        let generics = writer.generics(parent, call.lifetime_count, Vec::new());
-        (generics, Implementation::Pointed)
+    let (generics, mut signature) = match &call.kind {
+        PointedKind::Upcast => {
+            let generics = writer.generics_of_upcast(parent, call.lifetime_count);
+            let signature = Signature::new(
+                Owner::Module,
+                None,
+                writer.copy_shape(call.shape),
+                Implementation::Upcast,
+                false,
+                Inline::Unmarked,
+            );
+            (generics, signature)
+        }
+        PointedKind::Pointed => {
+            let generics = writer.generics(parent, call.lifetime_count, Vec::new());
+            let signature = Signature::new(
+                Owner::Module,
+                None,
+                writer.copy_shape(call.shape),
+                Implementation::Pointed,
+                false,
+                Inline::Unmarked,
+            );
+            (generics, signature)
+        }
+        PointedKind::Variadic(symbol, fixed) => {
+            let generics = writer.generics(parent, call.lifetime_count, Vec::new());
+            let mut signature = Signature::new(
+                Owner::Module,
+                None,
+                writer.copy_shape(call.shape),
+                Implementation::C(symbol.clone()),
+                false,
+                Inline::Unmarked,
+            )
+            .with_variadic_fixed(Some(*fixed));
+            signature.make_extern_c(None);
+            (generics, signature)
+        }
     };
-    let signature = Signature::new(
-        Owner::Module,
-        None,
-        writer.copy_shape(call.shape),
-        implementation,
-        false,
-        Inline::Unmarked,
-    );
     let table = writer.finish();
     Item::try_new(
         own_path,

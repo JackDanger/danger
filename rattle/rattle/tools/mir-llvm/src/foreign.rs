@@ -18,6 +18,7 @@ pub struct Crossing {
     pub role: Role,
     pub symbol: Option<String>,
     pub slices: Vec<bool>,
+    pub variadic_fixed: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -207,7 +208,16 @@ impl Crossing {
                 _ => return None,
             });
         }
-        Some(Crossing { function, path, role, symbol, slices })
+        let variadic_fixed = if reader.at < reader.bytes.len() {
+            match reader.byte()? {
+                0 => None,
+                1 => Some(reader.u32()?),
+                _ => return None,
+            }
+        } else {
+            None
+        };
+        Some(Crossing { function, path, role, symbol, slices, variadic_fixed })
     }
 }
 

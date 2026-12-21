@@ -88,7 +88,15 @@ impl<'src> Checker<'src> {
             return self.reject_call(site, Error::Internal);
         }
         let count = signature.len() - first;
-        if site.argument_count() != count {
+        let is_variadic = matches!(callee, Callee::Item(id, _) if matches!(
+            self.cx.items().find(id).map(|it| it.kind()),
+            Some(types::ItemKind::Function(sig)) if sig.is_variadic()
+        ));
+        if if is_variadic {
+            site.argument_count() < count
+        } else {
+            site.argument_count() != count
+        } {
             return self.reject_call(
                 site,
                 Error::WrongArgumentCount {
@@ -104,15 +112,24 @@ impl<'src> Checker<'src> {
             self.pass_to_parameters(signature, first, result, wanted);
         }
 
-        let mut operands = Filling::new(signature.len());
+        let mut operands = Filling::new(first + site.argument_count());
         if let Some(operand) = receiver {
             operands = self.cx.fill_expr(operands, operand);
         }
+        let parameters = if is_variadic && site.argument_count() > count {
+            let mut extended = SmallVec::from_slice(&signature[first..]);
+            for _ in count..site.argument_count() {
+                extended.push(self.fresh());
+            }
+            self.cx.add_types(extended.as_slice())
+        } else {
+            self.cx.add_types(&signature[first..])
+        };
         let begun = OpenCall {
             callee,
             result,
             next: 0,
-            parameters: self.cx.add_types(&signature[first..]),
+            parameters,
             operands,
         };
         match checked {
@@ -294,6 +311,11 @@ impl<'src> Checker<'src> {
             {
                 return (changed_callee, changed_param, changed_result);
             }
+            if let Some((changed_callee, changed_param, changed_result)) =
+                self.ptr_from_unsized(callee, self.cx.ty(value), ty, expected)
+            {
+                return (changed_callee, changed_param, changed_result);
+            }
             if let Some((changed_callee, changed_param)) =
                 self.measure_unsized(callee, self.cx.ty(value), ty)
             {
@@ -358,6 +380,139 @@ impl<'src> Checker<'src> {
         }
         let run = self.cx.add_types(&[elem]);
         Some((Callee::Item(target, run), param, ret))
+    }
+
+    fn ptr_from_unsized(
+        &mut self,
+        callee: Callee,
+        given: Ty,
+        expected_param: Ty,
+        expected_result: Option<Ty>,
+    ) -> Option<(Callee, Ty, Ty)>
+        requires {
+            HasCallee self.old.cx callee × HasTy self.old.cx given × HasTy self.old.cx expected_param
+        }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let Callee::Item(id, _) = callee else {
+            return None;
+        };
+        let is_mut = match self.cx.item(id).path().as_str() {
+            "core::ptr::casts::from_ref" => false,
+            "core::ptr::casts::from_mut" => true,
+            _ => return None,
+        };
+        self.head(given);
+        if let Some((access, elem)) = self.cx.as_slice(given) {
+            if is_mut && access != Access::Unique {
+                return None;
+            }
+            let (helper, ptr_name, slice_lang) = match (is_mut, access) {
+                (true, _) => ("__mut_slice_ptr_from_mut", "MutSlicePtr", LangItem::MutSlice),
+                (false, Access::Unique) => ("__slice_ptr_from_mut", "ConstSlicePtr", LangItem::MutSlice),
+                (false, _) => ("__slice_ptr_from_ref", "ConstSlicePtr", LangItem::RefSlice),
+            };
+            let target = ItemId::root("core").child("ptr").child(helper);
+            let ret_id = ItemId::root("core").child("ptr").child(ptr_name);
+            self.cx.items().find_known(target)?;
+            self.cx.items().find_known(ret_id)?;
+            if let Some((_, pointee)) = self.cx.as_reference(expected_param) {
+                self.cx.unify(pointee, elem);
+            }
+            let param = self.wide_type(slice_lang, elem)?;
+            let ret = self.cx.make(Head::Named(ret_id), &[], &[elem]);
+            if let Some(wanted) = expected_result {
+                self.cx.unify(ret, wanted);
+            }
+            let run = self.cx.add_types(&[elem]);
+            return Some((Callee::Item(target, run), param, ret));
+        }
+        if !is_mut && self.lang_of(given) == Some(LangItem::RefStr) {
+            let target = ItemId::root("core").child("ptr").child("__str_ptr_from_ref");
+            let ret_id = ItemId::root("core").child("ptr").child("ConstStrPtr");
+            self.cx.items().find_known(target)?;
+            self.cx.items().find_known(ret_id)?;
+            let u8_ty = self.scalar(Scalar::Int(IntTy::U8));
+            if let Some((_, pointee)) = self.cx.as_reference(expected_param) {
+                self.cx.unify(pointee, u8_ty);
+            }
+            let ret = self.cx.make(Head::Named(ret_id), &[], &[]);
+            if let Some(wanted) = expected_result {
+                self.cx.unify(ret, wanted);
+            }
+            let run = self.cx.add_types(&[]);
+            return Some((Callee::Item(target, run), given, ret));
+        }
+        if self.cx.is_mut_str(given) {
+            let (helper, ptr_name) = if is_mut {
+                ("__mut_str_ptr_from_mut", "MutStrPtr")
+            } else {
+                ("__str_ptr_from_mut", "ConstStrPtr")
+            };
+            let target = ItemId::root("core").child("ptr").child(helper);
+            let ret_id = ItemId::root("core").child("ptr").child(ptr_name);
+            self.cx.items().find_known(target)?;
+            self.cx.items().find_known(ret_id)?;
+            let u8_ty = self.scalar(Scalar::Int(IntTy::U8));
+            if let Some((_, pointee)) = self.cx.as_reference(expected_param) {
+                self.cx.unify(pointee, u8_ty);
+            }
+            let ret = self.cx.make(Head::Named(ret_id), &[], &[]);
+            if let Some(wanted) = expected_result {
+                self.cx.unify(ret, wanted);
+            }
+            let run = self.cx.add_types(&[]);
+            return Some((Callee::Item(target, run), given, ret));
+        }
+        if let Some((lang, object)) = self.cx.as_wide(given)
+            && matches!(lang, LangItem::RefDyn | LangItem::MutDyn)
+        {
+            if is_mut && lang != LangItem::MutDyn {
+                return None;
+            }
+            let (helper, ptr_name) = match (is_mut, lang) {
+                (true, _) => ("__mut_dyn_ptr_from_mut", "MutDynPtr"),
+                (false, LangItem::MutDyn) => ("__dyn_ptr_from_mut", "ConstDynPtr"),
+                (false, _) => ("__dyn_ptr_from_ref", "ConstDynPtr"),
+            };
+            let target = ItemId::root("core").child("ptr").child(helper);
+            let ret_id = ItemId::root("core").child("ptr").child(ptr_name);
+            self.cx.items().find_known(target)?;
+            self.cx.items().find_known(ret_id)?;
+            if let Some((_, pointee)) = self.cx.as_reference(expected_param) {
+                self.cx.unify(pointee, object);
+            }
+            let ret = self.cx.make(Head::Named(ret_id), &[], &[object]);
+            if let Some(wanted) = expected_result {
+                self.cx.unify(ret, wanted);
+            }
+            let run = self.cx.add_types(&[object]);
+            return Some((Callee::Item(target, run), given, ret));
+        }
+        if let Some((from_mut, dst, elem)) = self.cx.as_custom_dst_ref(given) {
+            if is_mut && !from_mut {
+                return None;
+            }
+            let (helper, ptr_name) = match (is_mut, from_mut) {
+                (true, _) => ("__dst_mut_ptr_from_mut", "CustomDstMutPtr"),
+                (false, true) => ("__dst_ptr_from_mut", "CustomDstConstPtr"),
+                (false, false) => ("__dst_ptr_from_ref", "CustomDstConstPtr"),
+            };
+            let target = ItemId::root("core").child("ptr").child(helper);
+            let ret_id = ItemId::root("core").child("slice").child(ptr_name);
+            self.cx.items().find_known(target)?;
+            self.cx.items().find_known(ret_id)?;
+            if let Some((_, pointee)) = self.cx.as_reference(expected_param) {
+                self.cx.unify(pointee, dst);
+            }
+            let ret = self.cx.make(Head::Named(ret_id), &[], &[dst, elem]);
+            if let Some(wanted) = expected_result {
+                self.cx.unify(ret, wanted);
+            }
+            let run = self.cx.add_types(&[dst, elem]);
+            return Some((Callee::Item(target, run), given, ret));
+        }
+        None
     }
 
     fn wide_ptr_call(
