@@ -56,6 +56,9 @@ impl Checker<'_> {
             return pinned;
         }
         let plain = self.without_pin(expr);
+        if let Some(dst) = self.coerce_custom_dst(plain, to) {
+            return dst;
+        }
         if let Some(thin) = self.convert_pointer(plain, to) {
             return thin;
         }
@@ -226,12 +229,80 @@ impl Checker<'_> {
         Some(self.cx.add(ExprKind::Call(callee, operands), result_ty, span))
     }
 
+    /// Coercions and reborrows for `CustomDstRef` / `CustomDstMut`.
+    fn coerce_custom_dst(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        let (to_mut, to_dst, to_elem) = self.cx.as_custom_dst_ref(to)?;
+        if let Some((from_mut, from_dst, from_elem)) = self.cx.as_custom_dst_ref(from) {
+            if !from_mut && to_mut {
+                return None;
+            }
+            if !self.cx.may_unify(from_dst, to_dst) || !self.cx.may_unify(from_elem, to_elem) {
+                return None;
+            }
+            self.expect(span, from_dst, to_dst);
+            self.expect(span, from_elem, to_elem);
+            if from_mut && to_mut {
+                if self.cx.kind(expr).is_place() {
+                    let borrowed = self.borrow(Access::Unique, expr);
+                    return self.call_core_ptr(
+                        span,
+                        "__dst_mut_reborrow",
+                        &[to_dst, to_elem],
+                        borrowed,
+                        to,
+                    );
+                }
+                return Some(expr);
+            }
+            if from_mut && !to_mut {
+                if self.cx.kind(expr).is_place() {
+                    let borrowed = self.borrow(Access::Shared, expr);
+                    return self.call_core_ptr(
+                        span,
+                        "__dst_ref_reborrow",
+                        &[to_dst, to_elem],
+                        borrowed,
+                        to,
+                    );
+                }
+                return self.call_core_ptr(span, "__dst_ref_from_mut", &[to_dst, to_elem], expr, to);
+            }
+            return Some(expr);
+        }
+        None
+    }
+
     /// Coercions to wide raw pointers (`*const [T]`, `*mut [T]`, `*const str`, `*const/mut dyn D`).
     fn widen_raw_pointer(&mut self, expr: Expr, to: Ty) -> Option<Expr>
         requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
         ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
     {
         let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        if let Some((to_mut, to_dst, to_elem)) = self.cx.as_custom_dst_ptr(to) {
+            if let Some((from_mut, from_dst, from_elem)) = self.cx.as_custom_dst_ref(from) {
+                if to_mut && !from_mut {
+                    return None;
+                }
+                self.expect(span, from_dst, to_dst);
+                self.expect(span, from_elem, to_elem);
+                let helper = match (to_mut, from_mut) {
+                    (true, _) => "__dst_mut_ptr_from_mut",
+                    (false, true) => "__dst_ptr_from_mut",
+                    (false, false) => "__dst_ptr_from_ref",
+                };
+                return self.call_core_ptr(span, helper, &[to_dst, to_elem], expr, to);
+            }
+            if !to_mut && let Some((true, from_dst, from_elem)) = self.cx.as_custom_dst_ptr(from) {
+                self.expect(span, from_dst, to_dst);
+                self.expect(span, from_elem, to_elem);
+                return self.call_core_ptr(span, "__wide_cast", &[from, to], expr, to);
+            }
+            return None;
+        }
         if let Some((to_mut, target)) = self.cx.as_slice_ptr(to) {
             if let Some((access, elem)) = self.cx.as_slice(from) {
                 if to_mut && access != Access::Unique {
@@ -507,10 +578,63 @@ impl Checker<'_> {
                     None
                 };
             }
+            if access == Access::Shared
+                && matches!(self.cx.head(self.cx.ty(place)), Head::Unknown(_))
+                && let Some(lent) = self.lend_open_contents(span, place, to)
+            {
+                return Some(lent);
+            }
             place = self.next_deref(&mut derefs, place)?;
             if self.cx.head(self.cx.ty(place)) == Head::Error {
                 return Some(place);
             }
+        }
+    }
+
+    /// Defers `DerefStr` / `DerefSlice` coercion for a reference to an unresolved open-path type
+    /// (such as `let p = Arc::from(s); build(&p)` before `p`'s form is fixed by a later use).
+    fn lend_open_contents(&mut self, span: Span, place: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx place × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let ty = self.cx.ty(place);
+        let resolved = self.cx.resolve(ty);
+        let mut is_open = false;
+        let mut index = 0;
+        while let Some(&(_, open_ty, plain)) = self.cx.open_paths().get(index) {
+            if self.cx.resolve(open_ty) == resolved && matches!(self.cx.head(plain), Head::Named(_))
+            {
+                is_open = true;
+                break;
+            }
+            index += 1;
+        }
+        if !is_open {
+            return None;
+        }
+        let wanted = self.lang_of(to)?;
+        let lent_ty = match wanted {
+            LangItem::RefStr => {
+                let trait_id = self.cx.lang(LangItem::DerefStr)?;
+                self.require_trait(span, trait_id, &[ty]);
+                let text = Head::Named(self.cx.lang(LangItem::RefStr)?);
+                self.cx.make(text, &[Lifetime::Inferred], &[])
+            }
+            LangItem::RefSlice => {
+                let (_, target) = self.cx.as_slice(to)?;
+                let trait_id = self.cx.lang(LangItem::DerefSlice)?;
+                let elem = self.require_output(span, trait_id, &[ty]);
+                self.expect(span, elem, target);
+                self.wide_type(LangItem::RefSlice, target)?
+            }
+            _ => return None,
+        };
+        let contents = self.cx.add(ExprKind::Elements(place), lent_ty, span);
+        let lent = self.lend(span, contents, Access::Shared)?;
+        if self.cx.unify(self.cx.ty(lent), to) {
+            Some(lent)
+        } else {
+            None
         }
     }
 

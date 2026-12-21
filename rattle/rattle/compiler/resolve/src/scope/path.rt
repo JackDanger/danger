@@ -1,6 +1,7 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 // Modified by Jack Danger for Danger, 2026
+// Modified by Jack Danger for Danger, 2026
 
 //! Paths and their generic arguments.
 
@@ -25,7 +26,7 @@ use crate::error::{Outcome, at};
 use crate::names::{Namespace, Target, dollar_crate};
 use crate::resolver::Shape;
 use crate::scope::named_impl::holds_witness;
-use crate::scope::path::forms::{is_dyn, is_slice_alias};
+use crate::scope::path::forms::{custom_dst_ref_id, is_dyn, is_slice_alias};
 use crate::scope::ty::primitive;
 use crate::scope::{Generic, ImplName, NamedArgument, Scope};
 use crate::terms::{Arguments, TraitBound, nth, under_binder};
@@ -241,8 +242,8 @@ impl<'a> Scope<'a> {
         }
         if name == "Self"
             && self.has_unsized_self
-            && end > 1
             && let Some(ty) = self.self_ty
+            && (end > 1 || types.head(ty) == Head::Named(custom_dst_ref_id()))
         {
             no_arguments(first)?;
             return Ok((Leading::Found(ty), 1));
@@ -307,6 +308,37 @@ impl<'a> Scope<'a> {
             || (name == "Self" && self.has_unsized_self);
         if !is_local || rest.start.saturating_add(1) < rest.end {
             return Err(unqualified);
+        }
+
+        if name == "Self" && self.has_unsized_self {
+            if let Some(&(_, aliased)) = self
+                .unsized_aliases
+                .iter()
+                .find(|&&(alias_name, _)| alias_name == segment.name().as_str())
+            {
+                if let TypeKind::Reference {
+                    access,
+                    target,
+                    ..
+                } = aliased.kind()
+                    && crate::scope::is_self(target)
+                    && let Some(acc) = crate::scope::access_of(access)
+                {
+                    let lt = self.elided(segment.name().span())?;
+                    return done(self.reference_to_self(types, segment.name().span(), lt, acc)?);
+                }
+                return Ok(Step::Tail(Task::Type(aliased)));
+            }
+            if segment.name().as_str() == "Owned" {
+                if let Some(id) = self.items().lang(LangItem::RefStr)
+                    && types.head(ty) == Head::Named(id)
+                {
+                    let string_id = base::ItemId::root("std").child("string").child("String");
+                    if self.items().find_known(string_id).is_some() {
+                        return done(types.leaf(Head::Named(string_id)));
+                    }
+                }
+            }
         }
 
         let is_of_impl = self.parameter_named(name).is_none();
@@ -533,7 +565,24 @@ impl<'a> Scope<'a> {
         ensures keeps { Continues self.old self.new types.old types.new }
         ensures has { IfOk result (Has types.new.table) }
     {
-        self.complete_arguments(types, span, item, named, arguments)?;
+        let goals_before = self.goals.len();
+        if let Err(err) = self.complete_arguments(types, span, item, named, arguments) {
+            if self.settings().unsized_syntax
+                && err.1 == Error::UnmetBound
+                && item.path().as_str() == "alloc::pin::Pin"
+                && named.is_empty()
+                && arguments.terms.len() == 1
+                && let Some(pin_ref) = self.items().known_lang(LangItem::PinRef)
+            {
+                self.goals.truncate(goals_before);
+                return Ok(types.make(
+                    Head::Named(pin_ref),
+                    &[],
+                    &[arguments.terms.as_slice()[0]],
+                ));
+            }
+            return Err(err);
+        }
         if !named.is_empty()
             && !holds_witness(item.own_table(), ty, item.generics().written_count())
         {

@@ -14,7 +14,7 @@ ghost { from RattleLemmas.Results use IfOk };
 
 use super::Checker;
 use super::methods::Probe;
-use crate::{Callee, Error, Expr, ExprKind, Feature};
+use crate::{Callee, Error, Expr, ExprKind, Feature, PatternKind, Statement, Variable};
 use base::{ItemId, SmallVec};
 use resolve::Method;
 use types::{Access, Head, Item, ItemKind, Items, LangItem, Owner, Receiver, Ty};
@@ -28,6 +28,9 @@ impl<'src> Checker<'src> {
     {
         if self.cx.is_mut_str(ty) {
             return Some(Access::Unique);
+        }
+        if let Some((is_mut, _, _)) = self.cx.as_custom_dst_ref(ty) {
+            return Some(if is_mut { Access::Unique } else { Access::Shared });
         }
         if let Some(lang) = self.lang_of(ty) {
             return match lang {
@@ -85,6 +88,12 @@ impl<'src> Checker<'src> {
         {
             return self.cx.make(Head::Named(id), &[types::Lifetime::Inferred], &[]);
         }
+        if let Some((true, dst, elem)) = self.cx.as_custom_dst_ref(reference) {
+            let id = ItemId::root("core").child("slice").child("CustomDstRef");
+            if self.cx.items().find_known(id).is_some() {
+                return self.cx.make(Head::Named(id), &[types::Lifetime::Inferred], &[dst, elem]);
+            }
+        }
         reference
     }
 
@@ -109,11 +118,45 @@ impl<'src> Checker<'src> {
                 continue;
             }
 
-            if let Some(method) = self.cx.unsized_method(trait_id, shared, name)? {
-                if found.is_some() {
-                    return Err(resolve::Error::AmbiguousName);
+            match self.cx.unsized_methods(trait_id, shared, name) {
+                Ok(candidates) => {
+                    let mut picked = None;
+                    let mut ambiguous = false;
+                    if candidates.len() == 1 {
+                        picked = Some(candidates.as_slice()[0]);
+                    } else if candidates.len() > 1 {
+                        for &cand in candidates.as_slice() {
+                            let ok = match cand.signature.owner() {
+                                Owner::Impl(id) => !self.cx.fails_impl(id, shared),
+                                _ => true,
+                            };
+                            if ok {
+                                if picked.is_some() {
+                                    ambiguous = true;
+                                }
+                                picked = Some(cand);
+                            }
+                        }
+                    }
+                    if ambiguous {
+                        let skip_cmp = matches!(
+                            self.cx.items().find(trait_id).map(|it| it.is_in_library()),
+                            Some(true)
+                        ) && matches!(
+                            name,
+                            "eq" | "ne" | "partial_cmp" | "lt" | "le" | "gt" | "ge"
+                        );
+                        if !skip_cmp {
+                            return Err(resolve::Error::AmbiguousName);
+                        }
+                    } else if let Some(method) = picked {
+                        if found.is_some() {
+                            return Err(resolve::Error::AmbiguousName);
+                        }
+                        found = Some(method);
+                    }
                 }
-                found = Some(method);
+                Err(err) => return Err(err),
             }
         }
         Ok(found)
@@ -126,15 +169,98 @@ impl<'src> Checker<'src> {
         requires { HasCallee self.old.cx callee × HasExpr self.old.cx value }
         ensures { Builds self.old.cx self.new.cx result }
     {
-        let Some(shared) = self.stand_in_type(callee, place, self.cx.ty(value)) else {
-            return value;
+        let given = self.cx.ty(value);
+        if let Some(shared) = self.stand_in_type(callee, place, given) {
+            let lent = if shared == given {
+                value
+            } else {
+                self.coerce(value, shared)
+            };
+            let borrowed = self.borrow(Access::Shared, lent);
+            return self.split_stand_in_lifetime(callee, borrowed, shared);
+        }
+        if let Callee::Item(id, _) = callee
+            && self.cx.settings().unsized_syntax
+            && matches!(self.lang_of(given), Some(LangItem::MutDyn | LangItem::MutSlice))
+            && self.cx.takes_mut_stand_in(self.cx.signature(id).0, place, self.cx.head(given))
+        {
+            let reborrowed = self.cx.add(ExprKind::Reborrow(value), given, self.cx.span(value));
+            return self.borrow(Access::Unique, reborrowed);
+        }
+        value
+    }
+
+    fn split_stand_in_lifetime(&mut self, callee: Callee, borrowed: Expr, shared: Ty) -> Expr
+        requires { HasCallee self.old.cx callee × HasExpr self.old.cx borrowed × HasTy self.old.cx shared }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if !self.cx.settings().unsized_syntax {
+            return borrowed;
+        }
+        let Callee::Item(id, _) = callee else {
+            return borrowed;
         };
-        let lent = if shared == self.cx.ty(value) {
-            value
-        } else {
-            self.coerce(value, shared)
+        if !self.can_split_stand_in(id) {
+            return borrowed;
+        }
+        let span = self.cx.span(borrowed);
+        if let Some((Access::Shared, elem)) = self.cx.as_slice(shared) {
+            let target = ItemId::root("core").child("slice").child("stand_in_slice");
+            if self.cx.items().find_known(target).is_some() {
+                let re_callee = Callee::Item(target, self.cx.add_types(&[elem]));
+                let operands = self.cx.add_exprs(&[borrowed]);
+                let ty = self.cx.reference(Access::Shared, shared);
+                return self.cx.add(ExprKind::Call(re_callee, operands), ty, span);
+            }
+        }
+        if self.lang_of(shared) == Some(LangItem::RefStr) {
+            let target = ItemId::root("core").child("str").child("stand_in_str");
+            if self.cx.items().find_known(target).is_some() {
+                let re_callee = Callee::Item(target, self.cx.add_types(&[]));
+                let operands = self.cx.add_exprs(&[borrowed]);
+                let ty = self.cx.reference(Access::Shared, shared);
+                return self.cx.add(ExprKind::Call(re_callee, operands), ty, span);
+            }
+        }
+        borrowed
+    }
+
+    /// Whether a callee returning a value cannot hide a `&'a B` stack address inside a `dyn`,
+    /// raw pointer, or function pointer in its return type.
+    fn can_split_stand_in(&self, id: ItemId) -> bool {
+        let Some(item) = self.cx.items().find(id) else {
+            return false;
         };
-        self.borrow(Access::Shared, lent)
+        let ItemKind::Function(signature) = item.kind() else {
+            return false;
+        };
+        let table = item.table();
+        let Some(&result) = table.children_at(signature.ty()).first() else {
+            return false;
+        };
+        let mut walk = Preorder::new(result);
+        while let Some(part) = walk.next() {
+            match table.head_at(part) {
+                Head::Dyn | Head::Pointer { .. } | Head::Function { .. } => return false,
+                Head::Named(named)
+                    if matches!(
+                        self.cx.items().find(named).and_then(|it| it.lang()),
+                        Some(
+                            LangItem::BoxDyn
+                                | LangItem::RefDyn
+                                | LangItem::MutDyn
+                                | LangItem::PinDyn
+                                | LangItem::PinBoxDyn
+                        )
+                    ) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            walk.enter(table.children_at(part));
+        }
+        true
     }
 
     #[inline]
@@ -156,8 +282,8 @@ impl<'src> Checker<'src> {
 
         self.wide_access(given)?;
         let shared = self.as_shared(given);
-        self.cx
-            .takes_stand_in(function, place, self.cx.head(shared))
+        (self.cx.takes_stand_in(function, place, self.cx.head(shared))
+            || self.cx.takes_into_stand_in(function, place, self.cx.head(shared)))
             .then_some(shared)
     }
 
@@ -247,14 +373,97 @@ impl<'src> Checker<'src> {
         if relaxed.is_empty() {
             return;
         }
+        let barriers = self.asm_barrier_ptrs();
         for index in 0..self.cx.len() {
             let expr = self.cx.nth(index);
-            if self.needs_size(&relaxed, expr) {
+            if !barriers.as_slice().contains(&expr) && self.needs_size(&relaxed, expr) {
                 self.report(
                     self.cx.span(expr),
                     Error::Unsupported(Feature::UnsizedPlace),
                 );
             }
+        }
+    }
+
+    /// `core::ptr::from_ref::<T>(val)` calls whose pointer is immediately cast to `*const ()`
+    /// in a function containing an `asm!` optimization barrier.
+    fn asm_barrier_ptrs(&self) -> SmallVec<Expr> {
+        let mut allowed = SmallVec::new();
+        let mut has_asm = false;
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if let ExprKind::Call(Callee::Item(id, _), _) = self.cx.kind(expr)
+                && self.is_inline_asm_call(id)
+            {
+                has_asm = true;
+                break;
+            }
+        }
+        if !has_asm {
+            return allowed;
+        }
+        let unit = Head::Scalar(types::Scalar::Unit);
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if let ExprKind::Call(Callee::Item(id, _), args) = self.cx.kind(expr)
+                && let Some(item) = self.cx.items().find(id)
+                && item.is_in_library()
+                && item.name() == "cast"
+                && let Some((false, pointee)) = self.cx.as_pointer(self.cx.ty(expr))
+                && self.cx.head(pointee) == unit
+            {
+                for &arg in self.cx.exprs(args) {
+                    self.mark_from_ref(arg, &mut allowed, 8);
+                }
+            }
+        }
+        if !allowed.is_empty() {
+            for index in 0..self.cx.len() {
+                let expr = self.cx.nth(index);
+                if let ExprKind::Function(id, _) = self.cx.kind(expr)
+                    && let Some(item) = self.cx.items().find(id)
+                    && item.is_in_library()
+                    && item.name() == "from_ref"
+                {
+                    allowed.push(expr);
+                }
+            }
+        }
+        allowed
+    }
+
+    fn is_inline_asm_call(&self, id: ItemId) -> bool {
+        let Some(item) = self.cx.items().find(id) else {
+            return false;
+        };
+        item.is_in_library()
+            && matches!(item.name(), "block" | "diverging")
+            && item.path().as_str().contains("inline_asm")
+    }
+
+    fn mark_from_ref(&self, expr: Expr, allowed: &mut SmallVec<Expr>, depth: u32) {
+        if depth == 0 {
+            return;
+        }
+        match self.cx.kind(expr) {
+            ExprKind::Call(Callee::Item(id, _), _) | ExprKind::Function(id, _) => {
+                if let Some(item) = self.cx.items().find(id)
+                    && item.is_in_library()
+                    && item.name() == "from_ref"
+                {
+                    allowed.push(expr);
+                }
+            }
+            ExprKind::Called(inner)
+            | ExprKind::Cast(inner)
+            | ExprKind::Value(inner)
+            | ExprKind::Ascribe(inner, _)
+            | ExprKind::Block(_, inner)
+            | ExprKind::Labeled(_, inner)
+            | ExprKind::Finally(inner, _) => {
+                self.mark_from_ref(inner, allowed, depth - 1);
+            }
+            _ => {}
         }
     }
 

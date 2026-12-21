@@ -101,6 +101,7 @@ impl<'src> Checker<'src> {
         if self.cx.as_slice_ptr(ty).is_some()
             || self.cx.as_str_ptr(ty).is_some()
             || self.cx.as_dyn_ptr(ty).is_some()
+            || self.cx.as_custom_dst_ptr(ty).is_some()
         {
             self.require_unsafe(span);
             return Operand::not_sized(operand);
@@ -724,6 +725,12 @@ impl<'src> Checker<'src> {
             self.cx.items().find_known(id)?;
             return Some(self.cx.make(Head::Named(id), &[], &[object]));
         }
+        if let Some((_, dst, elem)) = self.cx.as_custom_dst_ref(from) {
+            let name = if to_mut { "CustomDstMutPtr" } else { "CustomDstConstPtr" };
+            let id = base::ItemId::root("core").child("slice").child(name);
+            self.cx.items().find_known(id)?;
+            return Some(self.cx.make(Head::Named(id), &[], &[dst, elem]));
+        }
         None
     }
 
@@ -738,7 +745,9 @@ impl<'src> Checker<'src> {
 
         // First normalize `&[T]` / `&mut [T]` -> `ConstSlicePtr<T>` / `MutSlicePtr<T>` when casting to a wide ptr.
         if let Some((access, elem)) = self.cx.as_slice(from)
-            && (self.cx.as_slice_ptr(to).is_some() || self.cx.as_str_ptr(to).is_some())
+            && (self.cx.as_slice_ptr(to).is_some()
+                || self.cx.as_str_ptr(to).is_some()
+                || self.cx.as_custom_dst_ptr(to).is_some())
         {
             let (is_mut, ptr_name, helper) = match access {
                 Access::Unique => (true, "MutSlicePtr", "__mut_slice_ptr_from_mut"),
@@ -749,6 +758,27 @@ impl<'src> Checker<'src> {
             let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[elem]);
             let as_ptr = self.call_core_ptr(span, helper, &[elem], operand, ptr_ty)?;
             return self.cast_from_slice_ptr(span, as_ptr, is_mut, elem, to);
+        }
+
+        if let Some((from_mut, dst, elem)) = self.cx.as_custom_dst_ref(from)
+            && (self.cx.as_custom_dst_ptr(to).is_some()
+                || self.cx.as_slice_ptr(to).is_some()
+                || self.cx.as_str_ptr(to).is_some())
+        {
+            let (ptr_name, helper) = if from_mut {
+                ("CustomDstMutPtr", "__dst_mut_ptr_from_mut")
+            } else {
+                ("CustomDstConstPtr", "__dst_ptr_from_ref")
+            };
+            let ptr_id = base::ItemId::root("core").child("slice").child(ptr_name);
+            self.cx.items().find_known(ptr_id)?;
+            let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[dst, elem]);
+            let as_ptr = self.call_core_ptr(span, helper, &[dst, elem], operand, ptr_ty)?;
+            return self.cast_from_custom_dst_ptr(span, as_ptr, from_mut, dst, elem, to);
+        }
+
+        if let Some((from_mut, dst, elem)) = self.cx.as_custom_dst_ptr(from) {
+            return self.cast_from_custom_dst_ptr(span, operand, from_mut, dst, elem, to);
         }
 
         if let Some((from_mut, elem)) = self.cx.as_slice_ptr(from) {
@@ -821,6 +851,10 @@ impl<'src> Checker<'src> {
             };
             return self.call_core_ptr(span, helper, &[elem], operand, to);
         }
+        if self.cx.as_custom_dst_ptr(to).is_some() {
+            let from_ty = self.cx.ty(operand);
+            return self.call_core_ptr(span, "__wide_cast", &[from_ty, to], operand, to);
+        }
         if let Some((to_mut, target)) = self.cx.as_pointer(to) {
             let helper = match (from_mut, to_mut) {
                 (false, false) => "__slice_ptr_as_thin",
@@ -829,6 +863,42 @@ impl<'src> Checker<'src> {
                 (true, true) => "__mut_slice_ptr_as_thin_mut",
             };
             return self.call_core_ptr(span, helper, &[elem, target], operand, to);
+        }
+        None
+    }
+
+    fn cast_from_custom_dst_ptr(
+        &mut self,
+        span: Span,
+        operand: Expr,
+        from_mut: bool,
+        dst: Ty,
+        elem: Ty,
+        to: Ty,
+    ) -> Option<Expr>
+        requires {
+            HasExpr self.old.cx operand
+            × HasTy self.old.cx dst
+            × HasTy self.old.cx elem
+            × HasTy self.old.cx to
+        }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if self.cx.as_custom_dst_ptr(to).is_some()
+            || self.cx.as_slice_ptr(to).is_some()
+            || self.cx.as_str_ptr(to).is_some()
+        {
+            let from_ty = self.cx.ty(operand);
+            return self.call_core_ptr(span, "__wide_cast", &[from_ty, to], operand, to);
+        }
+        if let Some((to_mut, target)) = self.cx.as_pointer(to) {
+            let helper = match (from_mut, to_mut) {
+                (false, false) => "__dst_ptr_as_thin",
+                (false, true) => "__dst_ptr_as_thin_mut",
+                (true, false) => "__dst_mut_ptr_as_thin",
+                (true, true) => "__dst_mut_ptr_as_thin_mut",
+            };
+            return self.call_core_ptr(span, helper, &[dst, elem, target], operand, to);
         }
         None
     }
@@ -858,6 +928,10 @@ impl<'src> Checker<'src> {
                 (true, true) => "__mut_str_ptr_cast_slice_mut",
             };
             return self.call_core_ptr(span, helper, &[target], operand, to);
+        }
+        if self.cx.as_custom_dst_ptr(to).is_some() {
+            let from_ty = self.cx.ty(operand);
+            return self.call_core_ptr(span, "__wide_cast", &[from_ty, to], operand, to);
         }
         if let Some((to_mut, target)) = self.cx.as_pointer(to) {
             let helper = match (from_mut, to_mut) {
@@ -889,6 +963,10 @@ impl<'src> Checker<'src> {
                 (false, true) => self.call_core_ptr(span, "__dyn_ptr_cast_mut", &[target], operand, to),
                 (true, false) => self.call_core_ptr(span, "__dyn_ptr_from_mut_ptr", &[target], operand, to),
             };
+        }
+        if self.cx.as_custom_dst_ptr(to).is_some() {
+            let from_ty = self.cx.ty(operand);
+            return self.call_core_ptr(span, "__wide_cast", &[from_ty, to], operand, to);
         }
         if let Some((to_mut, target)) = self.cx.as_pointer(to) {
             let helper = match (from_mut, to_mut) {

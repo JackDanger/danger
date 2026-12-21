@@ -246,6 +246,140 @@ impl Solver<'_> {
             && only_borrows(self.items(), function, index)
     }
 
+    /// Whether a shared slice/str reference can stand in by being borrowed (`&&[T]` / `&&str`)
+    /// for a parameter `I: Into<Target>` where `Target` has a wide `From<&H>` impl with plain bounds.
+    pub fn takes_into_stand_in(&self, function: &Item, place: u32, reference: Head) -> bool
+        requires { IsIn self.now.items.now function.now }
+    {
+        if !can_stand_in(self.items(), reference) {
+            return false;
+        }
+        let ItemKind::Function(signature) = function.kind() else {
+            return false;
+        };
+        let table = function.table();
+        let parts = table.children_at(signature.ty());
+        let param_pos = (place as usize).saturating_add(1);
+        if param_pos >= parts.len() {
+            return false;
+        }
+        let Head::Parameter(index) = table.head_at(parts[param_pos]) else {
+            return false;
+        };
+        if index < function.generics().inherited() {
+            return false;
+        }
+        for i in 0..parts.len() {
+            if i != param_pos && mentions(table, parts[i], index) {
+                return false;
+            }
+        }
+        let Some(into_id) = self.items().lang(LangItem::Into) else {
+            return false;
+        };
+        let Some(from_id) = self.items().lang(LangItem::From) else {
+            return false;
+        };
+        let drop_id = self.items().lang(LangItem::Drop);
+        let mut target_head: Option<Head> = None;
+        let (inherited, mut pos) = (function.generics().inherited(), 0u32);
+        for parameter in function.generics().parameters() {
+            if pos >= inherited
+                && let Parameter::Witness(bound) = parameter
+                && mentions(table, *bound, index)
+            {
+                let children = table.children_at(*bound);
+                if let Head::Bound { trait_id, .. } = table.head_at(*bound) {
+                    if Some(trait_id) == drop_id {
+                        pos = pos.saturating_add(1);
+                        continue;
+                    }
+                    if trait_id == into_id
+                        && children.len() >= 2
+                        && table.head_at(children[0]) == Head::Parameter(index)
+                        && !mentions(table, children[1], index)
+                        && let head @ Head::Named(_) = table.head_at(children[1])
+                        && target_head.is_none()
+                    {
+                        target_head = Some(head);
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            pos = pos.saturating_add(1);
+        }
+        let Some(target) = target_head else {
+            return false;
+        };
+        for &id in self.impls().for_head(from_id, target) {
+            if let Some((item, header)) = candidate(self.items(), id, from_id) {
+                let args = item.table().children_at(header);
+                if args.len() >= 2 && item.table().head_at(args[1]) == reference {
+                    return false;
+                }
+            }
+        }
+        for &id in self.impls().wide(from_id) {
+            if let Some((item, header)) = candidate(self.items(), id, from_id) {
+                let args = item.table().children_at(header);
+                if args.len() >= 2
+                    && item.table().head_at(args[0]) == target
+                    && item.table().head_at(args[1]) == Head::Reference(Access::Shared)
+                {
+                    let inner = item.table().children_at(args[1]);
+                    if !inner.is_empty()
+                        && let Some(h_index) = maybe_sized(item, item.table().head_at(inner[0]))
+                        && !mentions(item.table(), args[0], h_index)
+                        && has_plain_bounds(self.items(), item, h_index)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a mutable wide reference (`&mut dyn D` or `&mut [T]`) can stand in for `&mut P`.
+    pub fn takes_mut_stand_in(&self, function: &Item, place: u32, reference: Head) -> bool
+        requires { IsIn self.now.items.now function.now }
+    {
+        let Some(index) = self.mut_target_at(function, place) else {
+            return false;
+        };
+        let can_mut = is_lang(self.items(), reference, LangItem::MutDyn)
+            || is_lang(self.items(), reference, LangItem::MutSlice);
+        index >= function.generics().inherited()
+            && function.generics().maybe_sized().contains(&index)
+            && can_mut
+            && only_borrows_mut(self.items(), function, index)
+    }
+
+    fn mut_target_at(&self, function: &Item, place: u32) -> Option<u32>
+        requires { IsIn self.now.items.now function.now }
+    {
+        let ItemKind::Function(signature) = function.kind() else {
+            return None;
+        };
+        let (table, after_result) = (function.table(), (place as usize).saturating_add(1));
+        let parts = table.children_at(signature.ty());
+        if after_result >= parts.len() {
+            return None;
+        }
+        let declared = parts[after_result];
+        let targets = table.children_at(declared);
+        if targets.is_empty() || table.head_at(declared) != Head::Reference(Access::Unique) {
+            return None;
+        }
+        match table.head_at(targets[0]) {
+            Head::Parameter(index) => Some(index),
+            _ => None,
+        }
+    }
+
     /// The same for a method of a library trait that treats the two alike, and any reference to what has no
     /// size. This gives which of the trait's types the parameter points to. `subject` is the head of `Self`.
     pub fn stand_in_of_method(&self, method: &Item, place: u32, subject: Head) -> Option<u32>
@@ -323,6 +457,29 @@ fn only_borrows(items: &Items, function: &Item, index: u32) -> bool
     let (table, mut is_result) = (function.table(), true);
     for &part in table.children_at(signature.ty()) {
         if mentions(table, part, index) && (is_result || !is_reference_to(table, part, index)) {
+            return false;
+        }
+        is_result = false;
+    }
+    has_plain_bounds(items, function, index)
+}
+
+fn only_borrows_mut(items: &Items, function: &Item, index: u32) -> bool
+    requires { IsIn items.now function.now }
+{
+    let ItemKind::Function(signature) = function.kind() else {
+        return false;
+    };
+    let (table, mut is_result) = (function.table(), true);
+    for &part in table.children_at(signature.ty()) {
+        if mentions(table, part, index)
+            && (is_result
+                || !matches!(
+                    table.head_at(part),
+                    Head::Reference(Access::Shared | Access::Unique)
+                )
+                || !starts_with(table, part, index))
+        {
             return false;
         }
         is_result = false;

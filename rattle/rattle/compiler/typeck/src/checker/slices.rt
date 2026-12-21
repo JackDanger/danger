@@ -122,11 +122,53 @@ impl<'src> Checker<'src> {
         requires { HasExpr self.old.cx place }
         ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
     {
+        if access == Access::Unique
+            && let Some(empty) = self.empty_mut_slice(span, place)
+        {
+            return Some(empty);
+        }
         let lent = self.lend_tentatively(span, place, access)?;
         if access == Access::Shared {
             self.share_array_under(place);
         }
         Some(lent)
+    }
+
+    /// Promotes `&mut [][..]` / `&mut []` to `core::slice::views::empty_mut::<T>()`, which has any lifetime.
+    fn empty_mut_slice(&mut self, span: Span, place: Expr) -> Option<Expr>
+        requires { HasExpr self.old.cx place }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let elements = match self.cx.kind(place) {
+            ExprKind::Subslice(inner, range) => {
+                let range_full = ItemId::root("core")
+                    .child("ops")
+                    .child("range")
+                    .child("RangeFull");
+                if self.cx.head(self.cx.ty(range)) != Head::Named(range_full) {
+                    return None;
+                }
+                inner
+            }
+            ExprKind::Elements(_) => place,
+            _ => return None,
+        };
+        let ExprKind::Elements(array) = self.cx.kind(elements) else {
+            return None;
+        };
+        let ExprKind::Construct(0, elems) = self.cx.kind(array) else {
+            return None;
+        };
+        if !self.cx.exprs(elems).is_empty() {
+            return None;
+        }
+        let (elem, _) = self.cx.as_array(self.cx.ty(array))?;
+        let empty_id = ItemId::root("core").child("slice").child("views").child("empty_mut");
+        self.cx.items().find_known(empty_id)?;
+        let lent = self.wide_type(LangItem::MutSlice, elem)?;
+        let callee = crate::Callee::Item(empty_id, self.cx.add_types(&[elem]));
+        let operands = self.cx.add_exprs(&[]);
+        Some(self.cx.add(ExprKind::Call(callee, operands), lent, span))
     }
 
     /// The same, but the place can still be lent in another way.
@@ -181,6 +223,47 @@ impl<'src> Checker<'src> {
                 Access::Unique if is_mut => {
                     let lent = self.wide_type(LangItem::MutDyn, object)?;
                     self.call_core_ptr(span, "__mut_dyn_ptr_as_mut", &[object], place, lent)
+                }
+                _ => None,
+            };
+        }
+        if let Some((is_mut, dst, elem)) = self.cx.as_custom_dst_ptr(ty) {
+            return match access {
+                Access::Shared => {
+                    let ref_id = ItemId::root("core").child("slice").child("CustomDstRef");
+                    self.cx.items().find_known(ref_id)?;
+                    let lent = self.cx.make(Head::Named(ref_id), &[Lifetime::Inferred], &[dst, elem]);
+                    let helper = if is_mut { "__dst_mut_ptr_as_ref" } else { "__dst_ptr_as_ref" };
+                    self.call_core_ptr(span, helper, &[dst, elem], place, lent)
+                }
+                Access::Unique if is_mut => {
+                    let mut_id = ItemId::root("core").child("slice").child("CustomDstMut");
+                    self.cx.items().find_known(mut_id)?;
+                    let lent = self.cx.make(Head::Named(mut_id), &[Lifetime::Inferred], &[dst, elem]);
+                    self.call_core_ptr(span, "__dst_mut_ptr_as_mut", &[dst, elem], place, lent)
+                }
+                _ => None,
+            };
+        }
+        if let Some((is_mut, dst, elem)) = self.cx.as_custom_dst_ref(ty) {
+            return match access {
+                Access::Shared => {
+                    let ref_id = ItemId::root("core").child("slice").child("CustomDstRef");
+                    self.cx.items().find_known(ref_id)?;
+                    let lent = self.cx.make(Head::Named(ref_id), &[Lifetime::Inferred], &[dst, elem]);
+                    if is_mut {
+                        let borrowed = self.borrow(Access::Shared, place);
+                        self.call_core_ptr(span, "__dst_ref_reborrow", &[dst, elem], borrowed, lent)
+                    } else {
+                        Some(place)
+                    }
+                }
+                Access::Unique if is_mut => {
+                    let mut_id = ItemId::root("core").child("slice").child("CustomDstMut");
+                    self.cx.items().find_known(mut_id)?;
+                    let lent = self.cx.make(Head::Named(mut_id), &[Lifetime::Inferred], &[dst, elem]);
+                    let borrowed = self.borrow(Access::Unique, place);
+                    self.call_core_ptr(span, "__dst_mut_reborrow", &[dst, elem], borrowed, lent)
                 }
                 _ => None,
             };
@@ -386,10 +469,24 @@ impl<'src> Checker<'src> {
         ensures { Grows self.old.cx self.new.cx × IfSome result (HasOperand self.new.cx) }
     {
         let (ty, index_ty) = (self.cx.ty(base), self.cx.ty(index));
+        if let Some((is_mut, dst, elem)) = self.cx.as_custom_dst_ref(ty)
+            && self.candidate(LangItem::Subslice, index_ty).is_some()
+        {
+            let slice_lang = if is_mut { LangItem::MutSlice } else { LangItem::RefSlice };
+            let slice_ty = self.wide_type(slice_lang, elem)?;
+            let inner = self.cx.add(ExprKind::Field(base, 0), slice_ty, span);
+            let sub = self.subslice(span, inner, index)?;
+            let reborrowed = self.cx.add(ExprKind::Reborrow(sub), slice_ty, span);
+            let wrapped = self.call_core_ptr(span, "__wide_cast", &[slice_ty, ty], reborrowed, ty)?;
+            return Some(Operand::sized(wrapped));
+        }
         let is_array = self.head(ty) == Head::Array;
         let elements = if is_array {
             Some(base)
-        } else if !self.indexes_as_its_slice(ty) && self.candidate(LangItem::Index, ty).is_some() {
+        } else if !self.indexes_as_its_slice(ty)
+            && self.candidate(LangItem::Index, ty).is_some()
+            && !(self.has_contents(ty) && self.candidate(LangItem::Subslice, index_ty).is_some())
+        {
             // Its contents aren't used, so their impl needn't hold, and decides no type.
             self.solve();
 
@@ -405,10 +502,19 @@ impl<'src> Checker<'src> {
             return Some(Operand::sized(self.overloaded_index(span, trait_id, base, index)));
         }
 
+        if self.cx.unknown_kind(ty).is_none()
+            && elements.is_none()
+            && let Some(indexed) = self.index_by_unsized_output(span, base, ty, index)
+        {
+            return Some(indexed);
+        }
+
         let mut whole = elements?;
         let whole_ty = self.cx.ty(whole);
-        if !matches!(self.head(index_ty), Head::Named(_) | Head::Tuple)
-            && let Some(element) = self.element_of(whole_ty)
+        if !matches!(
+            self.head(index_ty),
+            Head::Named(_) | Head::Tuple | Head::Parameter(_)
+        ) && let Some(element) = self.element_of(whole_ty)
         {
             let word = self.scalar(Scalar::Int(IntTy::Usize));
             let position = self.coerce(index, word);
@@ -423,7 +529,238 @@ impl<'src> Checker<'src> {
                 .cx
                 .add(ExprKind::Elements(base), slice, self.cx.span(base));
         }
+        if self.candidate(LangItem::Subslice, index_ty).is_none() {
+            if let Some(indexed) = self.index_by_unsized_impl(span, whole, index) {
+                return Some(indexed);
+            }
+            if let Some((access, element)) = self.cx.as_slice(self.cx.ty(whole))
+                && let Some(indexed) =
+                    self.index_by_slice_index_of(span, whole, access, element, index)
+            {
+                return Some(Operand::sized(indexed));
+            }
+        }
         Some(Operand::not_sized(self.subslice(span, whole, index)?))
+    }
+
+    /// Indexes a type that implements `IndexSlice<I>` or `IndexStr<I>` (from `type Output = [T]` / `str`).
+    fn index_by_unsized_output(
+        &mut self,
+        span: Span,
+        base: Expr,
+        ty: Ty,
+        written: Expr,
+    ) -> Option<Operand>
+        requires { HasExpr self.old.cx base × HasTy self.old.cx ty × HasExpr self.old.cx written }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasOperand self.new.cx) }
+    {
+        let ops_idx = ItemId::root("core").child("ops").child("index");
+        let index_slice = ops_idx.child("IndexSlice");
+        let index_str = ops_idx.child("IndexStr");
+        let (trait_id, is_slice) = if self.cx.items().find_known(index_slice).is_some()
+            && self.cx.has_candidate(index_slice, ty)
+        {
+            (index_slice, true)
+        } else if self.cx.items().find_known(index_str).is_some()
+            && self.cx.has_candidate(index_str, ty)
+        {
+            (index_str, false)
+        } else {
+            return None;
+        };
+
+        let wanted = self.deduced_operand(trait_id, ty);
+        let index = self.coerce(written, wanted);
+        let index_ty = self.cx.ty(index);
+        let witness = self.require_trait(span, trait_id, &[ty, index_ty]);
+        let ret_ty = if is_slice {
+            let elem = self.output_of(span, trait_id, witness);
+            self.wide_type(LangItem::RefSlice, elem)?
+        } else {
+            let ref_str = self.cx.lang(LangItem::RefStr)?;
+            self.cx.make(Head::Named(ref_str), &[Lifetime::Inferred], &[])
+        };
+        let method_id = trait_id.child("index");
+        self.cx.items().find_known(method_id)?;
+        let borrowed = self.borrow(Access::Shared, base);
+        let callee = crate::Callee::Item(method_id, self.cx.add_types(&[ty, index_ty, witness]));
+        let operands = self.cx.add_exprs(&[borrowed, index]);
+        let call = self.cx.add(ExprKind::Call(callee, operands), ret_ty, span);
+        Some(Operand::not_sized(call))
+    }
+
+    /// Indexes `[T]` or `str` through a crate's unsized `impl Index<Idx> for [T]` / `str`.
+    fn index_by_unsized_impl(
+        &mut self,
+        span: Span,
+        whole: Expr,
+        index: Expr,
+    ) -> Option<Operand>
+        requires { HasExpr self.old.cx whole × HasExpr self.old.cx index }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasOperand self.new.cx) }
+    {
+        if !self.cx.settings().unsized_syntax {
+            return None;
+        }
+        let whole_ty = self.cx.ty(whole);
+        let access = self.wide_access(whole_ty)?;
+        let actual_access = match self.cx.kind(whole) {
+            ExprKind::Elements(owner)
+                if access == Access::Unique && !self.is_mutable_place(owner) =>
+            {
+                Access::Shared
+            }
+            _ => access,
+        };
+        let shared = self.as_shared(whole_ty);
+        let index_ty = self.cx.ty(index);
+        let index_head = self.head(index_ty);
+
+        let mut picked = None;
+        let mut is_mut_call = false;
+        if actual_access == Access::Unique
+            && let Some(mut_trait) = self.cx.lang(LangItem::IndexMut)
+            && let Ok(cands) = self.cx.unsized_methods(mut_trait, shared, "index_mut")
+        {
+            for &cand in cands.as_slice() {
+                if self.unsized_index_matches(cand, index_head) {
+                    picked = Some(cand);
+                    is_mut_call = true;
+                    break;
+                }
+            }
+        }
+        if picked.is_none()
+            && let Some(idx_trait) = self.cx.lang(LangItem::Index)
+            && let Ok(cands) = self.cx.unsized_methods(idx_trait, shared, "index")
+        {
+            for &cand in cands.as_slice() {
+                if self.unsized_index_matches(cand, index_head) {
+                    picked = Some(cand);
+                    break;
+                }
+            }
+        }
+        let method = picked?;
+        let slice_arg = if matches!(self.cx.kind(whole), ExprKind::Elements(_)) {
+            let arg_ty = if is_mut_call { whole_ty } else { shared };
+            self.cx.add(ExprKind::Reborrow(whole), arg_ty, span)
+        } else if !is_mut_call && whole_ty != shared {
+            self.coerce(whole, shared)
+        } else if is_mut_call {
+            self.cx.add(ExprKind::Reborrow(whole), whole_ty, span)
+        } else {
+            whole
+        };
+
+        let mut types = base::SmallVec::new();
+        let matched = self
+            .cx
+            .method_arguments(method.item, method.signature.owner(), shared, &mut types);
+        if matched.is_none() {
+            types = self.cx.fresh_arguments(method.item);
+        }
+        self.cx
+            .require_bounds_from(method.item, matched.unwrap_or(0), types.as_slice());
+        let sig_children = method.item.table().children_at(method.signature.ty());
+        let (&ret_raw, &self_raw, &idx_raw) = (
+            sig_children.first()?,
+            sig_children.get(1)?,
+            sig_children.get(2)?,
+        );
+        let ret_ty = self.instantiate(span, method.item, ret_raw, types.as_slice());
+        let self_ty = self.instantiate(span, method.item, self_raw, types.as_slice());
+        let idx_ty = self.instantiate(span, method.item, idx_raw, types.as_slice());
+        self.expect(span, self.cx.ty(slice_arg), self_ty);
+        self.expect(span, index_ty, idx_ty);
+        let callee = crate::Callee::Item(
+            method.item.id(),
+            self.add_instance(method.item, types.as_slice()),
+        );
+        let operands = self.cx.add_exprs(&[slice_arg, index]);
+        let call = self.cx.add(ExprKind::Call(callee, operands), ret_ty, span);
+        if let Some((_, out)) = self.cx.as_reference(ret_ty) {
+            Some(Operand::sized(self.pointee(call, out)))
+        } else if self.wide_access(ret_ty).is_some() {
+            Some(Operand::not_sized(call))
+        } else {
+            None
+        }
+    }
+
+    fn unsized_index_matches(&self, method: resolve::Method<'_>, index_head: Head) -> bool {
+        let Some(&idx_param) = method.item.table().children_at(method.signature.ty()).get(2) else {
+            return false;
+        };
+        let param_head = method.item.table().head_at(idx_param);
+        param_head == index_head || matches!(param_head, Head::Parameter(_))
+    }
+
+    fn index_by_slice_index_of(
+        &mut self,
+        span: Span,
+        whole: Expr,
+        access: Access,
+        element: Ty,
+        index: Expr,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx whole × HasTy self.old.cx element × HasExpr self.old.cx index }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let trait_id = ItemId::root("core")
+            .child("slice")
+            .child("index")
+            .child("SliceIndexOf");
+        self.cx.items().find_known(trait_id)?;
+        let index_ty = self.cx.ty(index);
+        let witness = self.require_trait(span, trait_id, &[index_ty, element]);
+        let actual_access = match self.cx.kind(whole) {
+            ExprKind::Elements(owner) if access == Access::Unique && !self.is_mutable_place(owner) => {
+                Access::Shared
+            }
+            _ => access,
+        };
+        let slice_arg = if matches!(self.cx.kind(whole), ExprKind::Elements(_)) {
+            let lang = if actual_access == Access::Unique {
+                LangItem::MutSlice
+            } else {
+                LangItem::RefSlice
+            };
+            let slice_ty = self.wide_type(lang, element)?;
+            self.cx.add(ExprKind::Reborrow(whole), slice_ty, span)
+        } else {
+            whole
+        };
+        let method_name = if actual_access == Access::Unique { "index_mut" } else { "index" };
+        let method_id = trait_id.child(method_name);
+        self.cx.items().find_known(method_id)?;
+        let output = self.output_of(span, trait_id, witness);
+        let ref_ty = self.cx.reference(actual_access, output);
+        let callee = crate::Callee::Item(method_id, self.cx.add_types(&[index_ty, element, witness]));
+        let operands = self.cx.add_exprs(&[index, slice_arg]);
+        let call = self.cx.add(ExprKind::Call(callee, operands), ref_ty, span);
+        Some(self.pointee(call, output))
+    }
+
+    fn is_mutable_place(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        let mut current = expr;
+        loop {
+            match self.cx.kind(current) {
+                ExprKind::Deref(inner) => {
+                    if let Some((Access::Shared, _)) = self.cx.as_reference(self.cx.ty(inner)) {
+                        return false;
+                    }
+                    if let Some((false, _)) = self.cx.as_pointer(self.cx.ty(inner)) {
+                        return false;
+                    }
+                    return true;
+                }
+                ExprKind::Field(base, _) | ExprKind::Index(base, _) => current = base,
+                _ => return true,
+            }
+        }
     }
 
     /// Of an array or a slice. Text has none.

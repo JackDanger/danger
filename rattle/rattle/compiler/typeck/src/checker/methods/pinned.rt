@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! The methods of a pinned pointer itself. A reader takes their names for those, so none of them may
 //! reach the pointee's method of the same name.
@@ -10,8 +11,8 @@ ghost { from RattleLemmas.Options use IfSome };
 use super::Pick;
 use crate::checker::Checker;
 use crate::checker::calls::Site;
-use crate::{Error, Expr, Feature};
-use base::Span;
+use crate::{Callee, Error, Expr, ExprKind, Feature};
+use base::{ItemId, Span};
 use types::{Access, Head, LangItem, Ty};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub(super) enum PinMethod {
     Set,
     IntoRef,
     GetMut,
+    GetUncheckedMut,
     GetRef,
     Unsupported,
 }
@@ -53,10 +55,17 @@ impl<'src> Checker<'src> {
         match self.lang_of(ty)? {
             LangItem::PinDyn => Some(Pointer::Unique),
             LangItem::PinBoxDyn => Some(Pointer::Boxed),
-            LangItem::PinRef => match self.lang_of(self.as_pin_ref(ty)?) {
-                Some(LangItem::MutSlice) => Some(Pointer::Unique),
-                _ => Some(Pointer::Shared),
-            },
+            LangItem::PinRef => {
+                let inner = self.as_pin_ref(ty)?;
+                match self.lang_of(inner) {
+                    Some(LangItem::MutSlice) => Some(Pointer::Unique),
+                    Some(LangItem::RefSlice) => Some(Pointer::Shared),
+                    _ if matches!(self.cx.head(inner), Head::Reference(Access::Shared)) => {
+                        Some(Pointer::Shared)
+                    }
+                    _ => Some(Pointer::Boxed),
+                }
+            }
             _ => None,
         }
     }
@@ -131,6 +140,20 @@ impl<'src> Checker<'src> {
             PinMethod::AsRef | PinMethod::IntoRef => Some(self.pin_shared(span, place)),
             // Elaboration requires `Unpin`, as it does for `&mut *pointer`.
             PinMethod::GetMut => Some(self.borrow(Access::Unique, place)),
+            PinMethod::GetUncheckedMut => {
+                if !self.is_unsafe {
+                    self.report(span, Error::NeedsUnsafe);
+                }
+                let (Access::Pinned, pointee) = self.cx.as_reference(ty)? else {
+                    return None;
+                };
+                let target = ItemId::root("core").child("marker").child("pin_get_unchecked_mut");
+                self.cx.items().find_known(target)?;
+                let callee = Callee::Item(target, self.cx.add_types(&[pointee]));
+                let operands = self.cx.add_exprs(&[pointer]);
+                let out_ty = self.cx.reference(Access::Unique, pointee);
+                Some(self.cx.add(ExprKind::Call(callee, operands), out_ty, span))
+            }
             PinMethod::GetRef => Some(self.borrow(Access::Shared, place)),
             PinMethod::Set | PinMethod::Unsupported => None,
         }
@@ -146,7 +169,6 @@ fn method_named(pointer: Pointer, name: &str) -> Option<PinMethod> {
     }
     match pointer {
         Pointer::Shared if name == "get_ref" => Some(PinMethod::GetRef),
-        Pointer::Shared if name == "map_unchecked" => Some(PinMethod::Unsupported),
         Pointer::Shared | Pointer::Boxed if name == "clone" || name == "to_owned" => Some(
             PinMethod::Unsupported,
         ),
@@ -156,8 +178,7 @@ fn method_named(pointer: Pointer, name: &str) -> Option<PinMethod> {
         Pointer::Boxed => None,
         _ if name == "into_ref" => Some(PinMethod::IntoRef),
         _ if name == "get_mut" => Some(PinMethod::GetMut),
-        _ if name == "as_deref_mut" || name == "get_unchecked_mut" || name == "map_unchecked_mut" =>
-            Some(PinMethod::Unsupported),
+        _ if name == "get_unchecked_mut" => Some(PinMethod::GetUncheckedMut),
         _ => None,
     }
 }

@@ -100,13 +100,74 @@ fn outline_without_stage<'a>(
     let keys = keys_of(&mut scope, entry)?;
     let written = declare_generics(&mut scope, types, entry, source, &keys)?;
     let (mut table, generics) = scope.export(types);
-    let mut it = definition(&mut scope, entry, ProofView::Plain, Vec::new())?;
+    let mut variants = Vec::new();
+    if scope.settings().unsized_syntax
+        && generics.parameters().is_empty()
+        && generics.lifetimes().is_empty()
+        && !is_union(entry)
+        && repr::transparent(entry)?.is_some()
+        && let WrittenType::Struct(written_struct) = source
+        && let Some(dst_variant) = transparent_slice_outline(&mut scope, types, written_struct, &mut table)?
+    {
+        variants.push(dst_variant);
+    }
+    let mut it = definition(&mut scope, entry, ProofView::Plain, variants)?;
     // Its derived impls assume these, and come before its fields.
     if has_bounds || scope.may_name_family(types) {
         scope.enter_type(types, entry.path.id());
         it.set_bounds(other_bounds(&mut scope, types, &written, &keys, &mut table)?);
     }
     finish_type(definitions.items(), entry, table, generics, it)
+}
+
+/// Resolves a single `[Elem]` field on a `#[repr(transparent)]` struct during `type_outline`
+/// so impl headers and signatures see it as a custom slice DST immediately.
+fn transparent_slice_outline<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: syntax::Struct<'a>,
+    table: &mut Interner,
+) -> Outcome<Option<Variant>>
+    requires { IsReady scope.old types.old }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures grows { IfOk result (λ _. Grows table.old.table table.new.table) }
+{
+    let (form, list) = match written.fields() {
+        Fields::Tuple(list) => (Form::Tuple, list),
+        Fields::Named(list) => (Form::Braces, list),
+        Fields::Unit => return Ok(None),
+    };
+    let marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
+    if scope.items().find_known(marker).is_none() {
+        return Ok(None);
+    }
+    for index in 0..list.len() {
+        if let FieldKind::Real { name, ty: field_ty, .. } = list.element(index).kind()
+            && let syntax::TypeKind::Slice(element) = field_ty.kind()
+        {
+            let elem = scope.ty(types, element)?;
+            let wrapped = types.make(Head::Named(marker), &[], &[elem]);
+            let interned = intern(types, wrapped, table);
+            let field_name = match name {
+                Some(ident) => Name::new(ident.as_str()),
+                None => Name::new(&index.to_string()),
+            };
+            let field = Field::new(
+                field_name,
+                checked::to_u32(index),
+                Visibility::Public,
+                false,
+                interned,
+            );
+            return Ok(Some(Variant::new(
+                Name::new(written.name().as_str()),
+                form,
+                vec![field],
+                false,
+            )));
+        }
+    }
+    Ok(None)
 }
 
 fn with_stage(item: Item, has_stage: bool, stage: u64) -> Item
@@ -564,6 +625,7 @@ impl<'a> Variants<'a> {
         let variants = match source {
             WrittenType::Struct(it) => {
                 let is_union = is_union(entry);
+                let is_transparent = repr::transparent(entry)?.is_some();
                 if is_union {
                     check_union_fields(it)?;
                     check_union_repr(entry)?;
@@ -574,6 +636,7 @@ impl<'a> Variants<'a> {
                     it.fields(),
                     entry.item.attributes(),
                     false,
+                    is_transparent && !is_union,
                 )?;
                 if is_union {
                     self.split_union();
@@ -599,6 +662,7 @@ impl<'a> Variants<'a> {
                 variant.fields(),
                 variant.attributes(),
                 true,
+                false,
             )?;
         }
         Ok(discriminants)
@@ -640,6 +704,7 @@ impl<'a> Variants<'a> {
         written: Fields<'a>,
         attributes: Attributes<'a>,
         is_in_enum: bool,
+        is_transparent_struct: bool,
     ) -> Outcome<()>
         requires ready { IsReady self.old.scope types.old }
         requires variants { HasVariants self.old.table.table self.old.variants }
@@ -685,7 +750,7 @@ impl<'a> Variants<'a> {
                     .ok_or((written.span(), Error::InvalidVisibility))?;
                 if (is_in_order | (visibility == Visibility::Public)) == wants_public {
                     let name = field_name(name, position, written.span(), &fields)?;
-                    let ty = self.field_type(types, written)?;
+                    let ty = self.field_type(types, written, is_transparent_struct)?;
                     push_field(
                         Field::new(name, position, visibility, is_pinned, ty),
                         &mut fields,
@@ -727,7 +792,12 @@ impl<'a> Variants<'a> {
         }
     }
 
-    fn field_type(&mut self, types: &mut Inference, written: syntax::Type<'a>) -> Outcome<Ty>
+    fn field_type(
+        &mut self,
+        types: &mut Inference,
+        written: syntax::Type<'a>,
+        is_transparent_struct: bool,
+    ) -> Outcome<Ty>
         requires { IsReady self.old.scope types.old }
         ensures keeps { Declares self.old.scope self.new.scope types.old types.new }
         ensures has { IfOk result (Has self.new.table.table) }
@@ -735,6 +805,17 @@ impl<'a> Variants<'a> {
         ensures variants { self.new.variants ≡ self.old.variants }
         ensures traits { KeepsTraits self.old.table.table self.new.table.table }
     {
+        if is_transparent_struct
+            && self.scope.settings().unsized_syntax
+            && let syntax::TypeKind::Slice(element) = written.kind()
+        {
+            let marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
+            if self.scope.items().find_known(marker).is_some() {
+                let elem = self.scope.declared_type(types, element)?;
+                let ty = types.make(Head::Named(marker), &[], &[elem]);
+                return Ok(intern(types, ty, &mut self.table));
+            }
+        }
         let ty = self.scope.declared_type(types, written)?;
         Ok(intern(types, ty, &mut self.table))
     }

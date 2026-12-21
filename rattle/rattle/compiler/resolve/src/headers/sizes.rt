@@ -29,13 +29,19 @@ use walk::Preorder;
 /// Nothing holds such an impl's associated types. And it goes with its trait, so that every crate that
 /// could call it has it.
 pub(super) fn check_unsized_impl(
-    _definitions: &Definitions,
+    definitions: &Definitions,
     written: syntax::Impl<'_>,
-    _trait_id: ItemId,
+    trait_id: ItemId,
 ) -> Outcome<()> {
+    let is_index = definitions.items().lang(LangItem::Index) == Some(trait_id);
+    let is_to_owned = matches!(
+        definitions.items().find(trait_id),
+        Some(it) if it.is_in_library() && it.name() == "ToOwned"
+    );
+    let is_local = definitions.is_local(trait_id);
     if written.polarity() == Polarity::Positive
         && written.name().is_none()
-        && !has_other_members(written)
+        && (!has_other_members(written) || is_index || is_to_owned || is_local)
     {
         Ok(())
     } else {
@@ -180,6 +186,16 @@ pub(super) fn unsized_deref<'a>(
         }
     }
 
+    if lang == Some(LangItem::Index)
+        && !scope.has_unsized_self
+        && scope.settings().unsized_syntax
+        && let Some(output) = only_output(written)
+        && scope.is_text_or_slice(output)
+        && let Some(&idx_ty) = types.children(bound.ty).get(1)
+    {
+        return Ok(Some(index_to(scope, types, self_ty, idx_ty, output)?));
+    }
+
     if lang == Some(LangItem::Deref)
         && let Some(target) = only_target(written)
     {
@@ -187,7 +203,9 @@ pub(super) fn unsized_deref<'a>(
             return Ok(Some(deref_to(scope, types, self_ty, target)?));
         }
         if scope.settings().unsized_syntax
-            && (scope.unsized_name(target).is_some() || scope.bare_dyn(target).is_some())
+            && (scope.unsized_name(target).is_some()
+                || scope.bare_dyn(target).is_some()
+                || scope.custom_dst(types, target).is_some())
         {
             return Ok(Some(deref_unsized_to(scope, types, self_ty, target)?));
         }
@@ -213,6 +231,12 @@ fn deref_unsized_to<'a>(
     } else if let Some(bounds) = scope.bare_dyn(target) {
         scope.set_elision(Elision::Forbidden);
         scope.shared_dyn_at(types, span, lifetime, bounds)?
+    } else if let Some((dst, elem)) = scope.custom_dst(types, target) {
+        let ref_id = ItemId::root("core").child("slice").child("CustomDstRef");
+        if scope.items().find_known(ref_id).is_none() {
+            return Err((span, Error::Unsized));
+        }
+        types.make(Head::Named(ref_id), &[lifetime], &[dst, elem])
     } else {
         return Err((span, Error::Unsized));
     };
@@ -256,6 +280,65 @@ fn deref_to<'a>(
         return Err((span, Error::UnknownMember));
     };
     Ok(bound.like(with_binding(types, bound.ty, part, element)))
+}
+
+fn index_to<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    self_ty: Ty,
+    idx_ty: Ty,
+    output: Type<'a>,
+) -> Outcome<TraitBound>
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table self_ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (IsBound (items_of scope.old) types.new.table) }
+{
+    let span = output.span();
+    let ops_idx = ItemId::root("core").child("ops").child("index");
+    let syntax::TypeKind::Slice(inner) = output.kind() else {
+        let trait_id = ops_idx.child("IndexStr");
+        if scope.items().find_known(trait_id).is_none() {
+            return Err((span, Error::Unsized));
+        }
+        return Ok(TraitBound::new(scope.items(), types, trait_id, &[self_ty, idx_ty]));
+    };
+
+    let trait_id = ops_idx.child("IndexSlice");
+    if scope.items().find_known(trait_id).is_none() {
+        return Err((span, Error::Unsized));
+    }
+    scope.set_elision(Elision::Forbidden);
+    let element = scope.ty(types, inner)?;
+    let bound = TraitBound::new(scope.items(), types, trait_id, &[self_ty, idx_ty]);
+    let Some(part) = scope.definitions().part_named(bound.trait_id, "Elem") else {
+        return Err((span, Error::UnknownMember));
+    };
+    Ok(bound.like(with_binding(types, bound.ty, part, element)))
+}
+
+fn only_output(written: syntax::Impl<'_>) -> Option<Type<'_>> {
+    let mut found = None;
+    for index in 0..written.members().len() {
+        let member = written.members().element(index);
+        if let Written::TypeAlias {
+            name,
+            generics,
+            ty,
+            ..
+        } = member.kind()
+        {
+            if found.is_some()
+                || name.as_str() != "Output"
+                || !generics.is_empty()
+                || check_plain_type(member).is_err()
+            {
+                return None;
+            }
+            found = Some(ty?);
+        }
+    }
+    found
 }
 
 fn lang_bound(

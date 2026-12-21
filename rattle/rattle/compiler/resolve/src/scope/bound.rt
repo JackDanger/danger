@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! Written bounds.
 
@@ -177,12 +178,91 @@ impl<'a> Scope<'a> {
         ensures keeps { Continues self.old self.new types.old types.new }
         ensures has { IfOk result (IsBound (items_of self.old) types.new.table) }
     {
+        if let Some(custom) = self.custom_dst_bound(types, subject, path, lifetimes)? {
+            return Ok(custom);
+        }
         let bound = self.open_bound(path, lifetimes, false)?;
         let inside = self.subject_inside(types, subject)?;
         Ok(TraitBound {
             trait_id: bound.item.id(),
             ty: self.resolve(types, Task::Bound(bound, inside))?,
         })
+    }
+
+    fn custom_dst_bound(
+        &mut self,
+        types: &mut Inference,
+        subject: Subject<'a>,
+        path: Path<'a>,
+        lifetimes: Option<List<'a, Ident<'a>>>,
+    ) -> Outcome<Option<TraitBound>>
+        requires ready { IsReady self.old types.old }
+        requires subject { HasSubject types.old.table subject }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (λ it. IfSome it (IsBound (items_of self.old) types.new.table)) }
+    {
+        if !self.settings().unsized_syntax {
+            return Ok(None);
+        }
+        let is_shadowed = self
+            .parameter_named(path.segments().element(0).name().as_str())
+            .is_some();
+        if is_shadowed {
+            return Ok(None);
+        }
+        let Ok(Target::Item(id)) = self.whole_path(path, Namespace::Types) else {
+            return Ok(None);
+        };
+        let refs = ItemId::root("core").child("convert").child("references");
+        let borrow = ItemId::root("std").child("lang").child("rust").child("borrow");
+        let rust_traits = ItemId::root("core").child("lang").child("rust").child("traits");
+        let target_id = if id == refs.child("AsRef") {
+            refs.child("AsCustomDst")
+        } else if id == refs.child("AsMut") {
+            refs.child("AsMutCustomDst")
+        } else if self.items().lang(LangItem::LooseBorrow) == Some(id) {
+            borrow.child("BorrowCustomDst")
+        } else if id == borrow.child("BorrowMut") {
+            borrow.child("BorrowMutCustomDst")
+        } else if self.items().lang(LangItem::LoosePartialEq) == Some(id) {
+            rust_traits.child("LoosePartialEqCustomDst")
+        } else if self.items().lang(LangItem::LoosePartialOrd) == Some(id) {
+            rust_traits.child("LoosePartialOrdCustomDst")
+        } else {
+            return Ok(None);
+        };
+        if self.items().find_known(target_id).is_none() {
+            return Ok(None);
+        }
+        let segment = last_segment(path);
+        let SegmentArguments::Angle(written) = segment.arguments() else {
+            return Ok(None);
+        };
+        if written.len() != 1 {
+            return Ok(None);
+        }
+        let GenericArgument::Type(arg) = written.element(0) else {
+            return Ok(None);
+        };
+        let Some((dst, elem)) = self.custom_dst(types, arg) else {
+            return Ok(None);
+        };
+        let binder = self.open_binder(path.span(), lifetimes)?;
+        let inside = self.subject_inside(types, subject)?;
+        let mut arguments = Arguments::new();
+        arguments.extend(&[inside, dst, elem]);
+        let open = OpenBound {
+            item: at(path.span(), self.item(target_id))?,
+            is_form: true,
+            path,
+            binder,
+            is_in_dyn: false,
+            has_inner_bounds: false,
+        };
+        Ok(Some(TraitBound {
+            trait_id: target_id,
+            ty: self.close_bound(types, open, &arguments)?,
+        }))
     }
 
     /// The same, but it passes over any `Name: Bound` among the arguments.
