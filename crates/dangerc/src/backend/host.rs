@@ -1,6 +1,7 @@
 //! Resolve Rattle once, before reading or transferring any project files.
 //! An explicit remote shell owns its configuration. Never echo the command
 //! (it can contain credentials) or look for executables in the input project.
+use super::locations::Locations;
 use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ pub(crate) struct BuildHost {
     shell: String,
     environment: Vec<(&'static str, PathBuf)>,
     pub(crate) place: String,
+    locations: Option<Locations>,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +150,7 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
                     place: "on DANGER_BUILD_HOST".into(),
                     shell,
                     environment: Vec::new(),
+                    locations: None,
                 });
             }
         }
@@ -239,7 +242,32 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
         Self {
             shell: "bash -s".into(),
             environment,
+            locations: None,
             place: format!("with the toolchain in {}", root.display()),
+        }
+    }
+
+    pub(super) fn with_locations(mut self, locations: Locations) -> Self {
+        self.locations = Some(locations);
+        self
+    }
+
+    pub(crate) fn with_packages(
+        self,
+        stem: &str,
+        prepared: PathBuf,
+        origins: std::collections::HashMap<String, PathBuf>,
+    ) -> Self {
+        self.with_locations(Locations::cargo(stem, prepared, origins))
+    }
+
+    pub(super) fn translate_case(&self, text: &mut String) {
+        if let Some(locations) = &self.locations {
+            let mut bytes = std::mem::take(text).into_bytes();
+            locations.rewrite(&mut bytes);
+            // Every replacement is a UTF-8 string. Unchanged bytes come
+            // from the complete lines of the original String.
+            *text = String::from_utf8(bytes).expect("translated diagnostics are UTF-8");
         }
     }
 
@@ -273,6 +301,10 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
             }
             Capture::Stream => {}
         }
+        let translate_stream = self.locations.is_some() && !matches!(capture, Capture::Both);
+        if translate_stream {
+            command.stderr(Stdio::piped());
+        }
         let mut child = command
             .spawn()
             .map_err(|e| format!("cannot start the shell for Rattle {}: {e}", self.place))?;
@@ -283,9 +315,27 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
         // Read stdout while the host consumes the script. A full pipe in either
         // direction must not deadlock large source trees or long diagnostics.
         let writer = std::thread::spawn(move || stdin.write_all(script.as_bytes()));
-        let output = child
+        let reader = if translate_stream {
+            self.locations
+                .clone()
+                .zip(child.stderr.take())
+                .map(|(locations, stderr)| {
+                    std::thread::spawn(move || locations.stream(stderr, std::io::stderr()))
+                })
+        } else {
+            None
+        };
+        let mut output = child
             .wait_with_output()
             .map_err(|e| format!("build shell failed {}: {e}", self.place))?;
+        if let Some(reader) = reader {
+            reader
+                .join()
+                .map_err(|_| "reading compiler diagnostics failed")?
+                .map_err(|e| format!("cannot show compiler diagnostics: {e}"))?;
+        } else if let Some(locations) = &self.locations {
+            locations.rewrite(&mut output.stderr);
+        }
         let sent = writer
             .join()
             .map_err(|_| "sending the build script failed")?;

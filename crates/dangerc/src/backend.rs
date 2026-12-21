@@ -1,6 +1,7 @@
 mod batch;
 pub(crate) use batch::Results as CheckResults;
 mod host;
+mod locations;
 mod remote;
 pub(super) use remote::RemoteBuild;
 pub(crate) use host::{BuildHost, Capture};
@@ -228,7 +229,9 @@ impl Build<'_> {
         };
         let proof = if self.verdict { "-verdict" } else { "" };
         let name = self.crate_name;
-        let build_dir = format!("$builds/{name}-{}-{}{}{proof}.XXXXXX", self.backend.name(), self.target.name(), release.replace(" --", "-"));
+        let stem = format!("{name}-{}-{}{}{proof}", self.backend.name(), self.target.name(), release.replace(" --", "-"));
+        let build_dir = format!("$builds/{stem}.XXXXXX");
+        let host = host.with_locations(locations::Locations::standalone(&stem, name, self.source, self.project_root));
         let mut script = format!(
             "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"{build_dir}\")\n\
              trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
@@ -469,14 +472,21 @@ fn validate_feature_name(kind: &str, name: &str) -> Result<(), String> {
 }
 
 impl Explore<'_> {
+    fn host(&self) -> Result<BuildHost, String> {
+        let stem = format!("explore-{}", self.crate_name);
+        Ok(BuildHost::choose()?.with_locations(locations::Locations::standalone(
+            &stem, self.crate_name, self.source, self.project_root,
+        )))
+    }
+
     pub fn run(&self) -> Result<ExploreOutput, String> {
-        let host = BuildHost::choose()?;
+        let host = self.host()?;
         let output = host.run(self.build_script()?, if self.stream { Capture::Stream } else { Capture::Both })?;
         Ok(output.into())
     }
 
     pub(crate) fn run_cases(&self, cases: &[crate::cli::report::Case]) -> Result<CheckResults, String> {
-        let host = BuildHost::choose()?;
+        let host = self.host()?;
         let (setup, run) = self.script_parts("\"$@\"")?;
         host.check_cases(setup, &run, self.crate_name, cases)
     }

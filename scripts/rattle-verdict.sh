@@ -177,7 +177,7 @@ if [[ -n $check ]]; then
   in_kit typing --crate-name "$name" --output "$work/$name.typed" --threads 8 \
     "${logic[@]}" "${contracts[@]}" "$work/theorem"
   printf 'compiled\n' > "$output"
-  echo "danger: $name passed crate proofs and MIR typing (kit $(basename "$kit")). No executable linked." >&2
+  echo "danger: checked $name contracts, theorem and MIR typing with kit $(basename "$kit")" >&2
   exit 0
 fi
 in_kit verdict --crate-name "$name" "${options[@]}" --output "$work/verdict" --threads 12 \

@@ -93,9 +93,14 @@ impl BuildHost {
                 hint.trim()
             ));
         }
-        decode(&output.stdout, cases.len()).ok_or_else(|| {
-            "incomplete or invalid MIR test results. Keep build host banners on stderr and check `danger doctor --probe`.".into()
-        })
+        // Wait until after decoding the byte-counted frames to rewrite locations.
+        let mut results = decode(&output.stdout, cases.len()).ok_or(
+            "incomplete or invalid MIR test results. Keep build host banners on stderr and check `danger doctor --probe`."
+        )?;
+        for (case, _) in &mut results {
+            self.translate_case(&mut case.stderr);
+        }
+        Ok(results)
     }
 }
 

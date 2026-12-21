@@ -1382,7 +1382,14 @@ fn rattle_library_checks_select_the_right_source_and_require_confirmation() {
         &["build", "app/src/lib.rt"],
     ] {
         let (msg, line) = check(args);
-        assert!(msg.contains("compiled without proofs"), "{msg}");
+        assert!(
+            msg.contains(if args[0] == "check" {
+                "Type check passed"
+            } else {
+                "compiled without proofs"
+            }),
+            "{msg}"
+        );
         assert!(
             line.contains("src/lib.rt") && line.contains("rattle-build.sh"),
             "{line}"
@@ -1410,4 +1417,35 @@ fn rattle_library_checks_select_the_right_source_and_require_confirmation() {
         .output()
         .unwrap();
     assert!(error(denied).contains("did not confirm"));
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_diagnostics_use_the_local_path_without_disclosing_it_to_the_host() {
+    let p = Project::new("diagnostic-private");
+    p.file("my work/odd name.rt", "fn main() {}");
+    let shell = r#"cat > request; printf 'error: bad type\n --> /tmp/odd_name-rattle-x86_64.aA19bb/odd_name.rt:1:5\n' >&2; exit 1"#;
+    let failure = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", shell)
+        .args(["build", "my work/odd name.rt"])
+        .output()
+        .unwrap();
+    let msg = error(failure);
+    assert!(msg.contains(" --> my work/odd name.rt:1:5"), "{msg}");
+    assert!(!msg.contains("/tmp/odd_name-rattle-"), "{msg}");
+    let sent = fs::read_to_string(p.0.join("request")).unwrap();
+    assert!(!sent.contains("diagnostic-private"));
+    assert!(!sent.contains("my work/"));
+    let shell = r#"cat >/dev/null; printf 'error: bad type\n --> /tmp/explore-odd_name.aAbb65/odd_name.rt:2:5\n' >&2; exit 2"#;
+    let result = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", shell)
+        .args(["check", "my work/odd name.rt", "--json"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert!(json.contains("my work/odd name.rt:2:5"), "{json}");
+    assert!(!json.contains("/tmp/explore-"));
 }

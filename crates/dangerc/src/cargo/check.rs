@@ -251,7 +251,7 @@ pub(crate) fn prepare_check(
     let execute =
         format!("bash \"$dir/cargo-check.sh\"{rust_flag}{fine_flag} \"$dir\" --{extra_args}\n");
     Ok(CheckProgram {
-        host,
+        host: host.with_packages(&format!("cargo-check-{program}"), prepared.dir, prepared.origins),
         program: prepared.program,
         setup,
         execute,

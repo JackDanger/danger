@@ -415,6 +415,7 @@ fn base64(bytes: &[u8]) -> String {
 
 struct Prepared {
     dir: PathBuf,
+    origins: HashMap<String, PathBuf>,
     program: String,
     expansions: usize,
 }
@@ -437,11 +438,13 @@ fn prepare(
     let mut crates = String::new();
     let mut options: Vec<String> = Vec::new();
     let mut expanders = HashMap::new();
+    let mut origins = HashMap::new();
     let mut expansions = 0;
     let last_index = units.len().saturating_sub(1);
     for (unit_index, unit) in units.iter().enumerate() {
         let package: &Package = graph.package(&unit.package)?;
         let copy = dir.join("units").join(&unit.name);
+        origins.insert(unit.name.clone(), package.dir.clone());
         stage::package(&package.dir, &copy, &unit.target.root, work)?;
         let relative = unit.target.root.strip_prefix(&package.dir).map_err(|_| format!("{}'s root {} is outside its folder", package.name, unit.target.root.display()))?.to_path_buf();
         let root_folder = relative.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -547,7 +550,7 @@ fn prepare(
     std::fs::write(dir.join("crates.tsv"), crates).map_err(|e| format!("cannot write crates.tsv: {e}"))?;
     std::fs::write(dir.join("options.txt"), options.join("\n") + "\n").map_err(|e| format!("cannot write options.txt: {e}"))?;
     let program = units.last().map(|unit| unit.name.clone()).ok_or("the package has no crate to build")?;
-    Ok(Prepared { dir, program, expansions })
+    Ok(Prepared { dir, origins, program, expansions })
 }
 
 /// Sends the prepared crates to the build host, builds them there, and returns what the build
@@ -599,7 +602,7 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
         base64(&bytes)
     );
     Ok(backend::RemoteBuild {
-        host,
+        host: host.with_packages(&format!("cargo-{program}"), prepared.dir.clone(), prepared.origins.clone()),
         script,
         output: format!("{program}.out"),
         description: format!("{} build of {program}", request.backend.name()),

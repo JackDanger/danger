@@ -598,8 +598,12 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     let edition = invocation.edition.as_deref().unwrap_or("2021");
     if library && backend != Backend::Rustc {
         build.compile_library(edition, invocation.verbose)?;
-        let scope = if verdict { "crate proofs checked" } else { "compiled without proofs" };
-        println!("{}: Rattle library {scope}. No executable linked.", direct.source.display());
+        if invocation.command == "check" {
+            println!("Type check passed for {}. No executable linked.", invocation.file.display());
+        } else {
+            let scope = if verdict { "crate proofs checked" } else { "compiled without proofs" };
+            println!("{}: Rattle library {scope}. No executable linked.", invocation.file.display());
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if invocation.on_host { return build.execute(edition, &invocation.passthrough); }
