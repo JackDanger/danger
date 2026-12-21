@@ -17,6 +17,7 @@ const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
     Rustc,
+    Go,
     Rattle,
     RattleO3,
     Llvm,
@@ -26,16 +27,18 @@ impl Backend {
     pub fn parse(name: &str) -> Result<Backend, String> {
         match name {
             "rustc" => Ok(Backend::Rustc),
+            "go" => Ok(Backend::Go),
             "rattle" => Ok(Backend::Rattle),
             "rattle-o3" => Ok(Backend::RattleO3),
             "llvm" => Ok(Backend::Llvm),
-            other => Err(format!("no back end {other}: use rustc, rattle, rattle-o3 or llvm")),
+            other => Err(format!("no back end {other}: use rustc, go, rattle, rattle-o3 or llvm")),
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Backend::Rustc => "rustc",
+            Backend::Go => "go",
             Backend::Rattle => "rattle",
             Backend::RattleO3 => "rattle-o3",
             Backend::Llvm => "llvm",
@@ -113,7 +116,7 @@ pub struct Build<'a> {
 /// while remote builds via `DANGER_BUILD_HOST` keep defaulting to x86-64.
 pub fn default_target(backend: Backend) -> Target {
     match backend {
-        Backend::Rustc => Target::host(),
+        Backend::Rustc | Backend::Go => Target::host(),
         Backend::Rattle | Backend::RattleO3 if BuildHost::is_local() => Target::host(),
         Backend::Rattle | Backend::RattleO3 | Backend::Llvm => Target::X86_64,
     }
@@ -122,7 +125,7 @@ pub fn default_target(backend: Backend) -> Target {
 /// A release build for x86-64 with a Rattle or LLVM back end, whose executable is compiled from the
 /// MIR that the verdict proved, carries a verdict unless `--unproved` says otherwise.
 pub fn verdict_by_default(backend: Backend, target: Target, release: bool) -> bool {
-    release && target == Target::X86_64 && backend != Backend::Rustc
+    release && target == Target::X86_64 && !matches!(backend, Backend::Rustc | Backend::Go)
 }
 
 impl Build<'_> {

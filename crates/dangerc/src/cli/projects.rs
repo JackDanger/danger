@@ -195,12 +195,15 @@ fn valid_model_name(name: &str) -> bool {
 fn create_model(cmd: &str, options: &[OsString]) -> Result<(), String> {
     let mut name: Option<String> = None;
     let mut dir = Path::new(".");
+    let mut go_mode = false;
     let mut idx = 0;
     while idx < options.len() {
         let Some(arg) = options[idx].to_str() else {
             return Err(format!("invalid UTF-8 argument for `danger {cmd} --model`"));
         };
-        if let Some(val) = arg.strip_prefix("--model=") {
+        if arg == "--go" {
+            go_mode = true;
+        } else if let Some(val) = arg.strip_prefix("--model=") {
             if name.replace(val.to_string()).is_some() {
                 return Err("pass only one model name".into());
             }
@@ -213,14 +216,14 @@ fn create_model(cmd: &str, options: &[OsString]) -> Result<(), String> {
             }
         } else if arg.starts_with('-') {
             return Err(format!(
-                "unknown option `{arg}` for `danger {cmd} --model [NAME]`"
+                "unknown option `{arg}` for `danger {cmd} --model [--go] [NAME]`"
             ));
         } else if name.is_none() {
             name = Some(arg.to_string());
         } else if dir == Path::new(".") {
             dir = Path::new(arg);
         } else {
-            return Err(format!("usage: danger {cmd} --model [NAME]"));
+            return Err(format!("usage: danger {cmd} --model [--go] [NAME]"));
         }
         idx += 1;
     }
@@ -231,7 +234,8 @@ fn create_model(cmd: &str, options: &[OsString]) -> Result<(), String> {
             "invalid model name `{raw}`: use ASCII letters, digits, and underscores (starting with a letter or `_`)"
         ));
     }
-    let file = if dir.join("Cargo.toml").is_file() || dir.join("src").is_dir() {
+    let in_go_module = go_mode || (dir.join("go.mod").is_file() && !dir.join("Cargo.toml").is_file());
+    let file = if !in_go_module && (dir.join("Cargo.toml").is_file() || dir.join("src").is_dir()) {
         let src = dir.join("src");
         fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
         src.join(format!("{stem}.dg"))
@@ -241,12 +245,20 @@ fn create_model(cmd: &str, options: &[OsString]) -> Result<(), String> {
     fs::File::create_new(&file)
         .and_then(|mut out| out.write_all(MODEL_TEMPLATE.as_bytes()))
         .map_err(|e| format!("cannot create {}: {e}", file.display()))?;
-    eprintln!(
-        "Created {}\n\nCheck this model locally (no Rattle required):\n  danger test {}\n  danger check {} --variant publish_early",
-        file.display(),
-        file.display(),
-        file.display()
-    );
+    if in_go_module {
+        let go_fn = crate::go::emit::pascal_case(stem);
+        eprintln!(
+            "Created {}\n\nCall Run{go_fn}() directly from sibling Go files, and verify or build via clean `-overlay`:\n  danger check\n  danger test\n  danger build",
+            file.display()
+        );
+    } else {
+        eprintln!(
+            "Created {}\n\nCheck this model locally (no Rattle required):\n  danger test {}\n  danger check {} --variant publish_early",
+            file.display(),
+            file.display(),
+            file.display()
+        );
+    }
     Ok(())
 }
 

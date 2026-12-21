@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn looks_like_input(path: &Path) -> bool {
-    path.file_name().is_some_and(|v| v == "Cargo.toml")
+    path.file_name()
+        .is_some_and(|v| v == "Cargo.toml" || v == "go.mod")
         || matches!(
             path.extension().and_then(|v| v.to_str()),
-            Some("rs" | "rt" | "dg")
+            Some("rs" | "rt" | "dg" | "go")
         )
         || path.join("Cargo.toml").is_file()
+        || path.join("go.mod").is_file()
         || crate::cli::rattle_entry(path).is_some()
 }
 
@@ -59,6 +61,11 @@ pub(crate) fn protect_program_args(args: &mut Vec<OsString>) -> Result<(), Strin
         args.get(command).and_then(|s| s.to_str()),
         Some("run" | "r")
     ) {
+        return Ok(());
+    }
+    let in_go = matches!(crate::cli::detect_project()?, Some(crate::cli::Project::Go(_)));
+    if in_go {
+        // Go run handles its own flags and package/program arguments in `go::dispatch`.
         return Ok(());
     }
     let mut input = false;

@@ -7,6 +7,7 @@ mod diag;
 mod demo;
 mod formal;
 mod gen;
+mod go;
 mod home;
 mod helpers;
 mod interleave;
@@ -707,6 +708,9 @@ fn drive() -> Result<ExitCode, String> {
         return Ok(result);
     }
     if let Some(result) = cli::early(&raw)? {
+        return Ok(result);
+    }
+    if let Some(result) = go::dispatch(&raw)? {
         return Ok(result);
     }
     if let Some(result) = cargo::dispatch(&mut raw)? {

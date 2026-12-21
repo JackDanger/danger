@@ -1,7 +1,7 @@
 //! Short, command-specific help. These pages also work without Cargo, a
 //! manifest, a cache directory, or access to the build host.
 
-const OVERVIEW: &str = "Compile Rust and Rattle programs and check concurrent Danger models.
+const OVERVIEW: &str = "Compile Rust, Go and Rattle programs and check concurrent Danger models.
 
 Usage: danger [+TOOLCHAIN] <COMMAND> [OPTIONS]
 
@@ -13,11 +13,11 @@ Start here
   toolchain  Install or inspect the prebuilt Rattle + LLVM toolchain
 
 Work on a project
-  build, b   Compile a Cargo project or a .rs, .rt or .dg file
+  build, b   Compile a Cargo or Go project, or a .rs, .go, .rt or .dg file
   run, r     Build and run a program, passing arguments after --
-  check, c   Type-check Rust or explore a concurrent model
-  test, t    Run Rust tests or compare model results with expect lines
-  emit       Write the Rust generated from a .dg model
+  check, c   Type-check Rust or model-check Go and .dg concurrency
+  test, t    Run Rust/Go tests or compare model results with expect lines
+  emit       Write the Rust or Go (--go) generated from a .dg model
   cargo      Pass commands and options directly to Cargo
 
 More tools
@@ -27,6 +27,7 @@ More tools
 Try it
   danger demo
   danger build --release
+  danger check main.go
   danger example counter -o counter.dg
   danger check counter.dg --variant racy
 
@@ -47,6 +48,7 @@ the library. Rattle library builds check the crate without linking.
 
 Backends  --backend NAME
   rustc       Local Rust compiler (default for Cargo, .rs and .dg)
+  go          Local Go compiler (default for go.mod and .go; compiles .dg via -overlay)
   rattle      Rattle native code for Linux or Apple Silicon (default for .rt)
   rattle-o3   Optimized Rattle code (default for .rt --release)
   llvm        Rattle MIR through LLVM for x86-64 or ARM64 Linux
@@ -130,13 +132,16 @@ const CHECK: &str = "Type-check Rust or explore the schedules of a concurrent pr
 Usage: danger check [PATH] [OPTIONS] [-- EXPLORER_OPTIONS...]
 
   Rust          Run cargo check or type-check a standalone .rs file
+  Go            Exhaustively check goroutines, channels, mutexes, WaitGroups & races
   Danger .dg    Explore one model locally, including its invariants
   Rattle .rt    Explore a program or type-check a library with Rattle
   Mixed Cargo   Explore the default case of every .dg model in src/
                 Cargo-only options such as --locked select cargo check.
+  Mixed Go      Check both .dg models and Go concurrency (use --go for Go only)
 
 Model options
   --cargo           Force cargo check, even in a mixed project
+  --go              Force Go checking, even in a mixed project
   --lib             Type-check a library (automatic for lib.rs and lib.rt)
   --edition YEAR    Rust edition of a standalone .rs file (default 2021)
   --variant NAME    Enable a declared variant (repeatable)
@@ -179,6 +184,7 @@ violation counts as a successful test. Use danger check for its trace.
 
 Model options
   --cargo           Force cargo test, even in a mixed project
+  --go              Force `go test` (with `.dg` overlay), even in a mixed project
   --list            Show expected verdicts and replay commands without
                     compiling or contacting a build host
   --quick           Skip expectations marked #[slow]
@@ -201,6 +207,7 @@ Model options
 const BACKENDS: &str = "Choose a compiler with danger build --backend NAME.
 
   rustc       Installed Cargo and rustc. Works on the host platform.
+  go          Installed Go toolchain. Supports `go build -overlay` and GOOS/GOARCH.
   rattle      Native builds for Linux or Apple Silicon.
   rattle-o3   Rattle native builds with -O3.
   llvm        Rattle MIR through mir-llvm for x86-64 or ARM64 Linux.
@@ -302,7 +309,7 @@ rustc, tree and update. Use danger help build for compiler selection.",
         "demo" => "See a lost update in the bundled counter model.\n\nUsage: danger demo [--trace | --source]\n\n  --trace    Show the complete failing schedule\n  --source   Print the exact .dg source without compiling it\n\nThe demo succeeds when the atomic variant passes and the racy one fails.",
         "example" => "Browse bundled Danger models or save one to edit.\n\nUsage: danger example [NAME] [--path | -o FILE]\n\n  danger example                       List models\n  danger example counter               Print the source\n  danger example counter --path        Print the installed source path\n  danger example counter -o count.dg   Create a new file without overwriting\n  danger test count.dg                 Check all its expectations",
         "doctor" => "Inspect the current project and toolchain.\n\nUsage: danger doctor [--backend NAME] [--probe] [--json]\n\nChecks the runtime and tools for the current project. Rattle projects\nrequire Rattle. For Cargo, use --backend rattle to require that compiler\nor --backend rustc for Rust. By default this checks\nlocal configuration only. Add --probe to contact the Rattle host and\ncheck the compiler, libraries and optional tools without sending source.",
-        "emit" => "Write the native Rust program and its model checker.\n\nUsage: danger emit FILE.dg [--model NAME]\n\nPrints the generated crate directory. The native program is NAME.rs and\nthe checker is src/check.rs. DANGER_TARGET_DIR selects the cache root.\n\n  danger emit counter.dg",
+        "emit" => "Write the native Rust or Go (--go) program and model checker.\n\nUsage: danger emit FILE.dg [--go] [--model NAME] [--variant NAME] [-o PATH]\n\nPrints the generated crate directory (Rust) or .go file path (--go).\nDANGER_TARGET_DIR selects the cache root.\n\n  danger emit counter.dg\n  danger emit --go handoff.dg",
         "completions" => r#"Print a shell completion script. This command leaves your profile unchanged.
 
 Usage: danger completions <bash|zsh|fish|powershell>

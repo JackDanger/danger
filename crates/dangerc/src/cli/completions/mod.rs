@@ -40,11 +40,11 @@ fn names() -> String {
 
 const SHELLS: &str = "bash zsh fish powershell";
 const EXAMPLES: &str = "counter alternating_bit epoch_reclamation gzippy_ring mpmc_queue paxos peterson termination unwind_linear unwind_worker";
-const CARGO: &str = "--cargo --manifest-path --package --bin --features --no-default-features --all-features --locked --offline --frozen --target-dir --quiet --verbose --release";
+const CARGO: &str = "--cargo --go --manifest-path --package --bin --features --no-default-features --all-features --locked --offline --frozen --target-dir --quiet --verbose --release";
 const BUILD: &str = "--backend --target --target-cpu --edition --output --variant --verdict --trust-deps --unproved";
 const CHECK: &str = "--explorer --module --fine --max-states --no-liveness --json --lib --edition --workspace --all-targets";
 const VALUES: &[(&str, &str)] = &[
-    ("--backend", "rustc rattle rattle-o3 llvm"),
+    ("--backend", "rustc go rattle rattle-o3 llvm"),
     ("--explorer", "local mir"),
     ("--edition", "2015 2018 2021 2024"),
 ];
@@ -57,9 +57,9 @@ fn flags(cmd: &str) -> String {
         "run" => format!("{CARGO} {BUILD} --rattle-deps --on-host"),
         "check" => format!("{CARGO} {CHECK} --rattle-deps --model --variant --spec"),
         "test" => format!("{CARGO} {CHECK} --quick --list --no-run --no-fail-fast"),
-        "new" | "init" => "--rattle --model --lib --bin --edition --name --vcs --offline".into(),
+        "new" | "init" => "--rattle --model --go --lib --bin --edition --name --vcs --offline".into(),
         "demo" => "--source --trace".into(),
-        "emit" => "--model".into(),
+        "emit" => "--go --model --variant --output".into(),
         "doctor" => "--backend --probe --json".into(),
         "toolchain" => "--version --url --archive --sha256 --target --prefix --force".into(),
         "example" => "--path --output".into(),

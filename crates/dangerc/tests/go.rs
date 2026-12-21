@@ -1,0 +1,324 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn danger() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_danger"));
+    cmd.env_remove("DANGER_HOME");
+    cmd
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "danger-go-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, rel: &str, contents: &str) {
+        let p = self.0.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, contents).unwrap();
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn out_str(o: &Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[test]
+fn go_module_welcome_doctor_check_test_build_run_and_clean_overlay() {
+    let tmp = TempDir::new("go-app");
+    let app_dir = tmp.0.join("go_app");
+    fs::create_dir_all(&app_dir).unwrap();
+    let src_example = repo_root().join("examples/go_app");
+    for entry in fs::read_dir(&src_example).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), app_dir.join(entry.file_name())).unwrap();
+    }
+    let cache = tmp.0.join("cache");
+
+    // 1. Welcome screen detects Go module + .dg model
+    let welcome = danger()
+        .current_dir(&app_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .output()
+        .unwrap();
+    assert!(welcome.status.success(), "{}", out_str(&welcome));
+    let wtext = String::from_utf8_lossy(&welcome.stdout);
+    assert!(
+        wtext.contains("Go module with .dg models")
+            && wtext.contains("example.com/danger-go-app")
+            && wtext.contains("handoff.dg"),
+        "{wtext}"
+    );
+
+    // 2. Doctor reports go version, Go module, and .dg models
+    let doctor = danger()
+        .current_dir(&app_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(doctor.status.success(), "{}", out_str(&doctor));
+    let dtext = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        dtext.contains("Go module with .dg models")
+            && dtext.contains("go version")
+            && dtext.contains("handoff.dg"),
+        "{dtext}"
+    );
+
+    // 3. Check (human + JSON) passes on both .dg model and Go concurrency
+    let check = danger()
+        .current_dir(&app_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .arg("check")
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{}", out_str(&check));
+    let ctext = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        ctext.contains("PASS  handoff.dg") && ctext.contains("RESULT: PASS"),
+        "{ctext}"
+    );
+
+    let check_json = danger()
+        .current_dir(&app_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .args(["check", "--json"])
+        .output()
+        .unwrap();
+    assert!(check_json.status.success(), "{}", out_str(&check_json));
+    let jtext = String::from_utf8_lossy(&check_json.stdout);
+    assert_eq!(jtext.lines().count(), 1, "{jtext}");
+    assert!(
+        jtext.contains("\"outcome\":\"pass\"")
+            && jtext.contains("\"dg_passed\":1")
+            && jtext.contains("\"kind\":\"go_mixed_check\""),
+        "{jtext}"
+    );
+
+    // 4. `danger test` runs both .dg expectations AND `go test ./...` via -overlay
+    let test = danger()
+        .current_dir(&app_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .arg("test")
+        .output()
+        .unwrap();
+    assert!(test.status.success(), "{}", out_str(&test));
+    let ttext = String::from_utf8_lossy(&test.stdout);
+    assert!(
+        ttext.contains("4 matched, 0 failed") && ttext.contains("example.com/danger-go-app"),
+        "{ttext}"
+    );
+
+    // 5. `danger test --go -v` runs Go tests directly with -overlay
+    let test_go = danger()
+        .current_dir(&app_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .args(["test", "--go", "-v"])
+        .output()
+        .unwrap();
+    assert!(test_go.status.success(), "{}", out_str(&test_go));
+    let tgtext = String::from_utf8_lossy(&test_go.stdout);
+    assert!(
+        tgtext.contains("PASS: TestHandoffFromDangerModel") && tgtext.contains("PASS: TestWorkerPool"),
+        "{tgtext}"
+    );
+
+    // 6. `danger run` executes Go + .dg via clean -overlay
+    let run = danger()
+        .current_dir(&app_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .arg("run")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", out_str(&run));
+    let rtext = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        rtext.contains("handoff sum 50005000") && rtext.contains("verified checksum=50005000 pool=12"),
+        "{rtext}"
+    );
+
+    // 7. Cross-compile with GOOS=linux GOARCH=amd64 produces an ELF x86-64 binary
+    let linux_bin = tmp.0.join("app_linux");
+    let cross = danger()
+        .current_dir(&app_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .env("GOOS", "linux")
+        .env("GOARCH", "amd64")
+        .args(["build", "-o"])
+        .arg(&linux_bin)
+        .output()
+        .unwrap();
+    assert!(cross.status.success(), "{}", out_str(&cross));
+    let elf_magic = fs::read(&linux_bin).unwrap();
+    assert_eq!(&elf_magic[0..4], b"\x7fELF", "expected ELF header");
+
+    // 8. Verify ZERO generated `*_dg.go` files exist in the Go module directory!
+    let leftover: Vec<_> = fs::read_dir(&app_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with("_dg.go"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover generated Go files: {leftover:?}");
+}
+
+#[test]
+fn go_check_catches_all_four_bug_classes_with_locations() {
+    let bugs = repo_root().join("examples/go_bugs");
+    let cache = TempDir::new("go-bugs");
+
+    for (file, expected_kind, expected_file) in [
+        ("race_counter.go", "DATA_RACE", "race_counter.go:"),
+        ("goroutine_leak.go", "GOROUTINE_LEAK", "goroutine_leak.go:"),
+        ("lock_inversion.go", "DEADLOCK", "lock_inversion.go:"),
+        ("closed_channel.go", "CLOSED_CHANNEL", "closed_channel.go:"),
+    ] {
+        let path = bugs.join(file);
+        let out = danger()
+            .env("DANGER_TARGET_DIR", &cache.0)
+            .args(["check"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{file}: {}", out_str(&out));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains(expected_kind)
+                && text.contains(expected_file)
+                && text.contains("Counterexample trace:"),
+            "{file}: {text}"
+        );
+
+        let jout = danger()
+            .env("DANGER_TARGET_DIR", &cache.0)
+            .args(["check", "--json"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(jout.status.code(), Some(1), "{file} json: {}", out_str(&jout));
+        let jtext = String::from_utf8_lossy(&jout.stdout);
+        assert!(
+            jtext.contains("\"outcome\":\"fail\"") && jtext.contains("\"trace\":["),
+            "{file} json: {jtext}"
+        );
+    }
+}
+
+#[test]
+fn dg_emit_go_and_init_model_go_and_backend_go() {
+    let tmp = TempDir::new("go-emit");
+    let cache = tmp.0.join("cache");
+
+    // 1. `danger init --model --go` inside a Go module creates `<name>.dg` at module root
+    let mod_dir = tmp.0.join("mygo");
+    fs::create_dir_all(&mod_dir).unwrap();
+    fs::write(mod_dir.join("go.mod"), "module example.com/mygo\n\ngo 1.21\n").unwrap();
+    let init = danger()
+        .current_dir(&mod_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .args(["init", "--model", "--go", "ring"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", out_str(&init));
+    assert!(mod_dir.join("ring.dg").is_file());
+    assert!(!mod_dir.join("src").exists());
+
+    // 2. `danger emit --go` emits valid Go with erased aux/invariant/expect
+    let emitted = tmp.0.join("emitted.go");
+    let emit = danger()
+        .env("DANGER_TARGET_DIR", &cache)
+        .args(["emit", "--go"])
+        .arg(mod_dir.join("ring.dg"))
+        .args(["-o"])
+        .arg(&emitted)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{}", out_str(&emit));
+    let code = fs::read_to_string(&emitted).unwrap();
+    assert!(code.contains("// Code generated by danger; DO NOT EDIT."));
+    assert!(code.contains("func RunRing()"));
+    assert!(!code.contains("assert!"));
+    assert!(!code.contains("expect"));
+
+    // 3. `danger build FILE.dg --backend go` compiles a standalone .dg model to native Go binary
+    let bin = tmp.0.join("peterson_go");
+    let build = danger()
+        .env("DANGER_TARGET_DIR", &cache)
+        .args(["build"])
+        .arg(repo_root().join("examples/peterson.dg"))
+        .args(["--backend", "go", "-o"])
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}", out_str(&build));
+    assert!(bin.is_file());
+}
+
+#[test]
+fn dual_cargo_and_go_directory_handles_both_flags_gracefully() {
+    let tmp = TempDir::new("dual");
+    tmp.write(
+        "Cargo.toml",
+        "[package]\nname = \"dual\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    tmp.write("src/main.rs", "fn main() {}\n");
+    tmp.write("go.mod", "module example.com/dual\n\ngo 1.21\n");
+    tmp.write(
+        "main.go",
+        "package main\nimport \"sync\"\nfunc main() {\n\tvar wg sync.WaitGroup\n\twg.Add(1)\n\tgo func() { defer wg.Done() }()\n\twg.Wait()\n}\n",
+    );
+
+    let cache = tmp.0.join("cache");
+    // `--go` selects Go concurrency checker
+    let go_check = danger()
+        .current_dir(&tmp.0)
+        .env("DANGER_TARGET_DIR", &cache)
+        .args(["check", "--go"])
+        .output()
+        .unwrap();
+    assert!(go_check.status.success(), "{}", out_str(&go_check));
+    assert!(
+        String::from_utf8_lossy(&go_check.stdout).contains("RESULT: PASS"),
+        "{}",
+        out_str(&go_check)
+    );
+
+    // `--cargo` selects Cargo
+    let cargo_check = danger()
+        .current_dir(&tmp.0)
+        .env("DANGER_TARGET_DIR", &cache)
+        .args(["check", "--cargo"])
+        .output()
+        .unwrap();
+    assert!(cargo_check.status.success(), "{}", out_str(&cargo_check));
+}

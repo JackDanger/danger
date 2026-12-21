@@ -89,11 +89,22 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
             _ => return Err("usage: danger doctor [--backend NAME] [--probe] [--json]".into()),
         }
     }
-    if probe && backend == Some(Backend::Rustc) {
-        return Err("--probe tests the Rattle host. Omit --probe to inspect rustc locally.".into());
+    if probe && matches!(backend, Some(Backend::Rustc | Backend::Go)) {
+        return Err("--probe tests the Rattle host. Omit --probe to inspect local compilers.".into());
     }
-    let project = crate::cli::project()?;
-    let rattle_project = project.as_deref().is_some_and(|p| p.is_dir());
+    let detected = crate::cli::detect_project()?;
+    let go_mod = match &detected {
+        Some(crate::cli::Project::Go(p)) => Some(p.clone()),
+        _ => None,
+    };
+    let go_guide = go_mod.as_deref().map(crate::go::guide::GoGuide::inspect);
+    let go_project = go_mod.is_some();
+    let project = match &detected {
+        Some(crate::cli::Project::Cargo(p)) => Some(p.clone()),
+        Some(crate::cli::Project::Rattle(p)) => Some(p.clone()),
+        _ => None,
+    };
+    let rattle_project = matches!(detected, Some(crate::cli::Project::Rattle(_)));
     let cargo = project
         .as_deref()
         .filter(|path| path.is_file())
@@ -101,28 +112,55 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     let mixed = cargo.as_ref().is_some_and(super::CargoGuide::mixed);
     let needs_mir = mixed && cargo.as_ref().is_some_and(super::CargoGuide::needs_mir);
     let local = mixed && crate::cargo::models::default_explorer() == crate::Explorer::Prototype;
-    let rust = backend.map_or(!rattle_project, |b| b == Backend::Rustc);
-    let needs_cargo = rust || cargo.is_some();
+    let go_selected = backend == Some(Backend::Go) || (backend.is_none() && go_project);
+    let rust = backend.map_or(!rattle_project && !go_project, |b| b == Backend::Rustc);
+    let needs_cargo = rust || cargo.is_some() || go_guide.as_ref().is_some_and(|g| g.mixed());
     let mut rows = Vec::new();
     rows.push(Row {
         name: "Project",
         state: "info",
-        detail: project
-            .as_ref()
-            .map(|p| {
-                if json {
-                    return p.display().to_string();
-                }
-                let title = match &cargo {
-                    Some(guide) => guide.title(),
-                    None if super::rattle_entry(p) == Some("src/lib.rt") => "Rattle library",
-                    None => "Rattle project",
-                };
-                format!("{title}  {}", p.display())
-            })
-            .unwrap_or_else(|| "No project here. Try `danger demo`.".into()),
+        detail: if let Some(ref gm) = go_mod {
+            if json {
+                gm.display().to_string()
+            } else {
+                let title = go_guide.as_ref().map_or("Go module", |g| g.title());
+                format!("{title}  {}", gm.display())
+            }
+        } else {
+            project
+                .as_ref()
+                .map(|p| {
+                    if json {
+                        return p.display().to_string();
+                    }
+                    let title = match &cargo {
+                        Some(guide) => guide.title(),
+                        None if super::rattle_entry(p) == Some("src/lib.rt") => "Rattle library",
+                        None => "Rattle project",
+                    };
+                    format!("{title}  {}", p.display())
+                })
+                .unwrap_or_else(|| "No project here. Try `danger demo`.".into())
+        },
     });
-    if mixed {
+    if let Some(ref guide) = go_guide {
+        if guide.mixed() {
+            let names = guide
+                .models
+                .iter()
+                .map(|(l, _)| format!("{l}.dg"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            rows.push(Row {
+                name: "Models",
+                state: "info",
+                detail: format!(
+                    "{} .dg model(s) ({names}); compiled via clean `go -overlay`.",
+                    guide.models.len()
+                ),
+            });
+        }
+    } else if mixed {
         rows.push(Row {
             name: "Models",
             state: "info",
@@ -136,6 +174,15 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
             },
         });
     }
+    let (go_state, go_detail) = match crate::go::go_version() {
+        Ok(v) => ("ok", v),
+        Err(message) => (if go_selected { "error" } else { "optional" }, message),
+    };
+    rows.push(Row {
+        name: "go",
+        state: go_state,
+        detail: go_detail,
+    });
     for tool in ["cargo", "rustc"] {
         let (state, detail) = match version(tool) {
             Ok(v) => ("ok", v),
@@ -175,7 +222,7 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
             Ok(info) => ("configured", info),
             Err(e) => ("error", e),
         },
-        Err(e) if !rust || probe => ("error", e),
+        Err(e) if (!rust && !go_selected) || probe => ("error", e),
         Err(e)
             if std::env::var_os("DANGER_TOOLCHAIN").is_some()
                 || std::env::var_os("RATTLE_SOURCES").is_some()
@@ -234,7 +281,13 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 r.detail.replace('\n', "\n                        ")
             );
         }
-        if ok && !rust && project.as_deref().and_then(super::rattle_entry) == Some("src/lib.rt") {
+        if ok && go_selected {
+            if go_guide.as_ref().is_some_and(|g| g.mixed()) {
+                println!("\nTry `danger check` to verify .dg models and Go concurrency, or `danger build` / `danger test` via clean `-overlay`.");
+            } else {
+                println!("\nTry `danger check` to model-check Go concurrency, `danger test` for `go test`, or `danger init --model --go` to add a .dg model.");
+            }
+        } else if ok && !rust && project.as_deref().and_then(super::rattle_entry) == Some("src/lib.rt") {
             println!("\nTry `danger check` to type-check src/lib.rt or `danger build --verdict` to check its crate proofs.");
         } else if ok && rattle_project && !rust {
             if rattle_detail.contains("no --explore") {

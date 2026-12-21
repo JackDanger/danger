@@ -17,23 +17,40 @@ pub(crate) fn rattle_entry(dir: &Path) -> Option<&'static str> {
         .find(|path| dir.join(path).is_file())
 }
 
-pub(crate) fn project() -> Result<Option<PathBuf>, String> {
+pub(crate) enum Project {
+    Cargo(PathBuf),
+    Go(PathBuf),
+    Rattle(PathBuf),
+}
+
+pub(crate) fn detect_project() -> Result<Option<Project>, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read current directory: {e}"))?;
     for folder in cwd.ancestors() {
         if let Some(manifest) = crate::cargo::manifest_of(folder) {
-            return Ok(Some(manifest));
+            return Ok(Some(Project::Cargo(manifest)));
+        }
+        if let Some(go_mod) = crate::go::manifest_of(folder) {
+            return Ok(Some(Project::Go(go_mod)));
         }
         if rattle_entry(folder).is_some() {
-            return Ok(Some(folder.to_owned()));
+            return Ok(Some(Project::Rattle(folder.to_owned())));
         }
     }
     Ok(None)
 }
 
+pub(crate) fn project() -> Result<Option<PathBuf>, String> {
+    match detect_project()? {
+        Some(Project::Cargo(manifest)) => Ok(Some(manifest)),
+        Some(Project::Rattle(dir)) => Ok(Some(dir)),
+        Some(Project::Go(_)) | None => Ok(None),
+    }
+}
+
 mod guide;
 pub(crate) use guide::CargoGuide;
 
-fn hint(command: &str, action: &str) {
+pub(crate) fn hint(command: &str, action: &str) {
     if command.chars().count() <= 34 {
         println!("  {command:<34}  {action}");
     } else {
@@ -65,11 +82,15 @@ fn unknown_command(name: &str, help: bool) -> String {
     if !name.starts_with('-')
         && (matches!(
             path.extension().and_then(|s| s.to_str()),
-            Some("rs" | "rt" | "dg")
-        ) || path.file_name().is_some_and(|s| s == "Cargo.toml")
+            Some("rs" | "rt" | "dg" | "go")
+        ) || path
+            .file_name()
+            .is_some_and(|s| s == "Cargo.toml" || s == "go.mod")
             || (!help
                 && path.is_dir()
-                && (crate::cargo::manifest_of(path).is_some() || rattle_entry(path).is_some())))
+                && (crate::cargo::manifest_of(path).is_some()
+                    || crate::go::manifest_of(path).is_some()
+                    || rattle_entry(path).is_some())))
     {
         let command = if help {
             "danger help check".into()
@@ -116,8 +137,8 @@ fn unknown_command(name: &str, help: bool) -> String {
 pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
     let Some((command, options)) = args.split_first() else {
         println!("{}\n", crate::version());
-        match project()? {
-            Some(path) if path.is_dir() && rattle_entry(&path) == Some("src/lib.rt") => {
+        match detect_project()? {
+            Some(Project::Rattle(path)) if rattle_entry(&path) == Some("src/lib.rt") => {
                 println!("Rattle library  {}\n", path.display());
                 hint("danger check", "Type-check src/lib.rt");
                 if path.join("BUILD.bazel").is_file() {
@@ -135,7 +156,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
                     "Configure a toolchain or build host",
                 );
             }
-            Some(path) if path.is_dir() => {
+            Some(Project::Rattle(path)) => {
                 println!("Rattle project  {}\n", path.display());
                 hint("danger build", "Compile src/main.rt for Linux");
                 hint(projects::rattle_run(), "Run the program");
@@ -154,10 +175,14 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
                     "Configure a toolchain or build host",
                 );
             }
-            Some(manifest) => CargoGuide::inspect(&manifest).welcome(&manifest),
+            Some(Project::Go(go_mod)) => {
+                crate::go::guide::GoGuide::inspect(&go_mod).welcome(&go_mod);
+            }
+            Some(Project::Cargo(manifest)) => CargoGuide::inspect(&manifest).welcome(&manifest),
             None => {
                 hint("danger new my-app", "Create a Rust project with Cargo");
                 hint("danger run FILE.rs", "Compile and run a single Rust file");
+                hint("danger check FILE.go", "Model-check a Go file's concurrency");
                 hint("danger check FILE.dg", "Explore a model locally");
                 hint("danger build FILE.rt", "Compile a Rattle program for Linux");
             }
@@ -221,7 +246,7 @@ pub(crate) use validate::options;
 
 pub(crate) mod report;
 
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     use std::fmt::Write;
     let mut value = String::from("\"");
     for ch in text.chars() {
