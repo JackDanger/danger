@@ -374,7 +374,7 @@ impl<'a> Report<'a> {
         if !inv.json {
             println!("Checking {total} models  ·  default variants  ·  {mode} steps");
             if local {
-                println!("Running each .dg file locally, without the surrounding Cargo package.\n");
+                println!("Running each model locally. This checks its schedules in isolation.\n");
             } else {
                 println!("Running each model in its Cargo package with the MIR explorer.\n");
             }
@@ -493,7 +493,9 @@ impl<'a> Report<'a> {
                 } else {
                     String::new()
                 };
-                println!("Run `danger test{path}{explorer}` to check the declared cases, including variants.");
+                println!(
+                    "Run `danger test{path}{explorer}` to check expected results for each variant."
+                );
                 if local {
                     println!("Run `danger check{path} --cargo` to type-check the Rust package.");
                 }

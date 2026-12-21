@@ -2046,7 +2046,7 @@ fn all_models_check_keeps_failures_failures_even_if_expected_and_continues() {
             && report.contains("Counterexample"),
         "{report}"
     );
-    p.file("src/broken.dg", "proc worker {");
+    p.file("src/broken.dg", "proc worker { store unknown = 1; }");
     let out = p.run(&["check", "--json"]);
     assert_eq!(out.status.code(), Some(2));
     let report = String::from_utf8(out.stdout).unwrap();

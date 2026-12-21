@@ -851,7 +851,7 @@ fn check_accepts_rattle_files_and_crate_dirs_and_validates_options() {
     )
     .unwrap();
     let err_cargo = crate::drive_cargo(&inv_cargo, manifest).unwrap_err();
-    assert!(err_cargo.contains("Cargo packages use the MIR explorer"), "got: {err_cargo}");
+    assert!(err_cargo.contains("No .dg models") && err_cargo.contains("danger check --explorer mir"), "got: {err_cargo}");
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cargo_dir);

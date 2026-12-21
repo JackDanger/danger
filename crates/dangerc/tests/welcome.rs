@@ -60,7 +60,11 @@ fn workspace_guide_does_not_treat_member_models_as_root_models() {
         include_str!("../../../bench/agent/counter/counter.dg"),
     );
     let shown = p.invoke(&[]);
-    assert!(shown.contains("Cargo workspace") && shown.contains("danger build -p NAME"));
+    assert!(
+        shown.contains("Cargo workspace")
+            && shown.contains("danger build --workspace")
+            && !shown.contains("NAME")
+    );
     assert!(shown.contains("danger check --workspace") && !shown.contains("nested"));
     assert!(p.invoke(&["doctor"]).contains("danger check --workspace"));
 }
@@ -80,7 +84,7 @@ fn only_real_models_change_the_check_and_test_suggestions() {
         include_str!("../../../bench/agent/counter/counter.dg"),
     );
     let mixed = p.invoke(&[]);
-    assert!(mixed.contains("danger check --module queue::worker"));
+    assert!(mixed.contains("queue::worker") && mixed.contains("danger check --variant racy"));
     for result in [mixed, p.invoke(&["doctor"])] {
         for hint in [
             "danger test --list",

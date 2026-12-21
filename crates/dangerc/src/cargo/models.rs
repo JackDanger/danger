@@ -1,7 +1,7 @@
 //! Select the same models and explorer for guidance, checking and tests.
 //! Discovery never executes tools, contacts a host or creates a cache.
 use crate::{Explorer, Invocation, Source};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn default_explorer() -> Explorer {
     // Never silently change an explicitly configured host into an isolated
@@ -51,8 +51,8 @@ pub(crate) fn label(module: &str) -> &str {
 
 pub(crate) fn select(
     inv: &Invocation,
-    mut modules: Vec<(String, std::path::PathBuf)>,
-) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+    mut modules: Vec<(String, PathBuf)>,
+) -> Result<Vec<(String, PathBuf)>, String> {
     // Always prefer an exact match. Only shorten an unambiguous suffix.
     if let Some(wanted) = &inv.module {
         let name = super::module_name(wanted);
@@ -140,7 +140,7 @@ pub(crate) fn select(
     Ok(modules)
 }
 
-fn names(modules: &[(String, std::path::PathBuf)]) -> String {
+fn names(modules: &[(String, PathBuf)]) -> String {
     modules
         .iter()
         .map(|(n, _)| label(n))

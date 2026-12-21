@@ -99,7 +99,7 @@ impl CargoGuide {
                 hint("danger test --workspace", "Run the workspace’s Rust tests");
             }
             Some([]) => {
-                println!("No concurrency models found in this package’s src/.\n");
+                println!("No concurrency models found under src/ in this package.\n");
                 hint("danger check", "Type-check Rust with Cargo");
                 hint("danger build", "Compile the package");
                 hint("danger test", "Run Rust tests");
@@ -109,7 +109,7 @@ impl CargoGuide {
                         "Type-check every workspace member",
                     );
                 }
-                println!("\nTo check thread schedules, start with a small .dg model in src/.");
+                println!("\nTo check schedules, describe a concurrent operation in a .dg file under src/.");
             }
             Some(entries) => self.models_guide(entries),
             None => {
@@ -192,15 +192,19 @@ impl CargoGuide {
         }
         if blocked < count {
             let action = if local {
-                "Explore default schedules locally"
+                "Explore all models locally"
             } else {
-                "Explore default schedules with Rattle"
+                "Explore all models with Rattle"
             };
             hint("danger check", action);
             if ready && blocked == 0 {
                 hint(
                     "danger test",
-                    &format!("Run all {trials} checks against expected results"),
+                    &format!("Compare {trials} checks with their expected results"),
+                );
+                hint(
+                    "danger test --list",
+                    "Preview the checks without running them",
                 );
                 if let Some((name, variant)) = fault {
                     if !name.starts_with('-') && !name.chars().any(char::is_control) {
