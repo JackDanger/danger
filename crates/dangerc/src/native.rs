@@ -225,7 +225,7 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
             out.push_str("    let __inbox: &mut std::collections::VecDeque<(usize, __Message)> = Box::leak(Box::new(std::collections::VecDeque::new()));\n");
         }
         let mut emitter = Emitter {
-            out: String::new(), depth: 1, symbols, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, fresh: 0,
+            out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, fresh: 0,
         };
         emitter.stmts(&proc.body);
         out.push_str(&emitter.out);
@@ -295,6 +295,7 @@ struct Emitter<'a> {
     out: String,
     depth: usize,
     symbols: &'a Symbols,
+    program: &'a Program,
     proc: &'a Proc,
     aligned: &'a [String],
     waits: &'a BTreeSet<String>,
@@ -524,7 +525,24 @@ impl Emitter<'_> {
                     self.block("else", o);
                 }
             }
-            StmtKind::While { cond, body } => self.block(&format!("while {}", render(cond)), body),
+            StmtKind::While { cond, body } => {
+                let head = format!("while {}", render(cond));
+                if let Some(r) = crate::reduction::find(self.program, self.proc, cond, body) {
+                    self.line(&format!("if !cfg!(debug_assertions) && {} {{", r.enabled));
+                    self.depth += 1;
+                    self.line(&format!("if {} != 0 {{ {}.fetch_add({}, std::sync::atomic::Ordering::SeqCst); }}",
+                        r.limit, self.place(r.place), r.limit));
+                    self.line(&format!("{} = {};", r.counter, r.limit));
+                    self.depth -= 1;
+                    self.line("} else {");
+                    self.depth += 1;
+                    self.block(&head, body);
+                    self.depth -= 1;
+                    self.line("}");
+                } else {
+                    self.block(&head, body);
+                }
+            }
             StmtKind::Loop { body } if polling_loop(body) => {
                 self.line("loop {");
                 self.depth += 1;

@@ -7,6 +7,7 @@ mod home;
 mod lexer;
 mod model;
 mod native;
+mod reduction;
 mod ops;
 mod parser;
 mod sema;

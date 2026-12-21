@@ -164,3 +164,20 @@ ordering. Disassembly of both Linux Peterson workers showed `pause` on the
 retry edge. [Stuttering.antt](proofs/src/Stuttering.antt) proves
 `pause_preserves_poll` for any sequence of exit outcomes, assuming the hint
 leaves program state unchanged. Scheduling and elapsed time can change.
+
+### Unobserved increments
+
+For a single worker declaration with a finite leading loop of discarded
+sequentially consistent unit increments, the release build can schedule
+each worker's loop as one contiguous run. It emits one wrapping atomic add
+for a nonempty run, retains the final induction variable and leaves later
+loads separate. Only plain observations and logs may follow. The selected
+variant must perform the increments. Debug builds and the model retain
+each step, including intermediate overflow checks in debug builds.
+
+This is a refinement of possible native schedules. A worker can see fewer
+intermediate counts. [Stuttering.antt](proofs/src/Stuttering.antt) proves
+`expand_batch` under the zero and successor laws for wrapping addition.
+Expanding each batch in place gives the same count at each following load.
+The proof concerns contiguous increments and makes no commutativity claim
+about moving an increment past another worker's load.

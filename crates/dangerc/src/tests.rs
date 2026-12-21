@@ -657,3 +657,15 @@ fn pause_only_after_all_poll_exits_fail() {
     assert!(!probe(first).contains("spin_loop()"));
     assert!(!probe(&format!("{both} store a = true;")).contains("spin_loop()"));
 }
+
+#[test]
+fn reduce_only_a_complete_run_of_unused_increments() {
+    let source = include_str!("../../../bench/agent/counter/counter.dg");
+    let (native, model) = compiles(source);
+    assert!(native.contains("!cfg!(debug_assertions) && !racy"));
+    assert!(native.contains("if ROUNDS != 0 { __g.count.fetch_add(ROUNDS,"));
+    assert!(!model.contains("fetch_add(ROUNDS,"));
+    for other in ["fetch count += 2;", "fetch count += 1; store count = 3;", "let old = fetch count += 1;"] {
+        assert!(!compiles(&source.replace("fetch count += 1;", other)).0.contains("fetch_add(ROUNDS,"));
+    }
+}
