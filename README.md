@@ -8,7 +8,7 @@
 * implements TLA+ and P-syntax in the language grammer
 * `.dg` grammar is a superset of both Rattle and Rust grammars, accepting both
 
-#### Why we need it
+### Why we need it
 
 In Rust, two threads can each use `AtomicU64::load` followed by `store` and
 still lose an update. Both accesses are atomic but you have to manage the
