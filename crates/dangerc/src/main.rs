@@ -53,7 +53,9 @@ const USAGE: &str = "usage:
       if the proof fails. For rattle and rattle-o3 the executable is the one the verdict compiles.
       For llvm, tools/mir-llvm compiles the whole-program MIR the verdict wrote, checked by its
       SHA-256, and the build then also trusts mir-llvm, clang and the unproved alias facts that
-      docs/power.md lists. Verdicts are for x86-64. A --release build on
+      docs/power.md lists. --verdict --backend llvm --target aarch64 compiles that MIR
+      for AArch64, whose runtime converts system calls to the verdict's x86-64 table and refuses
+      pages other than 4 KiB. A --release build on
       x86-64 with any back end but rustc has a verdict unless --unproved is given, and links a
       library proved without debug assertions; the library's own arithmetic, such as an integer
       sum, still panics on overflow, which Rust's rule also allows.

@@ -93,9 +93,6 @@ impl Build<'_> {
         if self.verdict && self.backend == Backend::Rustc {
             return Err("rustc gives no verdict: a verdict's executable is compiled from the MIR it proved, so --verdict needs rattle, rattle-o3 or llvm".to_string());
         }
-        if self.verdict && self.target != Target::X86_64 {
-            return Err("a verdict is proved for x86-64 only, so an AArch64 build needs --unproved".to_string());
-        }
         if let Some(dir) = self.output.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
@@ -163,7 +160,7 @@ impl Build<'_> {
         );
         let level = match self.backend {
             Backend::RattleO3 => " -O3".to_string(),
-            Backend::Llvm => format!(" --llvm{cpu}"),
+            Backend::Llvm => format!(" --llvm --target {}{cpu}", self.target.name()),
             _ => String::new(),
         };
         script += &if self.verdict {

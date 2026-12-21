@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-verdict.sh [-O3 | --llvm [--target-cpu NAME]] [--release] [--feature NAME]... SOURCE.rs OUTPUT
+usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME]] [--release] [--feature NAME]... SOURCE.rs OUTPUT
 
 Proves a single-file Danger native program safe with the Rattle fork, on the build host, and
 writes the executable that the verdict compiles. A failed proof fails the script. The steps are
@@ -16,6 +16,10 @@ SHA-256, taken as the verdict wrote it, and the checksum inside. A function that
 compile, which it would make a stub, fails the build. Its alias facts come from the
 .references that the kit's compiler writes with \`rattle mir\` for the program and for the library
 (in the kit); mir-llvm uses a fact only where the function's header matches the verified MIR.
+--target aarch64 compiles the same verified MIR for AArch64. The verdict's system-call table is
+x86-64's, so mir-llvm's runtime must convert every call whose arm64 ABI differs; the script refuses
+a mir-llvm whose runtime.c lacks those conversions (the fork's wip/aarch64-verdict). The runtime
+also refuses to start on a kernel whose pages aren't 4096 bytes, the verdict's page size.
 
 Every step reads the kit that scripts/rattle-proof-kit.sh pins, never the shared checkout. It runs
 from the kit's src/ with the logic's roots as Bazel gives them, and starts with an empty cache of
@@ -29,12 +33,13 @@ no swap and 10 minutes: each example's verdict takes 5 to 8 s and fits.
                   verdict's axioms and the provenance: the program, kit, and every tool's SHA-256
                   (default ~/dg/verdicts)"
 
-arguments=("$@") level=() llvm= target_cpu= options_in=() positional=()
+arguments=("$@") level=() llvm= target=x86_64 target_cpu= options_in=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     -O3) level=(-O3); shift ;;
     --llvm) llvm=1; shift ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
+    --target) target=$2; shift 2 ;;
     --release) options_in+=(release); shift ;;
     --feature) options_in+=("feature=$2"); shift 2 ;;
     -h|--help) echo "$usage"; exit 0 ;;
@@ -44,6 +49,11 @@ done
 [ ${#positional[@]} -eq 2 ] || { echo "$usage" >&2; exit 2; }
 [ -z "$llvm" ] || [ ${#level[@]} -eq 0 ] || { echo "$usage" >&2; exit 2; }
 [ -n "$llvm" ] || [ -z "$target_cpu" ] || { echo "$usage" >&2; exit 2; }
+case $target in
+  x86_64) ;;
+  aarch64) [ -n "$llvm" ] || { echo "$usage" >&2; exit 2; } ;;
+  *) echo "no target $target" >&2; exit 2 ;;
+esac
 
 if [ -z "${RATTLE_VERDICT_SCOPED:-}" ]; then
   exec env RATTLE_VERDICT_SCOPED=1 "$HOME/bin/light" 10m bash "$0" "${arguments[@]}"
@@ -111,8 +121,12 @@ in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" -
 references=(--references "$work/$name.rtm.references")
 for crate in "${crates[@]}"; do references+=(--references "$kit/references/$crate.rtm.references"); done
 mir_llvm=${MIR_LLVM:-$HOME/dg/mir-llvm}
+if [ "$target" = aarch64 ] && ! grep -q 'rattle_aarch64_epoll_ctl_add' "$mir_llvm/runtime/runtime.c"; then
+  echo "rattle-verdict: $mir_llvm's runtime doesn't convert AArch64's system calls to the verdict's x86-64 table, so an AArch64 build of it would be unproved" >&2
+  exit 1
+fi
 MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=clang-19 "$mir_llvm/compile.sh" --verified "$work/verdict" \
-  --sha256 "$sha256" "${references[@]}" --target x86_64 --output "$work/$name" 2> "$work/compile.log" \
+  --sha256 "$sha256" "${references[@]}" --target "$target" --output "$work/$name" 2> "$work/compile.log" \
   || { cat "$work/compile.log" >&2; exit 1; }
 [ -z "${RATTLE_KEEP_IR:-}" ] || cp "$work/$name.ll" "$output.ll"
 if grep -q '^unsupported: ' "$work/compile.log"; then
@@ -122,6 +136,7 @@ if grep -q '^unsupported: ' "$work/compile.log"; then
 fi
 
 record=$records/$sha256
+[ "$target" = x86_64 ] || record=$record-$target
 if [ ! -d "$record" ]; then
   mkdir -p "$records"
   staging=$(mktemp -d "$records/.$sha256.XXXXXX")
@@ -136,7 +151,9 @@ if [ ! -d "$record" ]; then
       "$(command -v clang-19)" "$(command -v ld.lld || command -v ld.lld-19)"; do
       echo "tool $(sha256sum "$(realpath "$file")" | cut -d' ' -f1) $file"
     done
-    echo "cpu ${target_cpu:-${CPU:-x86-64-v3}}"
+    echo "target $target"
+    if [ "$target" = aarch64 ]; then default_cpu=armv8-a; else default_cpu=x86-64-v3; fi
+    echo "cpu ${target_cpu:-${CPU:-$default_cpu}}"
   } > "$staging/provenance"
   chmod -R a-w "$staging"
   chmod u+w "$staging"

@@ -70,8 +70,6 @@ fn a_release_build_for_x86_64_with_a_rattle_or_llvm_back_end_carries_a_verdict_a
     let source = std::path::Path::new("unused.rs");
     let rustc = Build { source, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: Target::X86_64, release: true, target_cpu: None, verdict: true, output: source };
     assert!(rustc.run().unwrap_err().contains("rustc gives no verdict"));
-    let aarch64 = Build { backend: Backend::Llvm, target: Target::Aarch64, ..rustc };
-    assert!(aarch64.run().unwrap_err().contains("x86-64 only"));
 }
 
 const MESSAGES: &str = "#[derive(Clone, Copy)]\nenum Msg { Ping, Pong }\n";
