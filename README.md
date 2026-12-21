@@ -1,8 +1,17 @@
 # Danger
 
-Danger lets you build your Rust project as usual and check the thread schedules that ordinary tests rarely hit. Give your agent a small model of a queue, lock, or protocol and an invariant to check. It can show you the exact steps that break the invariant, make a change, and replay the failing case.
+**`danger build` is a drop-in replacement for `cargo build` in an ordinary Rust workspace** that _also_ gives you the benefits of [Rattle](https://github.com/anthropics/rattle). It uses your installed Cargo and rustc, with your manifests, build scripts, flags, and target directory. You can incrementally change `.rs` files to `danger`'s `.dg` files to add compile time formal proofs for concurrency and state modeling.
 
-**`danger build` is a drop-in replacement for `cargo build` in an ordinary Rust workspace.** It uses your installed Cargo and rustc, with your manifests, build scripts, flags, and target directory. You can start without changing a line of Rust.
+
+I use this to assert thread and process schedules that even the most exhaustive integration tests are poor at.
+
+Ask your agent "rewrite the queuing parts of this in danger" and it'll show you the exact state combinations and whether your code violates its invariants.
+
+It runs anywhere Rust runs. If you're building on x86, you can use Rattle's superfast backend for your dev cycle (until someone ports that to RISC, _hint_ _hint_ people):
+
+```
+danger build --backend rattle
+```
 
 ## Getting started
 
@@ -10,24 +19,37 @@ Danger lets you build your Rust project as usual and check the thread schedules 
 curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh | bash
 ```
 
+## Native performance
+
+Median **milliseconds per run** on my AMD EPYC 7282. Lower is faster
+
+| Workload | Danger via rustc | Danger via Rattle O3 | Rattle O3 | rustc -O |
+|---|---:|---:|---:|---:|
+| Shared counter | 1.24 | 0.56 | 43.38 | 49.32 |
+| Peterson’s lock | 20.12 | 18.01 | 29.15 | 34.87 |
+| Single-slot handoff | 12.86 | 11.40 | 24.54 | 36.96 |
+| Fixed-input checksum | 1.24 | 0.54 | 25.83 | 27.70 |
+| Self-delivery | 8.03 | 6.50 | 11.28 | 15.22 |
+| Two-thread stream | 2.96 | 2.17 | 4.88 | 11.10 |
+| Single-owner mutex | 1.18 | 0.88 | 22.86 | 24.37 |
+| [Eight workers, runtime inputs](bench/agent/blocks/README.md) | 26.44 | 23.34 | 83.32 | 84.81 |
+
+The first seven workloads ran on two cores sharing L3 cache. The last used eight physical cores. On cores in **different L3 caches**.
+
+I spent months performance tuning [gzippy](https://github.com/JackDanger/gzippy)'s parallel compression and decompression logic and now `danger check` handles that for me.
+
+The source model matters. Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. These results cover the measured programs and machine.
 ## See a lost update
 
-```sh
-danger demo
-danger demo --source
+Danger is a superset of Rust + a superset of Rattle with keywords like `invariant`:
+
+```
+  invariant nothing_lost:
+      !(worker[0].done() && worker[1].done())
+      || count == 2 * ROUNDS;
 ```
 
-The demo runs two checkers compiled from the bundled [counter](bench/agent/counter/counter.dg). Two workers each increment twice. The atomic increment reaches four. Splitting it into a load and a store lets both workers read the same number and overwrite one another. The demo shows the source lines and the four steps that lose the update. It runs offline, even without Rust.
-
-Save a copy to edit, then run the checks yourself.
-
-```sh
-danger example counter -o counter.dg
-danger test counter.dg
-danger check counter.dg --variant racy
-```
-
-The test succeeds because the file declares both expected results. The last command deliberately exits with status 1 and prints the failing schedule. Try `danger run counter.dg --release` to run the native program with two million increments per worker.
+Check out `danger demo` to see it use that `invariant` at compile time to spot the race condition in `&&`.
 
 ## Use your Rust code
 
@@ -79,24 +101,6 @@ For supported Rust code, try `danger build --backend rattle` or `danger check --
 
 The standard installer includes the local checker. Rattle supports a subset of Rust and needs its own toolchain. The [Danger fork](docs/rattle-fork.md) adds in-crate checking and native builds of [mixed Rust and Danger packages](examples/mixed_cargo). For self-contained `.dg` models in a Cargo package, `danger test --explorer local` checks each module in isolation with your local Rust tools.
 
-## Native performance
-
-Median **milliseconds per run** on an AMD EPYC 7282. Lower is faster. Each column has 101 measured runs with process startup included. Danger compiled the checked `.dg` source through each backend. The last two columns compiled the same handwritten `.rs` file. An ordinary Cargo build still uses your Cargo settings.
-
-| Workload | Danger via rustc | Danger via Rattle O3 | Rattle O3 | rustc -O |
-|---|---:|---:|---:|---:|
-| Shared counter | 1.24 | 0.56 | 43.38 | 49.32 |
-| Peterson’s lock | 20.12 | 18.01 | 29.15 | 34.87 |
-| Single-slot handoff | 12.86 | 11.40 | 24.54 | 36.96 |
-| Fixed-input checksum | 1.24 | 0.54 | 25.83 | 27.70 |
-| Self-delivery | 8.03 | 6.50 | 11.28 | 15.22 |
-| Two-thread stream | 2.96 | 2.17 | 4.88 | 11.10 |
-| Single-owner mutex | 1.18 | 0.88 | 22.86 | 24.37 |
-| [Eight workers, runtime inputs](bench/agent/blocks/README.md) | 26.44 | 23.34 | 83.32 | 84.81 |
-
-The first seven workloads ran on two cores sharing L3 cache. The last used eight physical cores. On cores in **different L3 caches**, Peterson took 76.12 and 70.58 ms through Danger, versus 101.54 ms for Rattle and 195.55 ms for rustc. The [full results and samples](bench/README.md#december-21-2026) include both placements and the earlier runs where Danger lost.
-
-The source model matters. Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. These results cover the measured programs and machine.
 
 ## Where to go next
 
