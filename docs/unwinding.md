@@ -1055,9 +1055,11 @@ integration build reports its errors, and none of the *Done when* tests below ha
 - **U10.**
   - The hidden `Drop` witness is `core::panicking::unwind::InTail<T>`. `mir-llvm` turns it into the
     concrete type's drop, an abort for a linear type, or a leak where it cannot build the witness.
-  - `retain` and `sort_by` have `#[unwinds]` twins that never leave a broken state between calls.
-    `sort_by` sorts indices with no `unsafe`, so it may trail `rustc` on large sorts: the U8 gate
-    decides.
+  - The interpreter gives `InTail` the same meaning, from the same facts.
+  - `retain` has an `#[unwinds]` twin that never leaves a broken state between calls. `sort_by`
+    keeps the abort library's code and stays a barrier, so a panic in its comparator aborts with
+    status 132. An index sort that needed no guard was slower than `rustc`'s, and a repair guard
+    needs the footprint goal, because every sort frame runs under `with_slots`.
 
 **Still missing:**
 
@@ -1066,7 +1068,7 @@ integration build reports its errors, and none of the *Done when* tests below ha
 | U4 | Checks after the elaborator's own drops: a panic there leaks the frame's other values |
 | U6 | `LazyLock` and `OnceLock` stay barriers. `Mutex<dyn Trait>` has no unwind form. Detached Rattle threads still abort. |
 | U9 | The explorer matches a tail's left movers by name |
-| U10 | The interpreter still leaks what `InTail` drops. Tuples, and impls with a bound other than `Drop`, leak. The full footprint goal in `compiler/proving`, and the helper-return goal (the `guarded-pointer` rule stands in for it) |
+| U10 | `sort_by` unwinding, which waits on the footprint goal. The interpreter's linear check stops at 4,096 types, and `mir-llvm`'s has no limit. Tuples, and impls with a bound other than `Drop`, leak. The full footprint goal in `compiler/proving`, and the helper-return goal (the `guarded-pointer` rule stands in for it) |
 
 ## Open questions, by risk
 
