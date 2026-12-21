@@ -2,6 +2,7 @@ mod ast;
 mod backend;
 mod cargo;
 mod diag;
+mod demo;
 mod gen;
 mod home;
 mod interleave;
@@ -26,7 +27,7 @@ use backend::{Backend, Target};
 use home::Home;
 
 const USAGE: &str = "usage:
-  danger demo
+  danger demo [--trace]
       Check a shared counter and its broken variant in both atomicity modes.
   danger --version
       Print the installed release and host architecture.
@@ -135,24 +136,6 @@ const COMMANDS: &str = "demo, check, test, run, build or emit";
 fn version() -> String {
     let release = option_env!("DANGER_RELEASE_VERSION").unwrap_or("development");
     format!("Danger {release} ({} {})", std::env::consts::OS, std::env::consts::ARCH)
-}
-
-fn demo() -> Result<ExitCode, String> {
-    let root = Home::find()?.root;
-    let mut file = root.join("examples/counter.dg");
-    if !file.is_file() {
-        file = root.join("bench/agent/counter/counter.dg");
-    }
-    let source = Source::load(&file)?;
-    let invocation = parse_args_from(["test".to_owned(), source.display.clone()].into_iter())?;
-    println!("Two workers increment a shared counter twice each. The expected count is 4.");
-    println!("Checking atomic increments and a broken version that reads and writes separately.\n");
-    let result = test(&source, &invocation)?;
-    if result == ExitCode::SUCCESS {
-        println!("\nThe atomic counter passed. Danger found a lost update in the racy version.");
-        println!("See the failing schedule with\n  danger check \"{}\" --variant racy", source.display);
-    }
-    Ok(result)
 }
 
 fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
@@ -280,6 +263,7 @@ struct Source {
     variants: Vec<String>,
     crate_dir: PathBuf,
     home: Home,
+    show_timings: bool,
 }
 
 impl Source {
@@ -303,7 +287,7 @@ impl Source {
         variants.sort();
         let home = Home::find()?;
         let crate_dir = home.work.join("danger").join(&stem);
-        Ok(Source { display, text, stem, program, variants, crate_dir, home })
+        Ok(Source { display, text, stem, program, variants, crate_dir, home, show_timings: true })
     }
 
     /// Generates both builds, with the params of `model` (the unnamed `model` block when `None`)
@@ -319,7 +303,9 @@ impl Source {
         let constraints = model_program.apply_model(model).map_err(located)?;
         let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
         let model_rs = model::generate(&model_program, &symbols, &infos, &constraints, &self.stem).map_err(located)?;
-        eprintln!("danger: front end {:.1} ms ({})", started.elapsed().as_secs_f64() * 1e3, self.display);
+        if self.show_timings {
+            eprintln!("danger: front end {:.1} ms ({})", started.elapsed().as_secs_f64() * 1e3, self.display);
+        }
 
         std::fs::create_dir_all(self.crate_dir.join("src")).map_err(|e| format!("cannot create {}: {e}", self.crate_dir.join("src").display()))?;
         let feature_table: String = self.variants.iter().map(|f| format!("{f} = []\n")).collect();
@@ -407,7 +393,9 @@ impl Source {
                 self.display
             ));
         }
-        eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
+        if self.show_timings {
+            eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
+        }
         Ok(target_dir.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)))
     }
 }
@@ -759,8 +747,11 @@ fn drive() -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         }
         Some("demo") => {
-            if args.nth(1).is_some() { return Err("usage: danger demo".to_owned()); }
-            return demo();
+            return match args.nth(1).as_deref() {
+                None => demo::run(false),
+                Some("--trace") if args.next().is_none() => demo::run(true),
+                _ => Err("usage: danger demo [--trace]".to_owned()),
+            };
         }
         _ => {}
     }
