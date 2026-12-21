@@ -29,17 +29,23 @@ dir=${positional[0]} output=${positional[1]}
 build_mode=debug
 [ -n "$release" ] && build_mode=release
 
-rattle=${RATTLE:-$HOME/dg/rattle/rattle/build/rattle}
-sources=${RATTLE_SOURCES:-$HOME/dg/rattle/rattle}
+fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
+rattle=${RATTLE:-$fork_root/rattle/rattle/build/rattle}
+sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
 bazel_library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
-mir_llvm=${MIR_LLVM:-$HOME/dg/mir-llvm}
+mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
+[ -x "$rattle" ] || { echo "no Rattle compiler at $rattle: install the toolchain with install.sh, or set RATTLE" >&2; exit 1; }
+if [ "$backend" = llvm ]; then
+  command -v "${CLANG:-clang-19}" > /dev/null || { echo "the llvm back end needs ${CLANG:-clang-19} and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
+  [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm: install the toolchain with install.sh, or set MIR_LLVM" >&2; exit 1; }
+fi
 crates=(core os access heap global alloc std)
 crate_list=$(IFS=,; echo "${crates[*]}")
 
 toolchain_inputs=("$rattle")
 [ ! -e "$bazel_library/std/std.rti" ] || toolchain_inputs+=("$bazel_library/std/std.rti")
 toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
-library=${MIR_CACHE:-$HOME/dg/mir}/$toolchain/$build_mode
+library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
 "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
   --output "$library"
 

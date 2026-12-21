@@ -39,7 +39,7 @@ fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_varian
     std::fs::write(&source, &native_rs).unwrap();
     for (variants, expected) in [(vec![], "quiet 2\n"), (vec!["loud".to_string()], "loud 2\n")] {
         let output = dir.join(format!("test{}", variants.len()));
-        Build { source: &source, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::X86_64, release: false, target_cpu: None, verdict: false, output: &output }
+        Build { source: &source, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::host(), release: false, target_cpu: None, verdict: false, output: &output }
             .run()
             .unwrap();
         let run = std::process::Command::new(&output).output().unwrap();
@@ -51,10 +51,13 @@ fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_varian
 #[test]
 fn only_the_llvm_back_end_targets_aarch64() {
     let source = std::path::Path::new("unused.rs");
-    for backend in [Backend::Rustc, Backend::Rattle, Backend::RattleO3] {
+    for backend in [Backend::Rattle, Backend::RattleO3] {
         let build = Build { source, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: false, target_cpu: None, verdict: false, output: source };
         assert!(build.run().unwrap_err().contains("x86-64 only"));
     }
+    let foreign = if Target::host() == Target::X86_64 { Target::Aarch64 } else { Target::X86_64 };
+    let rustc = Build { source, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: foreign, release: false, target_cpu: None, verdict: false, output: source };
+    assert!(rustc.run().unwrap_err().contains("builds for this machine only"));
     assert_eq!(Backend::parse("rattle-o3"), Ok(Backend::RattleO3));
     assert!(Backend::parse("gcc").is_err());
 }
@@ -68,7 +71,7 @@ fn a_release_build_for_x86_64_with_a_rattle_or_llvm_back_end_carries_a_verdict_a
     assert!(!verdict_by_default(Backend::Llvm, Target::Aarch64, true));
     assert!(!verdict_by_default(Backend::Rustc, Target::X86_64, true));
     let source = std::path::Path::new("unused.rs");
-    let rustc = Build { source, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: Target::X86_64, release: true, target_cpu: None, verdict: true, output: source };
+    let rustc = Build { source, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: Target::host(), release: true, target_cpu: None, verdict: true, output: source };
     assert!(rustc.run().unwrap_err().contains("rustc gives no verdict"));
 }
 

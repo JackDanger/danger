@@ -403,7 +403,7 @@ fn on_build_host(prepared: &Prepared, request: &Request, work: &Path) -> Result<
     }
     let program = &prepared.program;
     let script = format!(
-        "set -euo pipefail\nmkdir -p \"$HOME/dg/build\"\ndir=$(mktemp -d \"$HOME/dg/build/cargo-{program}.XXXXXX\")\n\
+        "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"$builds/cargo-{program}.XXXXXX\")\n\
          trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
          base64 -d > \"$dir/crates.tar.gz\" <<'{END_OF_TEXT}'\n{}{END_OF_TEXT}\n\
          tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
@@ -412,20 +412,26 @@ fn on_build_host(prepared: &Prepared, request: &Request, work: &Path) -> Result<
          cat \"$dir/{program}.out\"\n",
         base64(&bytes)
     );
-    let host = std::env::var("DANGER_BUILD_HOST").unwrap_or_else(|_| backend::DEFAULT_BUILD_HOST.to_string());
+    let host = backend::BuildHost::choose()?;
     let mut shell = Command::new("sh")
         .arg("-c")
-        .arg(&host)
+        .arg(&host.shell)
+        .envs(host.environment.clone())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot start the build host's shell `{host}`: {e}"))?;
-    let mut input = shell.stdin.take().ok_or("the build host's shell has no standard input")?;
+        .map_err(|e| format!("cannot start the build shell `{}`: {e}", host.shell))?;
+    let mut input = shell.stdin.take().ok_or("the build shell has no standard input")?;
     let writer = std::thread::spawn(move || input.write_all(script.as_bytes()));
-    let output = shell.wait_with_output().map_err(|e| format!("the build host's shell failed: {e}"))?;
-    writer.join().map_err(|_| "sending the build failed".to_string())?.map_err(|e| format!("cannot send the build to `{host}`: {e}"))?;
+    let output = shell.wait_with_output().map_err(|e| format!("the build shell `{}` failed: {e}", host.shell))?;
+    writer.join().map_err(|_| "sending the build failed".to_string())?.map_err(|e| format!("cannot send the build to `{}`: {e}", host.shell))?;
     if !output.status.success() || output.stdout.is_empty() {
-        return Err(format!("the {} build of {program} failed on the build host (`{host}`)", request.backend.name()));
+        return Err(format!(
+            "the {} build of {program} failed {}. The messages above are the toolchain's.\n  {}",
+            request.backend.name(),
+            host.place,
+            host.advice
+        ));
     }
     Ok(output.stdout)
 }

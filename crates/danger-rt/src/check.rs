@@ -161,6 +161,13 @@ pub fn splits_locks() -> bool {
     SPLITS_LOCKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+const CHECKER_OPTIONS: &str = "the checker takes --max-states N, --no-liveness and --fine";
+
+fn refuse_option(message: String) -> ! {
+    eprintln!("error: {message}; {CHECKER_OPTIONS}");
+    std::process::exit(64)
+}
+
 impl Options {
     pub fn from_args() -> Self {
         let mut options = Options { max_states: 50_000_000, check_liveness: true };
@@ -168,11 +175,15 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--max-states" => {
-                    options.max_states = args.next().and_then(|v| v.parse().ok()).expect("--max-states takes a number")
+                    let value = args.next().unwrap_or_default();
+                    options.max_states = value
+                        .replace('_', "")
+                        .parse()
+                        .unwrap_or_else(|_| refuse_option(format!("--max-states takes a number of states, not `{value}`")))
                 }
                 "--no-liveness" => options.check_liveness = false,
                 "--fine" => FINE.store(true, std::sync::atomic::Ordering::Relaxed),
-                other => panic!("unknown checker option {other}"),
+                other => refuse_option(format!("unknown checker option `{other}`")),
             }
         }
         options
@@ -282,14 +293,35 @@ pub fn check<M: Model>(name: &str, options: Options) {
     let started = Instant::now();
     let verdict = Explorer::<M>::new(name, &options).run(&options);
     let seconds = started.elapsed().as_secs_f64();
-    let (word, code) = match verdict {
-        Verdict::Pass => ("PASS", 0),
-        Verdict::Fail => ("FAIL", 1),
-        Verdict::Incomplete => ("INCOMPLETE, the state bound was reached", 2),
-        Verdict::NotRobust => ("REFUSED, the program may have behaviors that are not sequentially consistent", 3),
+    let (word, code, next) = match verdict {
+        Verdict::Pass => ("PASS", 0, "Every reachable state of the model was checked; the `model { .. }` values bound how big that model is."),
+        Verdict::Fail => (
+            "FAIL",
+            1,
+            "The trace above is a shortest run to the failure. Fix the program, or, if that run is allowed, the property that rejects it.",
+        ),
+        Verdict::Incomplete => (
+            "INCOMPLETE, the state bound was reached",
+            2,
+            "Nothing failed in the states explored, but not every state was. Raise the bound with `-- --max-states N`, or shrink the values in the file's `model { .. }` block.",
+        ),
+        Verdict::NotRobust => (
+            "REFUSED, the program may have behaviors that are not sequentially consistent",
+            3,
+            "The checker explores sequentially consistent runs only, so it gives no verdict on a program whose weak accesses race.",
+        ),
     };
     println!("\nRESULT: {word} ({seconds:.2}s)");
+    println!("  {next}");
     std::process::exit(code)
+}
+
+fn replay_diverged() -> ! {
+    eprintln!(
+        "internal error: replaying the trace did not reach the state the search found. A step's outcome must depend \
+         only on the state and its `choose` picks, and code that reads a clock, a random number or a thread id breaks that."
+    );
+    std::process::exit(70)
 }
 
 /// A step that panicked: the message and the nondeterministic choices that led to it.
@@ -419,12 +451,14 @@ impl<M: Model> Explorer<M> {
         self.admit(&init, init_fp, ROOT, 0);
         if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&init)) {
             println!("\nINVARIANT VIOLATED: `{}` fails in the initial state", broken.name);
+            println!("  It is false before any process moves: check the initial values of the shared and aux state it reads.");
             self.print_trace(0, None);
             return Verdict::Fail;
         }
         for refinement in &self.refinements {
             if let Err(why) = refinement.check_init(&init) {
                 println!("\n{} VIOLATED: `{}`: {why}", refinement.kind(), refinement.name());
+                println!("  The mapping fails before any process moves.");
                 self.print_trace(0, None);
                 return Verdict::Fail;
             }
@@ -434,7 +468,7 @@ impl<M: Model> Explorer<M> {
         let mut transitions: u64 = 0;
         while let Some((current, state)) = frontier.pop_front() {
             if self.nodes.len() > options.max_states {
-                println!("stopped after {} states", self.nodes.len());
+                println!("stopped after {} states, the bound that --max-states sets", self.nodes.len());
                 return Verdict::Incomplete;
             }
             let mut enabled = 0u64;
@@ -447,13 +481,19 @@ impl<M: Model> Explorer<M> {
                 let (status, nexts) = match stepped {
                     Ok(found) => found,
                     Err(StepPanic { message, choices }) => {
-                        let kind = if is_overflow(&message) { "OVERFLOW" } else { "ASSERTION FAILED" };
+                        let overflow = is_overflow(&message);
+                        let kind = if overflow { "OVERFLOW" } else { "ASSERTION FAILED" };
                         println!("\n{kind} in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));
+                        if overflow {
+                            println!("  An integer went out of its type's range. A `danger build --release` binary would wrap it silently.");
+                        } else {
+                            println!("  A step panicked: for example a failed assert!, an unwrap of None, an index out of range, a message no arm handles, or a broken contract.");
+                        }
                         if !choices.is_empty() {
                             println!("  (nondeterministic choices in the failing step: {choices:?})");
                         }
                         self.print_trace(current, None);
-                        println!("  then {} fails in its next step", M::process_name(pid));
+                        println!("  then {} panics in its next step, from {}", M::process_name(pid), M::location(&state, pid));
                         return Verdict::Fail;
                     }
                 };
@@ -472,7 +512,9 @@ impl<M: Model> Explorer<M> {
                             let id = self.admit(&next, fp, current, pid);
                             if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&next)) {
                                 println!("\nINVARIANT VIOLATED: `{}`", broken.name);
+                                println!("  It holds in every state before the last one of this trace, and is false in that one.");
                                 self.print_trace(id, None);
+                                println!("  `{}` is false here.", broken.name);
                                 return Verdict::Fail;
                             }
                             if self.nodes.len().is_multiple_of(1_000_000) {
@@ -496,6 +538,7 @@ impl<M: Model> Explorer<M> {
                                 M::location(&state, pid)
                             );
                             self.print_trace(current, Some((pid, target)));
+                            println!("  The last step is the one `{}` rejects.", refinement.name());
                             return Verdict::Fail;
                         }
                     }
@@ -515,11 +558,14 @@ impl<M: Model> Explorer<M> {
                     for pid in waiting_on_lock.iter().chain(unfinished.iter().filter(|p| !waiting_on_lock.contains(p))) {
                         println!("  {} is stuck at {}", M::process_name(*pid), M::location(&state, *pid));
                     }
+                    println!("  Each one waits on a lock, a `receive` or a `load .. until` that no process left can satisfy.");
+                    println!("  A process that should be allowed to wait forever, such as a server, is declared `daemon`.");
                     self.print_trace(current, None);
                     return Verdict::Fail;
                 }
                 if let Some(why) = M::leaked(&state) {
                     println!("\nLEAK: {why}");
+                    println!("  Every process has stopped, and a linear message was never received: a message must be consumed exactly once.");
                     self.print_trace(current, None);
                     return Verdict::Fail;
                 }
@@ -556,12 +602,11 @@ impl<M: Model> Explorer<M> {
     }
 
     fn step_to(&self, state: &M::State, pid: usize, target: u32) -> M::State {
-        let Ok((_, nexts)) = successors::<M>(state, pid) else { panic!("replay diverged") };
-        nexts
-            .into_iter()
-            .map(|successor| successor.state)
-            .find(|s| self.seen.get(&fingerprint(s)) == Some(&target))
-            .expect("replay diverged: the model is not deterministic")
+        let Ok((_, nexts)) = successors::<M>(state, pid) else { replay_diverged() };
+        let Some(next) = nexts.into_iter().map(|successor| successor.state).find(|s| self.seen.get(&fingerprint(s)) == Some(&target)) else {
+            replay_diverged()
+        };
+        next
     }
 
     fn path_from_root(&self, mut at: u32) -> Vec<(usize, u32)> {
@@ -584,13 +629,16 @@ impl<M: Model> Explorer<M> {
     fn print_behavior(&self, steps: &[(usize, u32)], loop_from: Option<usize>) {
         let mut state = M::init();
         let mut previous = M::describe(&state);
-        println!("\nCounterexample, {} steps. Initial state:", steps.len());
+        let plural = if steps.len() == 1 { "" } else { "s" };
+        println!("\nCounterexample, {} step{plural}. Each step names the process that moved, the statement it", steps.len());
+        println!("moved from and the one it stopped at, then every variable it changed (old -> new).");
+        println!("Initial state:");
         for (key, value) in &previous {
             println!("    {key} = {value}");
         }
         for (number, &(pid, target)) in steps.iter().enumerate() {
             if loop_from == Some(number) {
-                println!("  ---- from here the behavior repeats forever ----");
+                println!("  ---- from here the behavior repeats forever: steps {} to {} form a cycle ----", number + 1, steps.len());
             }
             let next = self.step_to(&state, pid, target);
             println!(
@@ -661,6 +709,7 @@ impl<M: Model> Explorer<M> {
             let may_stutter = live.enabled[id] & fair == 0 && live.edges[id].iter().all(|e| e.sender == NO_SENDER);
             if is_pending && (stuck || may_stutter) {
                 println!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
+                println!("  The trace reaches a state where the left side has held and the right side has not since, and no fair process moves again.");
                 self.print_behavior(&prefix_to(id as u32), None);
                 if stuck {
                     println!("  (no process can move again)");
@@ -672,6 +721,7 @@ impl<M: Model> Explorer<M> {
         }
         if let Some((component, members)) = self.fair_component(&pending, None) {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior cycles forever without reaching the goal");
+            println!("  Every fair process keeps moving in the cycle, so fairness does not rule it out: the program itself never reaches the goal.");
             let entry = component[0];
             let mut steps = prefix_to(entry);
             let loop_from = steps.len();
@@ -702,6 +752,7 @@ impl<M: Model> Explorer<M> {
             let may_stutter = live.enabled[id] & fair == 0 && live.edges[id].iter().all(|e| e.sender == NO_SENDER);
             if stuck || may_stutter {
                 println!("\nLIVENESS VIOLATED: `{name}`: the system may stop where it does not hold");
+                println!("  The trace ends in a state where it is false and no fair process can move again.");
                 self.print_behavior(&self.path_from_root(id as u32), None);
                 return false;
             }
@@ -709,6 +760,7 @@ impl<M: Model> Explorer<M> {
         let everywhere = vec![true; outside_p.len()];
         if let Some((component, members)) = self.fair_component(&everywhere, Some(&outside_p)) {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior leaves it again and again");
+            println!("  Every fair process keeps moving in the cycle, and the cycle passes through states where it is false.");
             let entry = *component.iter().find(|&&s| outside_p[s as usize]).unwrap_or(&component[0]);
             let mut steps = self.path_from_root(entry);
             let loop_from = steps.len();

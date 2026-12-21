@@ -4,13 +4,13 @@ set -euo pipefail
 usage="usage: rattle-proof-kit.sh [--release-library] [--program BAZEL_TARGET | --extend KIT]
 
 Runs on the build host, as \`DANGER_BUILD_HOST\`'s shell reads it:
-  ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\" < scripts/rattle-proof-kit.sh
+  sh -c \"\$DANGER_BUILD_HOST\" < scripts/rattle-proof-kit.sh
 
 Copies what proving a single-file Danger program needs out of the fork checkout, once Bazel has
 proved its standard library there with the checkout's compiler: that compiler, each library
 crate's interfaces, bodies, contracts and theorem, the two checked logics with their hashes, and
 the logic's sources. Bazel's outputs are hard links, since Bazel replaces an output instead of
-rewriting it, so a kit takes little disk and its bytes can't change. The kit goes to ~/dg/proofs/<hash of every file in it>, read-only, and
+rewriting it, so a kit takes little disk and its bytes can't change. The kit goes to RATTLE_PROOFS_ROOT/<hash of every file in it>, read-only, and
 \`current\` there links to it. \`rattle-verdict.sh\` reads the kit, so later edits and rebuilds in
 the shared checkout can't mix two builds into one verdict.
 
@@ -33,12 +33,16 @@ must be the ones proved: the kit's compiler has to rebuild each crate's .rti, .r
 them byte for byte, or there is no kit. --extend KIT
 makes a new kit of KIT's files plus these, with the library of RATTLE_SOURCES and no Bazel, for a
 kit made before kits held them; give --release-library exactly when KIT's library is a release one.
-  RATTLE_SOURCES      the fork's rattle/ directory (default ~/rattle/rattle)
+  DANGER_FORK_ROOT    where the defaults below are (default ~/danger-fork)
+  RATTLE_SOURCES      the fork's rattle/ directory (default DANGER_FORK_ROOT/rattle/rattle)
+  BAZEL               the Bazel that proved the library (default bazel)
+  DANGER_LIMIT        a command that runs the rest of its arguments within the time limit its first
+                      gives, and within whatever memory limit the host sets (default timeout)
   RATTLE_BAZEL_OUTPUT_BASE
                       the --output_base of the Bazel run that proved the library, when it isn't the
                       checkout's own, as for a run with --symlink_prefix=/ that leaves another
                       agent's bazel-bin alone
-  RATTLE_PROOFS_ROOT  where kits are kept (default ~/dg/proofs)"
+  RATTLE_PROOFS_ROOT  where kits are kept (default DANGER_FORK_ROOT/proofs)"
 
 program=//tests/first_programs/word_frequency:word_frequency
 settings=() link=current mode=debug extend=
@@ -52,8 +56,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-sources=${RATTLE_SOURCES:-$HOME/rattle/rattle}
-root=${RATTLE_PROOFS_ROOT:-$HOME/dg/proofs}
+fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
+sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
+root=${RATTLE_PROOFS_ROOT:-$fork_root/proofs}
 startup=()
 if [ -n "${RATTLE_BAZEL_OUTPUT_BASE:-}" ]; then
   startup=(--output_base="$RATTLE_BAZEL_OUTPUT_BASE")
@@ -72,7 +77,7 @@ trap 'if [ -d "$staging" ]; then find "$staging" -type d -exec chmod u+w {} +; f
 
 stage_from_bazel() {
   mkdir -p "$staging/library" "$staging/bazel" "$staging/src"
-  timeout 600 env -C "$sources" "$HOME/bin/bazel" "${startup[@]}" aquery --curses=no --noshow_progress --output=text "${settings[@]}" \
+  timeout 600 env -C "$sources" "${BAZEL:-bazel}" "${startup[@]}" aquery --curses=no --noshow_progress --output=text "${settings[@]}" \
     "mnemonic(\"RattleTheorem|RattleVerdict\", $program)" 2> /dev/null > "$staging/aquery.txt"
   python3 -I - "$staging" "$execroot" "$staging/aquery.txt" <<'EOF'
 import re, shlex, sys
@@ -174,7 +179,7 @@ smoke() {
   while read -r line; do logic+=(--logic "$line"); done < "$staging/logic.list"
   for crate in core std; do interfaces+=(--interface "$staging/library/$crate/$crate.rti" --codegen-interface "$staging/library/$crate/$crate.rtc"); done
   for crate in "${crates[@]}"; do contracts+=(--contracts "$staging/library/$crate/$crate.contracts"); done
-  "$HOME/bin/light" 10m env -C "$staging/src" "$staging/rattle" theorem --crate-name "$name" --edition "$name/2021" \
+  "${DANGER_LIMIT:-timeout}" 10m env -C "$staging/src" "$staging/rattle" theorem --crate-name "$name" --edition "$name/2021" \
     --output "$cache/theorem" --threads 4 --logic-hashes "$staging/bazel/logic.hashes" "${logic[@]}" \
     --checked-logic "$staging/bazel/checked_logic" "${interfaces[@]}" "${contracts[@]}" --untracked "$cache/$name.rs" \
     > "$cache/log" 2>&1

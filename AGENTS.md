@@ -34,6 +34,17 @@
     `scripts/bench-quiet.sh`.
   - Install a script on the host by writing a new file and `mv`-ing it into place: bash reads a
     running script as it goes.
+  - The repository's scripts and `danger` name no host and no host path; each reads it from the
+    environment. Here the build host is CT 222 on diligence, as `builder`, with the fork's
+    toolchain under `~/dg`, so export, before any script that runs there:
+    ```
+    export DANGER_BUILD_HOST="ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'DANGER_FORK_ROOT=~/dg DANGER_LIMIT=~/bin/light DANGER_LANE=~/bin/lane DANGER_HEAVY_LOCK=~/heavy.lock DANGER_QUIET_LANE=~/bin/lane\\ --all BAZEL=~/bin/bazel bash -s'\""
+    ```
+    The fast loop's checkout is `~/f2`, so `scripts/fork-model.sh` and `scripts/fork-native.sh` take
+    `RATTLE='$HOME/f2/rattle/build/fast/rattle' RATTLE_SOURCES='$HOME/f2/rattle'`. The trusted
+    checkout is `~/rattle`, so `scripts/rattle-proof-kit.sh` and `scripts/release.sh` take
+    `RATTLE_SOURCES=~/rattle/rattle`. `scripts/programs.sh` takes
+    `RATTLE_CHECKOUT=/home/bixby/danger-work/rattle`.
   - Every job on the build host runs under `~/bin/lane` (`lane --help`). `lane --both` is only for
     bootstraps and runs over 10 GB; it leaves lane 3 free for 10 GB jobs. `lane --all` takes every
     lane, and only `scripts/bench-quiet.sh` uses it. Lanes serve waiters in arrival order

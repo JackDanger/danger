@@ -7,7 +7,7 @@ Builds each example's native program with every back end (rustc, Rattle dev, Rat
 x86-64 and LLVM on AArch64), runs every build on the build host (AArch64 under qemu-aarch64), and
 compares each build's observable output, with the variants given, and exit status with the rustc build's. The examples
 default to examples/*.dg. With --rounds N, every build runs N times, interleaved, under
-~/heavy.lock on the host, and the table gives the median, minimum and maximum of the time each
+DANGER_HEAVY_LOCK on the host (default ~/.cache/danger/heavy.lock), and the table gives the median, minimum and maximum of the time each
 run reports. --release builds every back end as a release build, whose overflow wraps; the Rattle
 builds then carry verdicts, unless --unproved is also given. DANGER_BUILD_HOST is the build host's shell, as in \`danger build\`."
 
@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#examples[@]} -gt 0 ] || examples=("$root"/examples/*.dg)
-host=${DANGER_BUILD_HOST:-"ssh -o BatchMode=yes diligence \"pct exec 222 -- su - builder -c 'bash -s'\""}
+source "$root/scripts/build-host.sh"
 backends=(rustc rattle rattle-o3 llvm llvm-aarch64)
 run_limit=${RUN_LIMIT:-300}
 
@@ -52,7 +52,7 @@ for example in "${examples[@]}"; do
   done
 done
 
-remote_dir='$HOME/dg/backends'
+remote_dir="$remote_root/backends"
 { printf 'set -e; mkdir -p %s/bin %s/out; find %s/bin %s/out -type f -delete; exec tar -C %s/bin -x\n' \
     "$remote_dir" "$remote_dir" "$remote_dir" "$remote_dir" "$remote_dir"; tar -C "$work/bin" -c .; } \
   | timeout 600 sh -c "$host" || { echo "cannot send the builds to the build host" >&2; exit 1; }
@@ -76,7 +76,9 @@ run_all() {
 }
 if [ $rounds -gt 1 ]; then
   export -f run_all
-  timeout 3h flock ~/heavy.lock bash -c run_all >&2
+  lock=\${DANGER_HEAVY_LOCK:-\$HOME/.cache/danger/heavy.lock}
+  mkdir -p "\$(dirname "\$lock")"
+  timeout 3h flock "\$lock" bash -c run_all >&2
 else
   run_all >&2
 fi

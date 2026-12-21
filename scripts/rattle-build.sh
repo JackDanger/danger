@@ -10,12 +10,17 @@ may assume. --no-alias-attributes leaves noalias and readonly off an LLVM build'
 measure what they are worth. --panic-unwind, for the LLVM back end only, builds the program with
 #![panic(unwind)] added, and it and its library with --panic unwind, as Danger's docs/unwinding.md
 section 7 measures an unwind crate against rustc -O.
-  RATTLE          the compiler (default ~/dg/rattle/rattle/build/rattle)
-  RATTLE_SOURCES  the fork's rattle/ directory (default ~/dg/rattle/rattle, a worktree of the fork)
+  DANGER_FORK_ROOT
+                  where the defaults below are (default ~/danger-fork)
+  RATTLE          the compiler (default DANGER_FORK_ROOT/rattle/rattle/build/rattle)
+  RATTLE_SOURCES  the fork's rattle/ directory (default DANGER_FORK_ROOT/rattle/rattle, a worktree
+                  of the fork)
   RATTLE_LIBRARY  the standard library that Bazel built, if any (default \$RATTLE_SOURCES/bazel-bin/library)
-  MIR_LLVM        a copy of the fork's tools/mir-llvm, built with cargo (default ~/dg/mir-llvm)
+  MIR_LLVM        a copy of the fork's tools/mir-llvm, built with cargo (default DANGER_FORK_ROOT/mir-llvm)
   MIR_CACHE       where the library is kept between builds, its MIR and, for --release, the whole
-                  library built without debug assertions (default ~/dg/mir)"
+                  library built without debug assertions (default DANGER_FORK_ROOT/mir)
+  CLANG           the clang that compiles an llvm build (default clang-19)
+install.sh's toolchain sets each of these when \`danger build\` runs it on this machine."
 
 backend= target=x86_64 release= target_cpu= unwinds= features=() emit_options=() positional=()
 while [ $# -gt 0 ]; do
@@ -38,17 +43,23 @@ name=$(basename "$source_file"); name=${name%.*}
 build_mode=debug
 [ -n "$release" ] && build_mode=release
 
-rattle=${RATTLE:-$HOME/dg/rattle/rattle/build/rattle}
-sources=${RATTLE_SOURCES:-$HOME/dg/rattle/rattle}
+fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
+rattle=${RATTLE:-$fork_root/rattle/rattle/build/rattle}
+sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
 bazel_library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
-mir_llvm=${MIR_LLVM:-$HOME/dg/mir-llvm}
+mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
+[ -x "$rattle" ] || { echo "no Rattle compiler at $rattle: install the toolchain with install.sh, or set RATTLE" >&2; exit 1; }
+if [ "$backend" = llvm ]; then
+  command -v "${CLANG:-clang-19}" > /dev/null || { echo "the llvm back end needs ${CLANG:-clang-19} and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
+  [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm: install the toolchain with install.sh, or set MIR_LLVM" >&2; exit 1; }
+fi
 crates=(core os access heap global alloc std)
 crate_list=$(IFS=,; echo "${crates[*]}")
 
 toolchain_inputs=("$rattle")
 [ ! -e "$bazel_library/std/std.rti" ] || toolchain_inputs+=("$bazel_library/std/std.rti")
 toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
-library=${MIR_CACHE:-$HOME/dg/mir}/$toolchain/$build_mode
+library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
 panic_options=()
 if [ -n "$unwinds" ]; then
   library=$library-unwind
