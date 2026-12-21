@@ -58,11 +58,16 @@ impl Locations {
     }
 
     fn local(&self, path: &str) -> Option<PathBuf> {
-        let (_, suffix) = path.rsplit_once(&self.scratch)?;
-        let (unique, relative) = suffix.split_once('/')?;
-        if unique.len() != 6 || !unique.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return None;
-        }
+        let relative = if matches!(self.files, Files::Cargo { .. }) && path.starts_with("units/") {
+            path
+        } else {
+            let (_, suffix) = path.rsplit_once(&self.scratch)?;
+            let (unique, relative) = suffix.split_once('/')?;
+            if unique.len() != 6 || !unique.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            relative
+        };
         // Interpret the host's slash separators only. In particular don't
         // accept a Windows prefix, a parent directory, or an absolute path.
         if relative.contains(['\\', ':'])
@@ -270,8 +275,11 @@ mod tests {
             HashMap::from([("dep".to_owned(), dir)]),
         );
         let remote = "/tmp/cargo-demo.X12345/units/dep/src/lib.rs";
+        assert_eq!(paths.local("units/dep/src/lib.rs"), Some(original.clone()));
+        assert!(paths.local("units/dep/../src/lib.rs").is_none());
         assert_eq!(paths.local(remote), Some(original));
         std::fs::write(&staged, "expanded").unwrap();
+        assert_eq!(paths.local("units/dep/src/lib.rs"), Some(staged.clone()));
         assert_eq!(paths.local(remote), Some(staged));
         assert!(paths
             .local("/tmp/cargo-demo.X12345/units/other/src/lib.rs")

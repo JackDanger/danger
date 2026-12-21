@@ -26,7 +26,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
-dir=${positional[0]} output=${positional[1]}
+dir=$(cd -- "${positional[0]}" && pwd -P) output=${positional[1]}
 build_mode=debug
 [ -n "$release" ] && build_mode=release
 
@@ -91,6 +91,11 @@ esac
 
 out=$dir/out
 mkdir -p "$out"
+# Keep the random staging directory out of file!() and panic locations.
+# Resolve host inputs first so the compiler sees stable units/... names.
+case "$rattle" in /*) ;; *) rattle="$PWD/$rattle" ;; esac
+case "$library" in /*) ;; *) library="$PWD/$library" ;; esac
+compile_unit() (cd -- "$dir" && "$rattle" "$@")
 library_interfaces=() library_mir=()
 for crate in core std; do
   library_interfaces+=(--interface "$library/$crate/$crate.rti" --codegen-interface "$library/$crate/$crate.rtc")
@@ -98,18 +103,18 @@ done
 for crate in "${crates[@]}"; do library_mir+=("$library/$crate/$crate.rtm"); done
 mirs=()
 for i in "${!names[@]}"; do
-  name=${names[$i]} root=${roots[$i]}
+  name=${names[$i]} root=${roots[$i]#"$dir"/}
   interfaces=("${library_interfaces[@]}")
   if [ "${below[$i]}" != - ]; then
     IFS=, read -r -a deps <<< "${below[$i]}"
     for dep in "${deps[@]}"; do interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc"); done
   fi
   common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
-  "$rattle" interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root"
+  compile_unit interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root"
   if [ -n "$check" ]; then
-    "$rattle" bodies "${common[@]}" --output "$out/$name.bodies" --export-output "$out/$name.rtg" "$root"
+    compile_unit bodies "${common[@]}" --output "$out/$name.bodies" --export-output "$out/$name.rtg" "$root"
   else
-    "$rattle" mir "${common[@]}" --output "$out/$name.rtm" "$root"
+    compile_unit mir "${common[@]}" --output "$out/$name.rtm" "$root"
     mirs+=("$out/$name.rtm")
   fi
 done
