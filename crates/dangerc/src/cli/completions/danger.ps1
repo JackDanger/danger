@@ -3,7 +3,9 @@ Register-ArgumentCompleter -Native -CommandName danger -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $before = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -le ($cursorPosition - $wordToComplete.Length) } | ForEach-Object { $_.Extent.Text })
     if ($before -contains '--') { return }
-    $cmd = $before[1]
+    $first = 1
+    if ($before.Count -gt 1 -and $before[1] -like '+?*') { $first++ }
+    $cmd = $before[$first]
     $previous = $before[-1]
     $prefix = ''
     if ($wordToComplete -match '^(--[^=]+)=(.*)$') {
@@ -14,13 +16,13 @@ Register-ArgumentCompleter -Native -CommandName danger -ScriptBlock {
     $choices = switch ($previous) {
 @VALUES@
     }
-    if ($before.Count -le 1) {
+    if ($before.Count -le $first) {
         $choices = '@COMMANDS@ --help --version'
     } elseif (!$choices -and $wordToComplete -like '-*') {
         $choices = switch ($cmd) {
 @FLAGS@
         }
-    } elseif (!$choices -and $before.Count -eq 2) {
+    } elseif (!$choices -and $before.Count -eq ($first + 1)) {
         $choices = switch ($cmd) {
 @ARGS@
         }

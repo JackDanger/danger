@@ -10,15 +10,19 @@ pub(super) const CARGO_COMMANDS: &[&str] = &[
     "tree", "update",
 ];
 
+pub(super) const ALIASES: &[(&str, &str)] = &[
+    ("b", "build"),
+    ("c", "check"),
+    ("r", "run"),
+    ("t", "test"),
+    ("d", "doc"),
+];
+
 pub(super) fn alias(name: &str) -> &str {
-    match name {
-        "b" => "build",
-        "c" => "check",
-        "r" => "run",
-        "t" => "test",
-        "d" => "doc",
-        other => other,
-    }
+    ALIASES
+        .iter()
+        .find(|(short, _)| *short == name)
+        .map_or(name, |(_, full)| *full)
 }
 
 pub(crate) fn cargo(args: &[OsString]) -> Result<ExitCode, String> {
@@ -121,6 +125,17 @@ fn launch(command: &mut Command, tool: &str) -> Result<ExitCode, String> {
     }
 }
 
+/// The default Rattle artifact is a Linux x86-64 executable. Prefer
+/// instructions that work here, but never select remote execution implicitly.
+pub(super) fn rattle_run() -> &'static str {
+    let runner = std::env::var_os("DANGER_RUNNER").is_some_and(|v| !v.is_empty());
+    if runner || cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "danger run"
+    } else {
+        "danger run --on-host"
+    }
+}
+
 fn create_rattle(cmd: &str, options: &[OsString]) -> Result<(), String> {
     let mut dest = None;
     let mut flags = true;
@@ -178,6 +193,31 @@ fn create_rattle(cmd: &str, options: &[OsString]) -> Result<(), String> {
             out.write_all(b"fn main() {\n    println!(\"Hello from Rattle!\");\n}\n")
         })
         .map_err(|e| format!("cannot create {}: {e}", file.display()))?;
-    eprintln!("Created {}\n\nFrom the project directory, run\n  danger doctor --probe\n  danger run\n  danger check",file.display());
+    eprintln!(
+        "Created {}\n\nFrom the project directory, run\n  danger doctor --probe\n  {}\n  danger check",
+        file.display(), rattle_run()
+    );
+    if crate::backend::BuildHost::choose().is_err() {
+        eprintln!("\nSet up a Linux compiler first with `danger help backends`.");
+    }
     Ok(())
+}
+
+/// A common first attempt is "danger run src/main.rs". Preserve rustc's
+/// diagnostics and explain how to load the package's dependencies instead.
+pub(crate) fn standalone_error(error: String, path: &Path, command: &str) -> String {
+    let manifest = path
+        .ancestors()
+        .skip(1)
+        .take_while(|p| !p.join("Cargo.toml").exists())
+        .find(|p| p.file_name().is_some_and(|name| name == "src"))
+        .and_then(Path::parent)
+        .and_then(crate::cargo::manifest_of);
+    match manifest {
+        Some(file) => format!(
+            "{error}\n  A .rs path compiles one file without Cargo dependencies. Try `danger {command}` from the directory containing {}.",
+            file.display()
+        ),
+        None => error,
+    }
 }

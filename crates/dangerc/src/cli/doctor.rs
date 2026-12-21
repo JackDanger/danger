@@ -153,8 +153,11 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 r.detail.replace('\n', "\n                        ")
             );
         }
-        if ok && rattle_project {
-            println!("\nTry `danger check` to explore src/main.rt or `danger run` to run it.");
+        if ok && rattle_project && !rust {
+            println!(
+                "\nTry `danger check` to explore src/main.rt or `{}` to run it.",
+                super::projects::rattle_run()
+            );
         } else if ok && rust {
             println!("\nTry `danger demo` to see a lost update and its failing schedule.");
         }

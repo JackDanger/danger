@@ -4,7 +4,9 @@ _danger() {
     COMPREPLY=()
     cur=${COMP_WORDS[COMP_CWORD]}
     prev=${COMP_WORDS[COMP_CWORD-1]}
-    cmd=${COMP_WORDS[1]}
+    local first=1
+    if [[ ${COMP_WORDS[1]} == +?* && $COMP_CWORD -gt 1 ]]; then first=2; fi
+    cmd=${COMP_WORDS[first]}
     for ((i=1; i<COMP_CWORD; i++)); do
         [[ ${COMP_WORDS[i]} != -- ]] || return 0
     done
@@ -18,13 +20,13 @@ _danger() {
     case "$prev" in
 @VALUES@
     esac
-    if [[ $COMP_CWORD == 1 ]]; then
+    if (( COMP_CWORD == first )); then
         choices='@COMMANDS@ --help --version'
     elif [[ -z $choices && $cur == -* ]]; then
         case "$cmd" in
 @FLAGS@
         esac
-    elif [[ -z $choices && $COMP_CWORD == 2 ]]; then
+    elif [[ -z $choices ]] && (( COMP_CWORD == first + 1 )); then
         case "$cmd" in
 @ARGS@
         esac

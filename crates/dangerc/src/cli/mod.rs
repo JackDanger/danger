@@ -62,9 +62,10 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         match project()? {
             Some(path) if path.is_dir() => {
                 println!("Rattle project  {}\n", path.display());
-                println!("  danger build     Compile src/main.rt for Linux");
-                println!("  danger check     Explore the program with Rattle");
-                println!("  danger help backends    Configure a toolchain or build host\n");
+                println!("  danger build           Compile src/main.rt for Linux");
+                println!("  {:<22} Run the program", projects::rattle_run());
+                println!("  danger check           Explore the program with Rattle");
+                println!("  danger help backends   Configure a toolchain or build host\n");
             }
             Some(manifest) => {
                 println!("Cargo project  {}\n", manifest.display());

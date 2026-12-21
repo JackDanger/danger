@@ -17,6 +17,13 @@ bash -n "$work/danger.bash"
     COMP_CWORD=3
     _danger
     [[ "${COMPREPLY[*]}" == 'rattle rattle-o3' ]]
+    COMP_WORDS=(danger +stable b --ba)
+    _danger
+    [[ "${COMPREPLY[*]}" == '--backend' ]]
+    COMP_WORDS=(danger +stable c --explorer m)
+    COMP_CWORD=4
+    _danger
+    [[ "${COMPREPLY[*]}" == 'mir' ]]
 )
 if command -v zsh >/dev/null; then "$cli" completions zsh | zsh -n; fi
 if command -v fish >/dev/null; then "$cli" completions fish | fish --no-execute; fi
@@ -45,6 +52,13 @@ if "$cli" check "my counter.dg" --variant racy --json > result.json; then
   exit 1
 fi
 grep -F '"verdict":"violates nothing_lost"' result.json >/dev/null
+"$cli" new --rattle "rattle app"
+grep -F "fn main()" "rattle app/src/main.rt"
+"$cli" new --vcs none rust-app
+"$cli" b rust-app --offline
+"$cli" r rust-app --offline --quiet | grep -F 'Hello, world!'
+"$cli" cargo metadata --manifest-path rust-app/Cargo.toml --no-deps --format-version 1 > metadata
+grep -F 'rust-app' metadata >/dev/null
 mkdir -p app/src
 cat > app/src/main.rs <<'RS'
 fn main() { println!("arg={}", std::env::args().nth(1).unwrap()); }

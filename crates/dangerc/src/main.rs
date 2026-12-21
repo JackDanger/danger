@@ -543,7 +543,7 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
         home.work.join("danger-build/bin").join(home::source_key(&direct.source)).join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", direct.crate_name, backend.name()))
     });
     let options: &[&str] = match invocation.command.as_str() {
-        "check" if invocation.lib => &["--emit=metadata", "--crate-type=lib"],
+        "check" if invocation.lib || direct.source.file_name().is_some_and(|name| name == "lib.rs") => &["--emit=metadata", "--crate-type=lib"],
         "check" => &["--emit=metadata"],
         "test" => &["--test"],
         _ => &[],
@@ -562,7 +562,12 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
     };
     let edition = invocation.edition.as_deref().unwrap_or("2021");
     if invocation.on_host { return build.execute(edition, &invocation.passthrough); }
-    build.compile(edition, options, invocation.verbose)?;
+    if let Err(error) = build.compile(edition, options, invocation.verbose) {
+        if backend == Backend::Rustc {
+            return Err(cli::projects::standalone_error(error, &direct.source, &invocation.command));
+        }
+        return Err(error);
+    }
     match invocation.command.as_str() {
         "build" => {
             println!("{}", output.display());

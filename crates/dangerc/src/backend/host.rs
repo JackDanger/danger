@@ -244,10 +244,24 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
     }
 
     pub(crate) fn run(&self, script: String, capture: Capture) -> Result<Output, String> {
-        let mut command = Command::new("sh");
+        // Only the user's configured host command goes through the local
+        // shell. Send sources, executable arguments and the Bash script on
+        // stdin so a Windows client needs neither Git Bash nor WSL.
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(&self.shell);
+            c
+        };
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("cmd.exe");
+            c.args(["/D", "/S", "/C"])
+                .raw_arg(format!("\"{}\"", self.shell));
+            c
+        };
         command
-            .arg("-c")
-            .arg(&self.shell)
             .envs(self.environment.iter().map(|(k, v)| (*k, v)))
             .stdin(Stdio::piped());
         match capture {
@@ -261,7 +275,7 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
         }
         let mut child = command
             .spawn()
-            .map_err(|e| format!("cannot start sh for Rattle {}: {e}", self.place))?;
+            .map_err(|e| format!("cannot start the shell for Rattle {}: {e}", self.place))?;
         let mut stdin = child
             .stdin
             .take()

@@ -38,7 +38,8 @@ Usage: danger build [PATH] [OPTIONS]
 
 PATH defaults to the current project. Pass a directory, Cargo.toml,
 or a .rs, .rt or .dg file. Cargo builds keep the usual target directory.
-Single-file builds print the path of the executable.
+Single-file builds print the path of the executable. A .rs file builds
+on its own. Pass the project directory to include Cargo dependencies.
 
 Backends  --backend NAME
   rustc       Local Rust compiler (default for Cargo, .rs and .dg)
@@ -116,7 +117,7 @@ Usage: danger check [PATH] [OPTIONS] [-- EXPLORER_OPTIONS...]
 
 Model options
   --cargo           Force cargo check, even in a mixed project
-  --lib             Type-check a Rust library or select a Cargo library
+  --lib             Check a Rust library (automatic for lib.rs)
   --edition YEAR    Rust edition of a standalone .rs file (default 2021)
   --variant NAME    Enable a declared variant (repeatable)
   --model NAME      Choose a named set of .dg model parameters
@@ -195,8 +196,9 @@ Rattle setup (choose one)
 Only use a host you trust. Builds send sources and, for Cargo, prepared
 dependencies. The shell reads a script on stdin. Diagnostic output belongs
 on stderr. A build host does not automatically run your executable.
-On a non-Linux machine, set DANGER_RUNNER to a wrapper executable
-that accepts a Linux binary path followed by its program arguments.
+From a Mac or Windows PC, use danger run --on-host in a Rattle project.
+To run a Linux binary locally with a wrapper, set DANGER_RUNNER to the
+wrapper executable. It receives the binary path and program arguments.
 
 A .rt file or directory with src/main.rt selects Rattle automatically.
 Ordinary Cargo projects use rustc. The Rattle backends support a subset

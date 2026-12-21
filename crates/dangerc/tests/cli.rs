@@ -245,6 +245,7 @@ fn rust_files_work_standalone_and_diagnostics_keep_the_source_name() {
     );
     p.file("lib.rs", "pub fn f() -> u32 { 12 }");
     stdout(p.run(&["check", "--lib", "lib.rs"]));
+    stdout(p.run(&["check", "lib.rs"]));
     p.file("broken.rs", "fn main() { let n: usize = true; }");
     let err = error(p.run(&["check", "broken.rs"]));
     assert!(
@@ -953,4 +954,41 @@ fn mixed_cargo_hints_only_after_a_failed_human_build() {
         assert_eq!(result.status.code(), Some(101));
         assert!(!String::from_utf8_lossy(&result.stderr).contains("Danger fork"));
     }
+}
+
+#[test]
+fn failed_standalone_compiles_explain_cargo_dependencies_only_in_a_package() {
+    let p = Project::new("standalone-cargo");
+    p.file("a package/Cargo.toml", APP);
+    p.file("a package/src/main.rs", "fn main() { missing::f() }");
+    let msg = error(p.run(&["run", "a package/src/main.rs"]));
+    assert!(
+        msg.contains("missing") && msg.contains("`danger run`") && msg.contains("Cargo.toml"),
+        "{msg}"
+    );
+    assert!(!p.0.join("a package/Cargo.lock").exists());
+    p.file("src/main.rs", "fn main() { missing::f() }");
+    assert!(!error(p.run(&["check", "src/main.rs"])).contains("Cargo dependencies"));
+}
+
+#[test]
+fn rattle_next_steps_match_the_machine_and_do_not_contact_the_host() {
+    let p = Project::new("rt-next");
+    let cmd = |args: &[&str], runner: &str| {
+        p.cmd()
+            .env("DANGER_BUILD_HOST", "exit 29")
+            .env("DANGER_RUNNER", runner)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let creation = cmd(&["init", "--rattle"], "");
+    let msg = String::from_utf8(creation.stderr).unwrap();
+    assert!(creation.status.success(), "{msg}");
+    let remote = !cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    for output in [msg, stdout(cmd(&[], "")), stdout(cmd(&["doctor"], ""))] {
+        assert_eq!(output.contains("danger run --on-host"), remote, "{output}");
+        assert!(output.contains("danger run"));
+    }
+    assert!(!stdout(cmd(&["doctor"], "wrapper")).contains("--on-host"));
 }

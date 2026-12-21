@@ -41,6 +41,14 @@ danger build hello.rs --backend rattle -o hello-linux
 
 Use `export DANGER_BUILD_HOST='ssh builder bash -s'` if the remote shell already sets the variables. With the conventional fork layout, the default compiler is `$DANGER_FORK_ROOT/rattle/rattle/build/rattle` and the default LLVM directory is `$DANGER_FORK_ROOT/mir-llvm`. `DANGER_FORK_ROOT` defaults to `~/danger-fork` on the host.
 
+From PowerShell, configure a Linux host with OpenSSH. The Windows CLI passes the host command to `cmd.exe`. Only the Linux machine needs Bash.
+
+```powershell
+$env:DANGER_BUILD_HOST = 'ssh builder "RATTLE_SOURCES=~/rattle/rattle RATTLE=~/rattle/rattle/build/rattle bash -s"'
+danger doctor --backend rattle --probe
+danger run hello.rs --backend rattle --on-host
+```
+
 - `danger doctor` inspects local tools and configuration. Only `--probe` contacts the build host. It sends no project source.
 - `build` downloads a Linux executable. Keep connection banners off standard output. `run --on-host` executes in the build's temporary directory with standard input closed. It forwards arguments, output and exit status. It does not stage additional runtime data files.
 - For a custom local launch, set `DANGER_RUNNER` to an executable that accepts the Linux binary path followed by its arguments. For a foreign Linux architecture the built-in runner uses `qemu-aarch64` or `qemu-x86_64`.
