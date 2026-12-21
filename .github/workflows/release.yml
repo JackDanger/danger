@@ -1,0 +1,79 @@
+name: Publish native Danger
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New version (X.Y.Z)
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  VERSION: ${{ inputs.version }}
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, target: x86_64-unknown-linux-gnu}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {os: macos-15, target: aarch64-apple-darwin}
+          - {os: macos-15-intel, target: x86_64-apple-darwin}
+          - {os: windows-2025, target: x86_64-pc-windows-msvc}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build, stage and test the installed CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          rustc -vV | grep -F "host: $TARGET"
+          cargo build --release --locked -p dangerc
+          stage="danger-$VERSION"
+          lib="$stage/lib/danger"
+          mkdir -p "$stage/bin" "$lib/crates" "$lib/examples"
+          ext=
+          if [[ $TARGET == *windows* ]]; then ext=.exe; fi
+          cp "target/release/danger$ext" "$stage/bin/"
+          cp -R crates/danger-rt "$lib/crates/"
+          sed 's/"crates\/danger-rt", "crates\/dangerc"/"crates\/danger-rt"/' Cargo.toml > "$lib/Cargo.toml"
+          cp examples/*.dg bench/agent/counter/counter.dg "$lib/examples/"
+          cd "$stage"
+          export CARGO_NET_OFFLINE=true
+          "bin/danger$ext" test lib/danger/examples/counter.dg
+          "bin/danger$ext" build lib/danger/examples/counter.dg --release --backend rustc --output "lib/danger/counter$ext"
+          "lib/danger/counter$ext" | grep 'observed 4000000'
+          cd ..
+          tar -czf "danger-$VERSION-$TARGET.tar.gz" "$stage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: danger-*.tar.gz
+          if-no-files-found: error
+  publish:
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish only after all five installed builds pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(danger-*.tar.gz)
+          test "${#files[@]}" = 5
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Danger $VERSION" --notes "Native CLI, checker runtime, examples and a compiled smoke test for Apple Silicon, Intel Mac, Linux x86-64 and Arm64, and Windows x64. Building and checking custom programs requires Rust and a native linker. These archives use the rustc backend." \
+            SHA256SUMS "${files[@]}"
