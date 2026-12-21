@@ -25,7 +25,7 @@ use crate::scope::{
 };
 use crate::terms::{Arguments, trait_arguments};
 use base::{ItemId, SmallVec};
-use syntax::{Path, Segment, SegmentArguments, Type};
+use syntax::{GenericArgument, Path, Segment, SegmentArguments, Type, TypeKind};
 use types::proved::Inference;
 use types::{Goal, Head, Item, ItemKind, LangItem, Lifetime, Parameter, Ty, UnknownKind};
 
@@ -417,12 +417,9 @@ impl<'a> BodyScope<'a> {
             return at(segment.name().span(), reference);
         }
         if self.scope.settings().unsized_syntax
-            && no_arguments(segment).is_ok()
             && let ItemKind::Type(def) = item.kind()
             && !def.is_enum()
             && def.is_transparent()
-            && item.generics().parameters().is_empty()
-            && item.generics().lifetimes().is_empty()
             && let Some(variant) = def.variants().first()
         {
             let marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
@@ -434,9 +431,11 @@ impl<'a> BodyScope<'a> {
                         && item.own_table().head_at(fty) == Head::Named(marker)
                         && let Some(&elem_in_item) = item.own_table().children_at(fty).first()
                     {
-                        let elem = crate::terms::Arguments::new()
-                            .apply(types, item.own_table(), elem_in_item);
-                        let dst = types.leaf(Head::Named(item.id()));
+                        let dst = self
+                            .scope
+                            .named_type(types, item, segment, Omitted::Inferred)?;
+                        let args = Arguments::of(types, dst);
+                        let elem = args.apply(types, item.own_table(), elem_in_item);
                         return Ok(types.make(
                             Head::Named(ref_id),
                             &[Lifetime::Inferred],
@@ -643,7 +642,59 @@ impl<'a> BodyScope<'a> {
         ensures keeps { Resolves self.old self.new types.old types.new }
         ensures has { IfOk result (IsValue self.old.items types.new.table) }
     {
+        if self.scope.settings().unsized_syntax
+            && known.is_empty()
+            && let Some(value) = self.unsized_ptr_instance(types, item, segment)?
+        {
+            return Ok(value);
+        }
         Ok(Value::Item(item.id(), self.arguments(types, item, known, segment)?))
+    }
+
+    fn unsized_ptr_instance(
+        &mut self,
+        types: &mut Inference,
+        item: &Item,
+        segment: Segment<'a>,
+    ) -> Outcome<Option<Value>> {
+        let is_mut = match item.path().as_str() {
+            "core::ptr::casts::from_ref" => false,
+            "core::ptr::casts::from_mut" => true,
+            _ => return Ok(None),
+        };
+        let SegmentArguments::Angle(args) = segment.arguments() else {
+            return Ok(None);
+        };
+        if args.len() != 1 {
+            return Ok(None);
+        }
+        let GenericArgument::Type(written) = args.element(0) else {
+            return Ok(None);
+        };
+        if let TypeKind::Slice(element) = written.kind() {
+            let helper = if is_mut {
+                "__mut_slice_ptr_from_mut"
+            } else {
+                "__slice_ptr_from_ref"
+            };
+            let target = ItemId::root("core").child("ptr").child(helper);
+            if self.scope.items().find_known(target).is_some() {
+                let elem = self.scope.ty(types, element)?;
+                return Ok(Some(Value::Item(target, SmallVec::from_slice(&[elem]))));
+            }
+        }
+        if matches!(written.kind(), TypeKind::Path(p) if p.as_ident().is_some_and(|id| id.as_str() == "str")) {
+            let helper = if is_mut {
+                "__mut_str_ptr_from_mut"
+            } else {
+                "__str_ptr_from_ref"
+            };
+            let target = ItemId::root("core").child("ptr").child(helper);
+            if self.scope.items().find_known(target).is_some() {
+                return Ok(Some(Value::Item(target, SmallVec::new())));
+            }
+        }
+        Ok(None)
     }
 
     #[inline]
