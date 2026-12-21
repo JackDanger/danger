@@ -808,23 +808,37 @@ impl<'a> Frame<'a> {
         self.scopes.iter().any(|scope| matches!(scope.kind, ScopeKind::Tail))
     }
 
-    /// The function that the statement after the running one calls, if it is a direct call.
-    pub(crate) fn next_callee(&self) -> Option<ItemId> {
-        match self.scopes.last()?.statement_at(1)? {
-            Statement::Call(_, FunctionRef::Function(id, _), _) => Some(id),
-            _ => None,
+    /// A call may return through a local that is stored in its final
+    /// destination before the unwound test. When the callee raises, the
+    /// local is uninitialized. Skip only its matching delivery, just as
+    /// mir-llvm's check_after does, and leave the test as the next step.
+    pub(crate) fn land_at_check(&mut self, unwound: ItemId) -> bool {
+        let Some(scope) = self.scopes.last() else {
+            return false;
+        };
+        let deliver = scope.delivers_result(0);
+        let ahead = if deliver { 2 } else { 1 };
+        if !matches!(scope.statement_at(ahead),
+            Some(Statement::Call(_, FunctionRef::Function(id, _), args))
+                if id == unwound && args.len() == 0)
+        {
+            return false;
         }
+        if deliver {
+            let _ = self.next_statement();
+        }
+        true
     }
 
-    /// Whether the running statement, a check that writes `destination`, stands where a check may:
-    /// directly after a `Call`, and directly before a `Cond` on its result whose second body is
-    /// empty.
+    /// A check follows a call, optionally with the call's result store
+    /// between them, and must be immediately tested by a one-armed Cond.
     pub(crate) fn is_placed_check(&self, destination: Local) -> bool {
         let Some(scope) = self.scopes.last() else {
             return false;
         };
-        let follows_call = scope.position >= 2
-            && matches!(scope.body.clone().nth(scope.position.saturating_sub(2)), Some(Statement::Call(..)));
+        let follows_call = (scope.position >= 2
+            && matches!(scope.body.clone().nth(scope.position.saturating_sub(2)), Some(Statement::Call(..))))
+            || scope.delivers_result(2);
         let is_tested = match scope.statement_at(1) {
             Some(Statement::Cond(Operand::Copy(local), _, on_false)) => local == destination && on_false.is_empty(),
             _ => false,
@@ -872,6 +886,21 @@ impl<'a> Frame<'a> {
 }
 
 impl<'a> Scope<'a> {
+    /// The call is `back` statements before the current instruction.
+    /// A store of any other local is a separate user-visible operation.
+    fn delivers_result(&self, back: usize) -> bool {
+        let Some(index) = self.position.checked_sub(back.saturating_add(1)) else {
+            return false;
+        };
+        let mut body = self.body.clone();
+        match body.nth(index) {
+            Some(Statement::Call(dest, ..)) => {
+                matches!(body.next(), Some(Statement::Store(_, Operand::Copy(src))) if src == dest)
+            }
+            _ => false,
+        }
+    }
+
     /// The statement `ahead` after the running one, or the running one for 0.
     fn statement_at(&self, ahead: usize) -> Option<Statement<'a>> {
         self.body.clone().nth(self.position.checked_sub(1)?.checked_add(ahead)?)

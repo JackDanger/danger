@@ -44,7 +44,7 @@ def _switch_impl(ctx):
     return _SwitchInfo(value = ctx.build_setting_value)
 
 switch = rule(
-    doc = "A build setting that is on or off. `--//bazel:library_debug_assertions=false` compiles and proves the standard library's crates without debug assertions, as a release library. `--//bazel:panic_unwind=true` builds every crate with `--panic unwind`, so the library's `cfg(panic = \"unwind\")` code is the one checked and proved; only the LLVM back end runs it.",
+    doc = "A build setting that is on or off. `--//bazel:library_debug_assertions=false` compiles and proves the standard library's crates without debug assertions, as a release library. `--//bazel:panic_unwind=true` builds every crate with `--panic unwind`, so the library's `cfg(panic = \"unwind\")` code is the one checked and proved; the interpreter and LLVM back end run it.",
     implementation = _switch_impl,
     build_setting = config.bool(flag = True),
 )
