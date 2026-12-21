@@ -11,17 +11,24 @@
   little on anything else, including compile-time and proof guarantees, before a release build
   runs slower than `rustc -O` on the same program. Keep every guarantee that costs the release
   binary nothing.
-- **Write first, build later** (per Jack, 2026-12-20). Danger and the fork are checked at compile
-  time, so a build reports every error at once. Implement the whole change, code and proofs, by
-  reading the code it touches, without building, proving or running anything on the build host
-  along the way. Commit it to a side branch of its repo (`wip/<topic>` on the fork, pushed to
-  `fork`), never to `fork danger`. Builds happen together, at an integration point the
-  coordinator calls; then fix what the build reports. Benchmarks and model-checking runs that
-  measure finished work are not builds and still run.
+- **Trunk-based development with tight feedback loops** (per Jack, 2026-12-20). Nobody relies on
+  Danger yet and git makes going backward cheap, so do not maintain `wip/*` branch queues,
+  `wip/integration` triage choreography, or heavy CI gates on every change.
+  - Work directly on the trunk branch (`main` in `danger`, `danger` in `danger-rattle`). Use
+    short-lived branches only for speculative experiments we may throw away.
+  - Iterate in seconds, not hours: implement and run features end-to-end (`--unproved` while
+    iterating) against real targets (`gzippy`, `bench/`, examples) before investing in formal
+    proofs. Once the design and speed are right, write proofs with direct `antt` feedback on the
+    module being proved.
+  - Use both machines: run Rust builds/tests (`danger`, `mir-llvm`, local native `antt` proof
+    checks, `scripts/verify.sh`) directly on this laptop, and use CT 222 (`diligence`) for x86-64
+    Linux `rattle` fast-loop builds (`dev/fastloop.sh`), Linux differential tests, explorer runs,
+    and Linux x86-64 benchmarks.
 - **Keep the work fast** (per Jack, 2026-12-20). Time lost to a slow loop is a bug to fix now.
-  - Iterate with `lane 40m dev/fastloop.sh ~/fastloop/trusted/rattle` from a checkout's `rattle/`
-    (`~/BUILDING.md` on the build host); run the trusted bootstrap only before a push to
-    `fork danger`.
+  - Iterate with `lane 40m dev/fastloop.sh ~/fastloop/trusted/rattle` (or `dev/seed.sh` when stage 0
+    lacks new syntax/lang items) from a checkout's `rattle/` (`~/BUILDING.md` on the build host).
+    Run `./bootstrap.sh` only when updating the stage-0 seed or stamping a milestone—never as a
+    per-commit gate.
   - Runs under 2 GB, such as proof checks, explorer batches and bisects over a built compiler,
     take `light`, which pins them to the efficiency cores: CPUs 0-15 are kept for
     `scripts/bench-quiet.sh`.
@@ -32,13 +39,5 @@
     lane, and only `scripts/bench-quiet.sh` uses it. Lanes serve waiters in arrival order
     (`lane queue`), so a lane job ends within an hour: a longer run that fits in memory, such as
     model checking, Miri or a sweep, takes `MEMORY_MAX=6G light` instead.
-  - `LANE_PRIORITY=high` puts a lane job ahead of normal waiters. Only the critical path to early
-    adopters takes it: the fork's explorer and lowering reaching every example's expected verdict,
-    and mir-llvm release builds at least as fast as `rustc -O` on gzippy and `bench/`.
-  - A push to `fork danger` holds `~/push.lock` on the build host from the rebase onto
-    `fork/danger` through the bootstrap to the push (`flock ~/push.lock lane --both ...`), so no
-    other push lands between them and forces another bootstrap. Do everything else first.
-    After the push, still holding the lock, run `trusted-promote CHECKOUT` on the bootstrapped
-    checkout, so the fast loop's stage 0 accepts every syntax `fork/danger` has.
   - Never wait idle on a job: do the next step that doesn't need its result.
   - A step that is slow twice gets measured, and the time sink fixed, before a third run.
