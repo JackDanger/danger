@@ -193,7 +193,7 @@ impl Build<'_> {
     }
 }
 
-fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let partial = PathBuf::from(format!("{}.partial", path.display()));
     std::fs::write(&partial, bytes).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;

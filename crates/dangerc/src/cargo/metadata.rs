@@ -1,0 +1,292 @@
+//! The package graph, as Cargo resolves it. `cargo vendor` copies every registry and git source
+//! into the build's folder, checked against `Cargo.lock`'s sha256s, and `cargo metadata` reads the
+//! graph from there with the features Cargo enables, for x86-64 Linux.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use super::json::Json;
+
+pub const PLATFORM: &str = "x86_64-unknown-linux-gnu";
+
+#[derive(Clone, Debug)]
+pub struct Target {
+    /// As `Cargo.toml` names it.
+    pub name: String,
+    /// Its crate name, with `-` as `_`.
+    pub crate_name: String,
+    pub root: PathBuf,
+    pub edition: String,
+    pub is_proc_macro: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Package {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub dir: PathBuf,
+    pub lib: Option<Target>,
+    pub bins: Vec<Target>,
+    pub has_build_script: bool,
+    pub authors: Vec<String>,
+    pub description: String,
+    pub homepage: String,
+    pub repository: String,
+    pub license: String,
+    pub rust_version: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Dep {
+    /// What the dependent's source calls it: the crate name, or the name `package =` gives it.
+    pub extern_name: String,
+    pub package: String,
+    pub is_normal: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Node {
+    pub features: Vec<String>,
+    pub deps: Vec<Dep>,
+}
+
+pub struct Graph {
+    pub packages: BTreeMap<String, Package>,
+    pub nodes: HashMap<String, Node>,
+    pub root: String,
+    pub manifest: PathBuf,
+    /// The `--config` file that points Cargo at the vendored sources.
+    pub config: PathBuf,
+}
+
+/// What `cargo` is asked to resolve.
+#[derive(Clone, Debug, Default)]
+pub struct Selection {
+    pub features: Vec<String>,
+    pub no_default_features: bool,
+}
+
+impl Selection {
+    pub fn arguments(&self) -> Vec<String> {
+        let mut arguments = Vec::new();
+        if !self.features.is_empty() {
+            arguments.push("--features".to_string());
+            arguments.push(self.features.join(","));
+        }
+        if self.no_default_features {
+            arguments.push("--no-default-features".to_string());
+        }
+        arguments
+    }
+}
+
+fn run(command: &mut Command, what: &str) -> Result<String, String> {
+    let output = command.output().map_err(|e| format!("cannot run {what}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("{what} failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+    }
+    String::from_utf8(output.stdout).map_err(|_| format!("{what} printed text that is not UTF-8"))
+}
+
+impl Graph {
+    /// Vendors the manifest's dependencies into `work/vendor` and reads the graph. With no
+    /// `Cargo.lock`, Cargo resolves one first, as `cargo build` would.
+    pub fn load(manifest: &Path, work: &Path, selection: &Selection) -> Result<Graph, String> {
+        let manifest = manifest.canonicalize().map_err(|e| format!("cannot find {}: {e}", manifest.display()))?;
+        std::fs::create_dir_all(work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
+        let vendor = work.join("vendor");
+        let locked = manifest.parent().is_some_and(|dir| dir.join("Cargo.lock").exists());
+        let mut command = Command::new("cargo");
+        command.args(["vendor", "--quiet", "--versioned-dirs", "--manifest-path"]).arg(&manifest);
+        if locked {
+            command.arg("--locked");
+        }
+        command.arg(&vendor);
+        let config = run(&mut command, "cargo vendor")?;
+        let config_path = work.join("vendor.toml");
+        std::fs::write(&config_path, config).map_err(|e| format!("cannot write {}: {e}", config_path.display()))?;
+
+        let mut command = Command::new("cargo");
+        command
+            .args(["metadata", "--format-version", "1", "--offline", "--locked", "--filter-platform", PLATFORM, "--manifest-path"])
+            .arg(&manifest)
+            .arg("--config")
+            .arg(&config_path)
+            .args(selection.arguments());
+        let text = run(&mut command, "cargo metadata")?;
+        let metadata = Json::parse(&text).map_err(|e| format!("cannot read cargo metadata's output: {e}"))?;
+        Graph::read(&metadata, manifest, config_path)
+    }
+
+    fn read(metadata: &Json, manifest: PathBuf, config: PathBuf) -> Result<Graph, String> {
+        let mut packages = BTreeMap::new();
+        for package in metadata.get("packages").array() {
+            let package = read_package(package)?;
+            packages.insert(package.id.clone(), package);
+        }
+        let resolve = metadata.get("resolve");
+        let root = match resolve.get("root").str() {
+            Some(root) => root.to_string(),
+            None => return Err(format!("{} is a virtual workspace: name the Cargo.toml of the package to build", manifest.display())),
+        };
+        let mut nodes = HashMap::new();
+        for node in resolve.get("nodes").array() {
+            let id = node.get("id").text().to_string();
+            let mut deps = Vec::new();
+            for dep in node.get("deps").array() {
+                let kinds = dep.get("dep_kinds").array();
+                let is_normal = kinds.iter().any(|kind| kind.get("kind").is_null());
+                if is_normal || kinds.iter().any(|kind| kind.get("kind").str() == Some("build")) {
+                    deps.push(Dep { extern_name: dep.get("name").text().to_string(), package: dep.get("pkg").text().to_string(), is_normal });
+                }
+            }
+            nodes.insert(id, Node { features: node.get("features").strings(), deps });
+        }
+        Ok(Graph { packages, nodes, root, manifest, config })
+    }
+
+    pub fn package(&self, id: &str) -> Result<&Package, String> {
+        self.packages.get(id).ok_or_else(|| format!("cargo metadata lists no package {id}"))
+    }
+
+    pub fn node(&self, id: &str) -> Node {
+        self.nodes.get(id).cloned().unwrap_or_default()
+    }
+
+    /// The normal dependencies that have a library, in the order Cargo lists them.
+    pub fn normal_deps(&self, id: &str) -> Vec<Dep> {
+        self.node(id)
+            .deps
+            .into_iter()
+            .filter(|dep| dep.is_normal && self.packages.get(&dep.package).is_some_and(|package| package.lib.is_some()))
+            .collect()
+    }
+
+    /// Every package that `start` reaches by normal dependencies, `start` first, then each after
+    /// the packages it depends on, and its distance from `start`.
+    pub fn closure(&self, start: &str) -> Vec<(String, usize)> {
+        let mut distance: HashMap<String, usize> = HashMap::new();
+        let mut queue = std::collections::VecDeque::from([(start.to_string(), 0usize)]);
+        while let Some((id, steps)) = queue.pop_front() {
+            if distance.contains_key(&id) {
+                continue;
+            }
+            distance.insert(id.clone(), steps);
+            for dep in self.normal_deps(&id) {
+                queue.push_back((dep.package, steps + 1));
+            }
+        }
+        let mut found: Vec<(String, usize)> = distance.into_iter().collect();
+        found.sort();
+        found
+    }
+
+    /// The packages that `roots` reach by normal dependencies, each after its dependencies.
+    pub fn in_dependency_order(&self, roots: &[String]) -> Vec<String> {
+        let mut order = Vec::new();
+        let mut state: HashMap<String, bool> = HashMap::new();
+        for root in roots {
+            self.visit(root, &mut state, &mut order);
+        }
+        order
+    }
+
+    fn visit(&self, id: &str, state: &mut HashMap<String, bool>, order: &mut Vec<String>) {
+        if state.contains_key(id) {
+            return;
+        }
+        state.insert(id.to_string(), false);
+        for dep in self.normal_deps(id) {
+            self.visit(&dep.package, state, order);
+        }
+        state.insert(id.to_string(), true);
+        order.push(id.to_string());
+    }
+}
+
+fn text_of(value: &Json) -> String {
+    value.text().to_string()
+}
+
+fn read_target(target: &Json, package_edition: &str) -> Target {
+    let kinds = target.get("kind").strings();
+    Target {
+        name: target.get("name").text().to_string(),
+        crate_name: target.get("name").text().replace('-', "_"),
+        root: PathBuf::from(target.get("src_path").text()),
+        edition: target.get("edition").str().unwrap_or(package_edition).to_string(),
+        is_proc_macro: kinds.iter().any(|kind| kind == "proc-macro"),
+    }
+}
+
+fn read_package(package: &Json) -> Result<Package, String> {
+    let manifest = PathBuf::from(package.get("manifest_path").text());
+    let dir = manifest.parent().ok_or_else(|| format!("{} has no folder", manifest.display()))?.to_path_buf();
+    let edition = package.get("edition").str().unwrap_or("2015").to_string();
+    let mut lib = None;
+    let mut bins = Vec::new();
+    let mut has_build_script = false;
+    for target in package.get("targets").array() {
+        let kinds = target.get("kind").strings();
+        if kinds.iter().any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "dylib" | "proc-macro")) {
+            lib = Some(read_target(target, &edition));
+        } else if kinds.iter().any(|kind| kind == "bin") {
+            bins.push(read_target(target, &edition));
+        } else if kinds.iter().any(|kind| kind == "custom-build") {
+            has_build_script = true;
+        }
+    }
+    Ok(Package {
+        id: text_of(package.get("id")),
+        name: text_of(package.get("name")),
+        version: text_of(package.get("version")),
+        dir,
+        lib,
+        bins,
+        has_build_script,
+        authors: package.get("authors").strings(),
+        description: text_of(package.get("description")),
+        homepage: text_of(package.get("homepage")),
+        repository: text_of(package.get("repository")),
+        license: text_of(package.get("license")),
+        rust_version: text_of(package.get("rust_version")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Graph;
+    use crate::cargo::json::Json;
+    use std::path::PathBuf;
+
+    #[test]
+    fn reads_renames_and_proc_macros() {
+        let text = r#"{"packages": [
+            {"id": "app 0.1.0", "name": "app", "version": "0.1.0", "manifest_path": "/w/app/Cargo.toml", "edition": "2021",
+             "targets": [{"name": "app", "kind": ["bin"], "src_path": "/w/app/src/main.rs", "edition": "2021"}]},
+            {"id": "log 0.4.0", "name": "log", "version": "0.4.0", "manifest_path": "/v/log/Cargo.toml", "edition": "2018",
+             "targets": [{"name": "log", "kind": ["lib"], "src_path": "/v/log/src/lib.rs"},
+                         {"name": "build-script-build", "kind": ["custom-build"], "src_path": "/v/log/build.rs"}]},
+            {"id": "der 1.0.0", "name": "der-ive", "version": "1.0.0", "manifest_path": "/v/der/Cargo.toml", "edition": "2021",
+             "targets": [{"name": "der-ive", "kind": ["proc-macro"], "src_path": "/v/der/src/lib.rs", "edition": "2021"}]}],
+            "resolve": {"root": "app 0.1.0", "nodes": [
+              {"id": "app 0.1.0", "features": [], "deps": [
+                {"name": "log2", "pkg": "log 0.4.0", "dep_kinds": [{"kind": null, "target": null}]},
+                {"name": "der_ive", "pkg": "der 1.0.0", "dep_kinds": [{"kind": "dev", "target": null}]}]},
+              {"id": "log 0.4.0", "features": ["std"], "deps": []},
+              {"id": "der 1.0.0", "features": [], "deps": []}]}}"#;
+        let graph = Graph::read(&Json::parse(text).unwrap(), PathBuf::from("/w/app/Cargo.toml"), PathBuf::from("/w/vendor.toml")).unwrap();
+        let deps = graph.normal_deps("app 0.1.0");
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].extern_name, "log2");
+        let log = graph.package("log 0.4.0").unwrap();
+        assert!(log.has_build_script);
+        assert_eq!(log.lib.as_ref().unwrap().edition, "2018");
+        assert!(graph.package("der 1.0.0").unwrap().lib.as_ref().unwrap().is_proc_macro);
+        assert_eq!(graph.package("der 1.0.0").unwrap().lib.as_ref().unwrap().crate_name, "der_ive");
+        assert_eq!(graph.in_dependency_order(&["app 0.1.0".to_string()]), vec!["log 0.4.0", "app 0.1.0"]);
+        assert_eq!(graph.node("log 0.4.0").features, vec!["std"]);
+    }
+}

@@ -1,0 +1,117 @@
+//! The conditions of `cfg` and `cfg_attr`, as the fork evaluates them for one crate
+//! (`syntax/expand/src/conditions.rt`): the target is x86-64 Linux, tests are off, and a panic
+//! aborts. A derive's input is configured with these before the macro sees it, as rustc does.
+
+use super::tokens::{Kind, Tokens};
+
+#[derive(Clone, Debug, Default)]
+pub struct Cfg {
+    pub features: Vec<String>,
+    pub options: Vec<String>,
+    pub valued: Vec<(String, String)>,
+    pub debug_assertions: bool,
+}
+
+/// Whether the target or the build fixes this name, as the fork's `is_fixed_condition` says.
+pub fn is_fixed(name: &str) -> bool {
+    name.starts_with("target_")
+        || matches!(name, "test" | "debug_assertions" | "true" | "false" | "unix" | "windows" | "feature" | "panic")
+}
+
+impl Cfg {
+    /// Whether the condition in the tokens from `first` up to `after` holds.
+    pub fn holds(&self, tokens: &Tokens, first: usize, after: usize) -> Result<bool, String> {
+        let (value, next) = self.predicate(tokens, first, after)?;
+        let next = if tokens.is_punct(next, b',') { next + 1 } else { next };
+        if next != after {
+            return Err(format!("a malformed `cfg` condition: `{}`", tokens.slice(first, after.saturating_sub(1).max(first))));
+        }
+        Ok(value)
+    }
+
+    /// The value of the predicate at `index`, and the index after it.
+    pub fn predicate(&self, tokens: &Tokens, index: usize, after: usize) -> Result<(bool, usize), String> {
+        let malformed = || format!("a malformed `cfg` condition at `{}`", tokens.spelling(index));
+        if index >= after || tokens.kind(index) != Some(Kind::Ident) {
+            return Err(malformed());
+        }
+        let name = tokens.spelling(index);
+        if tokens.kind(index + 1) == Some(Kind::Open(b'(')) && index + 1 < after {
+            let close = tokens.partner[index + 1];
+            let mut values = Vec::new();
+            let mut at = index + 2;
+            while at < close {
+                let (value, next) = self.predicate(tokens, at, close)?;
+                values.push(value);
+                at = next;
+                if tokens.is_punct(at, b',') {
+                    at += 1;
+                } else if at != close {
+                    return Err(malformed());
+                }
+            }
+            let value = match name {
+                "all" => values.iter().all(|value| *value),
+                "any" => values.iter().any(|value| *value),
+                "not" if values.len() == 1 => !values[0],
+                _ => return Err(malformed()),
+            };
+            return Ok((value, close + 1));
+        }
+        if tokens.is_punct(index + 1, b'=') && index + 2 < after {
+            if tokens.kind(index + 2) != Some(Kind::Literal) {
+                return Err(malformed());
+            }
+            let quoted = tokens.spelling(index + 2);
+            let value = quoted.strip_prefix('"').and_then(|it| it.strip_suffix('"')).ok_or_else(malformed)?;
+            return Ok((self.has_value(name, value), index + 3));
+        }
+        Ok((self.has(name), index + 1))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        match name {
+            "debug_assertions" => self.debug_assertions,
+            "true" | "unix" => true,
+            _ if is_fixed(name) => false,
+            _ => self.options.iter().any(|option| option == name),
+        }
+    }
+
+    fn has_value(&self, name: &str, value: &str) -> bool {
+        match name {
+            "feature" => self.features.iter().any(|feature| feature == value),
+            "panic" => value == "abort",
+            "target_abi" | "target_env" => value.is_empty(),
+            "target_arch" => value == "x86_64",
+            "target_endian" => value == "little",
+            "target_family" => value == "unix",
+            "target_has_atomic" => matches!(value, "8" | "16" | "32" | "64" | "ptr"),
+            "target_os" => value == "linux",
+            "target_pointer_width" => value == "64",
+            "target_vendor" => value == "unknown",
+            _ if is_fixed(name) => false,
+            _ => self.valued.iter().any(|(given, given_value)| given == name && given_value == value),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cfg;
+    use crate::cargo::tokens::Tokens;
+
+    fn holds(cfg: &Cfg, condition: &str) -> bool {
+        let tokens = Tokens::lex(condition).unwrap();
+        cfg.holds(&tokens, 0, tokens.len()).unwrap()
+    }
+
+    #[test]
+    fn evaluates_as_the_fork_does() {
+        let cfg = Cfg { features: vec!["std".into()], options: vec!["fast".into()], valued: vec![("level".into(), "3".into())], debug_assertions: true };
+        assert!(holds(&cfg, r#"all(feature = "std", fast, level = "3", unix, target_os = "linux")"#));
+        assert!(!holds(&cfg, r#"any(feature = "alloc", windows, test, target_os = "macos")"#));
+        assert!(holds(&cfg, r#"not(any(slow, level = "2"),)"#));
+        assert!(holds(&cfg, "debug_assertions"));
+    }
+}
