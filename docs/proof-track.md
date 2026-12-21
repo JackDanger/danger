@@ -60,11 +60,10 @@ instead goes through a contract and one theorem:
 - **The verdict lists the functions beside the claim.** `KeepsSteps program main steps`
   (`logic/guarantees/src/Steps.antt`) is its own statement, because 92 files build a `Claim`
   record and the examples pin theirs by `refl`. `Callee.id` names the generic item, so one id
-  covers every instance. Listing a function whose contract doesn't give the fact only makes the
-  proof fail. The compiler has yet to emit the list: make `with_addr_inbounds` a lang item
-  (`compiler/types/src/lang.rt` and its encoding proofs under `compiler/types/specs` and
-  `proofs/Answers`, `resolve/src/headers/lang.rt`, `parameters_of_lang` in `types/src/closed.rt`),
-  then have `claims.rt` emit `steps` from it as `add_main` emits `limit`.
+  covers every instance. `with_addr_inbounds` is lang item `with_addr_inbounds`; `claims.rt` gives
+  it an `IsStepOf` claim (`logic/generated/src/Source/Claims.antt`), which core proves as
+  `ptr-with_addr_inbounds-step`, and `rattle verdict --mir` lists the ids of those claims after the
+  hints: a compact count, then each id as a u64 LE, before the checksum.
 - **`KeepsSteps`:** at every reachable state, an awake thread about to call a listed function with
   `[ptr p, usize a]` has `a` equal to `p`'s address, or `StaysInside`: `p`'s provenance names a
   live block, every address in `[p, a)` is mapped there (a heap block may have unmapped pages,
@@ -74,10 +73,12 @@ instead goes through a contract and one theorem:
   needs only that `machine_state w n ∗ L.pre me i z` gives `Stays` for a listed call, and gets
   the rest from `call_fact` (`Adequate/Limits.antt`), which keeps the memory state that
   `seat_fact` drops. `owned_step` (`logic/sep/src/State/Blocks/Exposing.antt`) gives `StaysInside`
-  from bytes owned at a pointer, by `owned_block` per byte. What remains is the link-level proof
-  that the contract's `values_at` places reach those bytes through `points`, and the isize bound:
-  add `requires* { specs.fact (specs.IsSize (index * specs.size_of T-name)) }`, which callers
-  discharge from `HasLayout` (`size_fits` in `logic/sep/src/Places/Typing.antt`).
+  from bytes owned at a pointer, by `owned_block` per byte, and `machine_step_stays`
+  (`logic/types/src/Slice/Steps.antt`) from the places of the first `index` elements. The
+  contract asks `IsSize (index * size_of T)`, which slice callers discharge from the layout. What
+  remains is the theorem that turns each crate's `IsStepOf` into `steps_stay`'s hypothesis for the
+  linked program, as `logic/contracts/src/Limits.antt` does for limits, and a verdict statement
+  that includes `KeepsSteps` for the listed ids.
 - **mir-llvm marks `inbounds` by id, never by path:** only in a function whose id is in the
   verdict's `steps` and whose MIR body is exactly `WithAddr` of its two parameters. Its lowering
   must keep each Rattle block one LLVM object: each stack local its own `alloca`, and an
