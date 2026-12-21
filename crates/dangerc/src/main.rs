@@ -191,6 +191,16 @@ fn located(display: &str, text: &str, error: diag::Error) -> String {
     message
 }
 
+struct Generated {
+    native: Option<String>,
+    checker: String,
+    weak: bool,
+}
+
+const CHECKER_PROFILE: &str =
+    "[profile.release]\ndebug = 1\npanic = \"unwind\"\noverflow-checks = true\n\n\
+     [profile.release.package.danger-rt]\noverflow-checks = false\n";
+
 /// A parsed `.dg` file and where its generated crate lives.
 struct Source {
     file: PathBuf,
@@ -220,16 +230,14 @@ impl Source {
         Ok(Source { file: file.to_owned(), display, text, stem, program, variants, crate_dir, key, home, show_timings: true })
     }
 
-    /// Generates both builds, with the params of `model` (the unnamed `model` block when `None`)
-    /// in the model build, and writes the crate. Returns whether the program uses an ordering
-    /// weaker than `seqcst`.
-    fn generate(&self, model: Option<&str>) -> Result<bool, String> {
+    /// Run the same validation for a standalone file and a batch of package models.
+    fn lower(&self, model: Option<&str>, native: bool) -> Result<Generated, String> {
         let located = |e: diag::Error| located(&self.display, &self.text, e);
         let started = Instant::now();
         let program = helpers::with_sources(&self.program, &self.file).map_err(located)?;
         let native_program = program.for_build(ast::Only::Native);
         let (native_symbols, _) = sema::analyze(&native_program).map_err(located)?;
-        let native_rs = native::standalone(&native_program, &native_symbols, &self.stem);
+        let native_rs = native.then(|| native::standalone(&native_program, &native_symbols, &self.stem));
         let mut model_program = program.for_build(ast::Only::Model);
         let constraints = model_program.apply_model(model).map_err(located)?;
         let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
@@ -238,22 +246,30 @@ impl Source {
             eprintln!("danger: front end {:.1} ms ({})", started.elapsed().as_secs_f64() * 1e3, self.display);
         }
 
-        std::fs::create_dir_all(self.crate_dir.join("src")).map_err(|e| format!("cannot create {}: {e}", self.crate_dir.join("src").display()))?;
-        let feature_table: String = self.variants.iter().map(|f| format!("{f} = []\n")).collect();
-        let manifest = format!(
-            "[package]\nname = \"dg_{}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n\n\
-             [[bin]]\nname = \"{0}-{2}-check\"\npath = \"src/check.rs\"\n\n\
-             [features]\n{feature_table}\n[dependencies]\ndanger-rt = {{ path = \"{}\" }}\n\n\
-             [profile.release]\ndebug = 1\npanic = \"unwind\"\noverflow-checks = true\n\n\
-             [profile.release.package.danger-rt]\noverflow-checks = false\n",
-            self.stem,
-            self.home.runtime().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""),
-            self.key
-        );
+        Ok(Generated { native: native_rs, checker: model_rs, weak: symbols.weak_orderings() })
+    }
+
+    fn checker_package(&self, name: &str, bin: &str) -> String {
+        let features: String = self.variants.iter().map(|f| format!("{f} = []\n")).collect();
+        let runtime = self.home.runtime().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+             [[bin]]\nname = \"{bin}\"\npath = \"src/check.rs\"\n\n\
+             [features]\n{features}\n[dependencies]\ndanger-rt = {{ path = \"{runtime}\" }}\n\n"
+        )
+    }
+
+    /// Write a standalone crate with both the native and model builds.
+    fn generate(&self, model: Option<&str>) -> Result<bool, String> {
+        let generated = self.lower(model, true)?;
+        let src = self.crate_dir.join("src");
+        std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
+        let package = self.checker_package(&format!("dg_{}", self.stem), &format!("{}-{}-check", self.stem, self.key));
+        let manifest = format!("{package}[workspace]\n\n{CHECKER_PROFILE}");
         write_if_changed(&self.crate_dir.join("Cargo.toml"), &manifest)?;
-        write_if_changed(&self.native_source(), &native_rs)?;
-        write_if_changed(&self.crate_dir.join("src").join("check.rs"), &model_rs)?;
-        Ok(symbols.weak_orderings())
+        write_if_changed(&self.native_source(), generated.native.as_deref().expect("native lowering requested"))?;
+        write_if_changed(&src.join("check.rs"), &generated.checker)?;
+        Ok(generated.weak)
     }
 
     /// The native program, one file that every back end compiles.
@@ -318,6 +334,16 @@ impl Source {
         backend::run_program(&output, backend, target, &invocation.passthrough)
     }
 
+    fn checker_error(&self, dir: &Path) -> String {
+        format!(
+            "could not compile the checker for {}. See the Rust diagnostic above and the generated file {}.\n  \
+             The local checker compiles one .dg file in isolation. If {} uses Cargo dependencies or Danger operations inside Rust functions, check its package with --explorer mir.",
+            self.display,
+            dir.join("src").join("check.rs").display(),
+            self.display
+        )
+    }
+
     fn build_checker(&self, variants: &[String]) -> Result<PathBuf, String> {
         self.known_variants(variants)?;
         if let Some(fn_name) = self.program.requires_mir_explorer() {
@@ -342,13 +368,7 @@ impl Source {
             format!("cannot run cargo ({e}). `danger check` and `danger test` build the checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH")
         })?;
         if !status.success() {
-            return Err(format!(
-                "could not compile the checker for {}. See the Rust diagnostic above and the generated file {}.\n  \
-                 The local checker compiles one .dg file in isolation. If {} uses Cargo dependencies or Danger operations inside Rust functions, check its package with --explorer mir.",
-                self.display,
-                self.crate_dir.join("src").join("check.rs").display(),
-                self.display
-            ));
+            return Err(self.checker_error(&self.crate_dir));
         }
         if self.show_timings {
             eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());

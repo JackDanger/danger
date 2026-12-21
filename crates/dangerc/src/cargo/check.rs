@@ -83,19 +83,33 @@ pub(crate) fn check(
     }
     let engine = if local { "local" } else { "mir" };
     let report = crate::cli::report::Report::start(request, engine);
-    Ok(report.defaults(&modules, |name, path| {
-        if local {
+    report.begin_defaults(modules.len());
+    if !local {
+        return Ok(report.defaults(&modules, |name, _| {
+            prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)
+        }));
+    }
+
+    let mut batch = super::checkers::Batch::new(manifest)?;
+    let mut plans = std::collections::HashMap::new();
+    for (name, path) in &modules {
+        // A bad model must not suppress results for independent modules.
+        let plan = (|| {
             let mut source = crate::Source::load(path)?;
             source.show_timings = request.verbose;
             if let Some(reason) = models::reason(&source.program) {
                 return Err(models::need_mir(name, &reason));
             }
-            let _lock = crate::home::lock(&source.crate_dir)?;
-            source.generate(None)?;
-            let binary = source.build_checker(&[])?;
-            return crate::suite::local_check(&binary, &source, request, request.fine, None, false);
-        }
-        prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)
+            let id = batch.add(&source, None, &[])?;
+            Ok((source, id))
+        })();
+        plans.insert(name.as_str(), plan);
+    }
+    batch.build(request)?;
+    Ok(report.defaults(&modules, |name, _| {
+        let (source, id) = plans[name].as_ref().map_err(Clone::clone)?;
+        let (binary, _) = batch.binary(id, source)?;
+        crate::suite::local_check(binary, source, request, request.fine, None, false)
     }))
 }
 

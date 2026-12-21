@@ -78,25 +78,12 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
         );
     }
     let mut report = Report::start(inv, if local { "local" } else { "mir" });
+    if local {
+        return local_package(inv, &manifest, modules, report);
+    }
     for (module, path) in modules {
-        let mut source = Source::load(&path)?;
-        source.show_timings = inv.verbose;
+        let source = Source::load(&path)?;
         let label = cargo::models::label(&module);
-        if local {
-            if let Some(function) = source.program.requires_mir_explorer() {
-                return Err(cargo::models::need_mir(
-                    label,
-                    &format!("Rust function `{function}` uses Danger operations"),
-                ));
-            }
-            let _lock = if inv.list {
-                None
-            } else {
-                Some(crate::home::lock(&source.crate_dir)?)
-            };
-            file_cases(inv, &source, &mut report, Some(label))?;
-            continue;
-        }
         let mut cases = cases(&source, &mut report, inv, false);
         if cases.is_empty() && source.program.expectations.is_empty() {
             cases.push(Case {
@@ -125,6 +112,63 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
     Ok(report.finish())
 }
 
+fn local_package(
+    inv: &Invocation,
+    manifest: &Path,
+    modules: Vec<(String, PathBuf)>,
+    mut report: Report<'_>,
+) -> Result<ExitCode, String> {
+    // Planning is read-only, even on machines without Cargo.
+    let mut batch = (!inv.list)
+        .then(|| cargo::checkers::Batch::new(manifest))
+        .transpose()?;
+    let mut plans = Vec::new();
+    for (module, path) in modules {
+        let mut source = Source::load(&path)?;
+        source.show_timings = inv.verbose;
+        let label = cargo::models::label(&module);
+        if let Some(function) = source.program.requires_mir_explorer() {
+            return Err(cargo::models::need_mir(
+                label,
+                &format!("Rust function `{function}` uses Danger operations"),
+            ));
+        }
+        let mut checks = Vec::new();
+        for case in file_plan(inv, &source, &mut report, Some(label))? {
+            if let Some(batch) = &mut batch {
+                let id = batch.add(&source, case.model.as_deref(), &case.variants)?;
+                checks.push((case, id));
+            }
+        }
+        plans.push((module, source, checks));
+    }
+    if let Some(mut batch) = batch {
+        batch.build(inv)?;
+        for (module, source, checks) in plans {
+            let label = cargo::models::label(&module);
+            let mut weak = false;
+            for (case, id) in checks {
+                let (binary, is_weak) = batch.binary(&id, &source)?;
+                weak |= is_weak;
+                let started = Instant::now();
+                let progress = report.checking(&case);
+                let output = local_check(
+                    binary,
+                    &source,
+                    inv,
+                    case.mode == "fine",
+                    case.spec.as_deref(),
+                    progress.0,
+                )?;
+                drop(progress);
+                report.record(Some(label), &case, output, started.elapsed());
+            }
+            weak_note(weak, inv);
+        }
+    }
+    Ok(report.finish())
+}
+
 pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String> {
     let local = inv.explorer != Some(Explorer::Mir);
     let mut report = Report::start(inv, if local { "local" } else { "mir" });
@@ -132,12 +176,12 @@ pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String
     Ok(report.finish())
 }
 
-fn file_cases(
+fn file_plan(
     inv: &Invocation,
     source: &Source,
     report: &mut Report<'_>,
     module: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Vec<Case>, String> {
     let local = inv.explorer != Some(Explorer::Mir);
     if source.program.expectations.is_empty() {
         return Err(format!("{} has no `expect` lines. Add one per variant, such as `expect [] => pass;`, or run `danger check`.",source.display));
@@ -149,6 +193,17 @@ fn file_cases(
             report.plan(module, case);
         }
     }
+    Ok(cases)
+}
+
+fn file_cases(
+    inv: &Invocation,
+    source: &Source,
+    report: &mut Report<'_>,
+    module: Option<&str>,
+) -> Result<(), String> {
+    let local = inv.explorer != Some(Explorer::Mir);
+    let cases = file_plan(inv, source, report, module)?;
     if inv.list || cases.is_empty() {
         return Ok(());
     }
@@ -198,10 +253,14 @@ fn file_cases(
         drop(progress);
         report.record(module, case, output, started.elapsed());
     }
+    weak_note(weak, inv);
+    Ok(())
+}
+
+fn weak_note(weak: bool, inv: &Invocation) {
     if weak && !inv.json {
         println!("The local checker explores sequentially consistent schedules and checks for races involving weaker atomic orderings.");
     }
-    Ok(())
 }
 
 pub(crate) fn local_check(

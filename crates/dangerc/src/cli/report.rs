@@ -354,6 +354,20 @@ impl<'a> Report<'a> {
 
     /// A default run has no expected failures. Report every module, including
     /// setup errors, without losing counterexamples from earlier modules.
+    pub fn begin_defaults(&self, total: usize) {
+        let inv = self.inv;
+        let local = self.explorer == "local";
+        let mode = if inv.fine { "fine" } else { "coarse" };
+        if !inv.json {
+            println!("Checking {total} models  ·  default variants  ·  {mode} steps");
+            if local {
+                println!("Running each model locally. This checks its schedules in isolation.\n");
+            } else {
+                println!("Running each model in its Cargo package with the MIR explorer.\n");
+            }
+        }
+    }
+
     pub fn defaults(
         mut self,
         modules: &[(String, std::path::PathBuf)],
@@ -371,14 +385,6 @@ impl<'a> Report<'a> {
         };
         let total = modules.len();
         let short = !inv.json && crate::cargo::models::current_package(&inv.file);
-        if !inv.json {
-            println!("Checking {total} models  ·  default variants  ·  {mode} steps");
-            if local {
-                println!("Running each model locally. This checks its schedules in isolation.\n");
-            } else {
-                println!("Running each model in its Cargo package with the MIR explorer.\n");
-            }
-        }
         let mut status = "pass";
         let mut exit = 0u8;
         let mut priority = 0;

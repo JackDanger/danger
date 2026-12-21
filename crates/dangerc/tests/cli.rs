@@ -2177,3 +2177,84 @@ expect [] => pass;
         assert!(error(emit()).contains("under the model"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn package_check_and_test_each_build_once_without_mixing_variants_or_reusing_a_failed_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("batch models");
+    p.file("Cargo.toml", APP);
+    p.file(
+        "src/main.rs",
+        "compile_error!(\"must not build the Rust application\");",
+    );
+    let counter = include_str!("../../../bench/agent/counter/counter.dg");
+    p.file("src/in/count.dg", counter);
+    p.file("src/out/count.dg", &counter.replace("racy", "different"));
+    p.file(
+        "tools/cargo",
+        r#"#!/bin/sh
+printf '%s\n' "$1" >> "$calls"
+exec "$real_cargo" "$@"
+"#,
+    );
+    fs::set_permissions(p.0.join("tools/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![p.0.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let run = |command: &str| {
+        let log = p.0.join("calls");
+        fs::write(&log, "").unwrap();
+        let out = p
+            .cmd()
+            .env("PATH", std::env::join_paths(&paths).unwrap())
+            .env("real_cargo", env!("CARGO"))
+            .env("calls", &log)
+            .args([command, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(fs::read_to_string(log).unwrap(), "build\n", "{out:?}");
+        out
+    };
+    for command in ["check", "test", "check"] {
+        let result = stdout(run(command));
+        let count = if command == "test" { 8 } else { 2 };
+        assert!(
+            result.contains(&format!(r#""passed":{count},"failed":0"#)),
+            "{result}"
+        );
+    }
+    // Rust diagnostics happen after Danger's front end. Keep the healthy
+    // sibling's result, never the broken checker's old executable.
+    p.file(
+        "src/in/count.dg",
+        &format!("fn invalid() -> usize {{ false }}\n{counter}"),
+    );
+    let failure = run("check");
+    assert_eq!(failure.status.code(), Some(2), "{failure:?}");
+    let json = String::from_utf8(failure.stdout).unwrap();
+    assert!(
+        json.contains(r#""passed":1,"failed":1,"complete":false"#)
+            && json.contains("could not compile the checker")
+            && json.contains("count.dg"),
+        "{json}"
+    );
+    p.file("src/in/count.dg", counter);
+    assert!(stdout(run("check")).contains(r#""passed":2"#));
+    assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("target").exists());
+}
+
+#[test]
+fn missing_cargo_has_one_actionable_message_for_the_entire_package() {
+    let p = Project::new("no-cargo-batch");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    for file in ["src/a.dg", "src/b.dg"] {
+        p.file(
+            file,
+            include_str!("../../../bench/agent/counter/counter.dg"),
+        );
+    }
+    let msg = error(p.cmd().env("PATH", "").arg("check").output().unwrap());
+    assert_eq!(msg.matches("rustup.rs").count(), 1, "{msg}");
+    assert!(msg.contains("danger demo"), "{msg}");
+}
