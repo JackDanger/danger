@@ -179,29 +179,67 @@ fn rewrite_main_for_model(text: &str, module: &str) -> String {
 
 /// Promotes private `mod <seg>;` declarations along a nested module path `a::b` to `pub(crate) mod`
 /// inside the prepared copy so `crate::a::b::__dg_model_main()` is reachable from the crate root.
-fn promote_module_visibility(unit_dir: &Path, root_folder: &Path, module: &str) {
-    let segments: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
-    if segments.len() < 2 {
-        return;
-    }
+fn promote_module_visibility(unit_dir: &Path, root_folder: &Path, module: &str) -> Result<(), String> {
+    let segments: Vec<_> = module.split("::").filter(|s| !s.is_empty()).collect();
     let mut folder = unit_dir.join(root_folder);
     for window in segments.windows(2) {
         let parent = window[0];
         let child = window[1];
-        let candidates = [folder.join(format!("{parent}.rs")), folder.join(parent).join("mod.rs")];
-        for file in candidates {
-            if let Ok(text) = std::fs::read_to_string(&file) {
-                let needle = format!("mod {child};");
-                let pub_needle = format!("pub mod {child};");
-                let pub_crate = format!("pub(crate) mod {child};");
-                if text.contains(&needle) && !text.contains(&pub_needle) && !text.contains(&pub_crate) {
-                    let updated = text.replacen(&needle, &pub_crate, 1);
-                    let _ = std::fs::write(&file, updated);
+        for ext in ["rs", "rt", "dg"] {
+            for file in [folder.join(format!("{parent}.{ext}")), folder.join(parent).join(format!("mod.{ext}"))] {
+                if !file.is_file() {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+                if let Some(updated) = expose_model_child(&text, child) {
+                    std::fs::write(&file, updated).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
                 }
             }
         }
         folder = folder.join(parent);
     }
+    Ok(())
+}
+
+/// Change only the staged module declaration. A comment, string or macro
+/// body can contain a second copy of the same text. Conditional declarations
+/// at file scope all need to be reachable, regardless of the host's cfg.
+fn expose_model_child(text: &str, child: &str) -> Option<String> {
+    use tokens::Kind;
+    let tokens = tokens::Tokens::rattle(text).ok()?;
+    let mut edits = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(tokens.kind(i), Some(Kind::Open(_))) {
+            i = tokens.partner[i] + 1;
+            continue;
+        }
+        if tokens.is_ident(i, "mod") && tokens.is_ident(i + 1, child) && tokens.is_punct(i + 2, b';') {
+            let start = tokens.list[i].start;
+            if i > 0 && tokens.kind(i - 1) == Some(Kind::Close(b'(')) {
+                let open = tokens.partner[i - 1];
+                if open > 0 && tokens.is_ident(open - 1, "pub") {
+                    if !tokens.is_ident(open + 1, "crate") {
+                        edits.push((tokens.list[open].end..tokens.list[i - 1].start, "crate"));
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+            if i == 0 || !tokens.is_ident(i - 1, "pub") {
+                edits.push((start..start, "pub(crate) "));
+            }
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut result = text.to_owned();
+    for (span, replacement) in edits.into_iter().rev() {
+        result.replace_range(span, replacement);
+    }
+    Some(result)
 }
 
 /// The manifest that a path names: a `Cargo.toml`, or a folder that has one.
@@ -530,7 +568,7 @@ fn prepare(
                 let current = std::fs::read_to_string(&copy_root).map_err(|e| format!("cannot read {}: {e}", copy_root.display()))?;
                 let rewritten = rewrite_main_for_model(&current, module);
                 std::fs::write(&copy_root, rewritten).map_err(|e| format!("cannot write {}: {e}", copy_root.display()))?;
-                promote_module_visibility(&copy, &root_folder, module);
+                promote_module_visibility(&copy, &root_folder, module)?;
             }
         }
 
@@ -779,6 +817,42 @@ mod tests {
     fn finds_macro_use_crates() {
         let root = "#[macro_use]\nextern crate serde_derive;\n#[macro_use] #[allow(unused)] pub extern crate log;\nextern crate other;";
         assert_eq!(macro_use_crates(root), vec!["serde_derive", "log"]);
+    }
+
+    #[test]
+    fn exposes_only_staged_model_declarations() {
+        let text = r#"// mod wake;
+const MSG: &str = "pub mod wake;";
+macro_rules! example { () => { mod wake; } }
+#[cfg(test)] pub(super) mod wake;
+#[cfg(not(test))] mod /* model */ wake ;
+mod unrelated;"#;
+        let expected = text.replace("pub(super)", "pub(crate)").replace("] mod /*", "] pub(crate) mod /*");
+        assert_eq!(super::expose_model_child(text, "wake"), Some(expected.clone()));
+        assert_eq!(super::expose_model_child(&expected, "wake"), None);
+        assert_eq!(super::expose_model_child("pub mod wake;", "wake"), None);
+    }
+
+    #[test]
+    fn nested_models_cross_rust_rattle_and_danger_parents() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("danger-parents-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("src/outer");
+        fs::create_dir_all(src.join("inner")).unwrap();
+        let files = [
+            (dir.join("src/outer.rs"), "inner"),
+            (src.join("inner/mod.rt"), "parallel"),
+            (src.join("inner/parallel.dg"), "wake"),
+        ];
+        for (file, child) in &files {
+            fs::write(file, format!("mod {child};")).unwrap();
+        }
+        super::promote_module_visibility(&dir, std::path::Path::new("src"), "outer::inner::parallel::wake").unwrap();
+        for (file, child) in &files {
+            assert_eq!(fs::read_to_string(file).unwrap(), format!("pub(crate) mod {child};"));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
