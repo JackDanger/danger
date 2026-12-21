@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as tmp:
     samples = {key: [] for key in programs}
     order = list(programs)
     rng = random.Random(42)
-    for round_id in range(33):
+    for round_id in range(103):
         rng.shuffle(order)
         for key in order:
             start = time.perf_counter_ns()

@@ -71,19 +71,25 @@ leaves the question open. Ask for the actual verdict and the exact command.
 ## Native performance
 
 We timed four workloads on the same Mac. Each cell links to the source and
-shows median wall time across 30 runs. Lower is better.
+shows median wall time across 100 runs. Lower is better.
 
 | Work across two workers | Go | Rust | Danger |
 |---|---:|---:|---:|
-| 4 million increments of one shared counter | [87.43 ms](bench/agent/counter/counter.go) | [90.40 ms](bench/agent/counter/counter.rs) | [89.18 ms](bench/agent/counter/counter.dg) |
-| 400,000 entries into an empty critical section using Peterson's algorithm | [26.97 ms](bench/agent/peterson/peterson.go) | [25.45 ms](bench/agent/peterson/peterson.rs) | [24.32 ms](examples/peterson.dg) |
-| 200,000 values passed through a single slot, acknowledged one at a time | [26.06 ms](bench/agent/handoff/handoff.go) | [30.23 ms](bench/agent/handoff/handoff.rs) | [30.87 ms](bench/agent/handoff/handoff.dg) |
-| 40 million hash steps split evenly, then one atomic addition per worker | [31.28 ms](bench/agent/checksum/checksum.go) | [30.56 ms](bench/agent/checksum/checksum.rs) | [30.60 ms](bench/agent/checksum/checksum.dg) |
+| 4 million increments of one shared counter | [90.33 ms](bench/agent/counter/counter.go) | [92.47 ms](bench/agent/counter/counter.rs) | [90.48 ms](bench/agent/counter/counter.dg) |
+| 400,000 entries into an empty critical section using Peterson's algorithm | [29.34 ms](bench/agent/peterson/peterson.go) | [27.79 ms](bench/agent/peterson/peterson.rs) | [28.48 ms](examples/peterson.dg) |
+| 200,000 values passed through a single slot, acknowledged one at a time | [30.71 ms](bench/agent/handoff/handoff.go) | [34.11 ms](bench/agent/handoff/handoff.rs) | [32.01 ms](bench/agent/handoff/handoff.dg) |
+| 40 million hash steps split evenly, then one atomic addition per worker | [31.63 ms](bench/agent/checksum/checksum.go) | [30.85 ms](bench/agent/checksum/checksum.rs) | [30.93 ms](bench/agent/checksum/checksum.dg) |
+
+Danger had lower medians than Rust on the counter and handoff and higher
+medians on Peterson and hashing. The timing ranges overlap on all four.
+These runs don't establish a consistent speed advantage.
 
 The handoff makes the producer wait for the consumer on every item. The hash
 workers run independently until they combine their results. All shared atomics
 use sequential consistency. Danger's prototype emits Rust for this backend and
-removes the model checks from the native program.
+removes the model checks from the native program. For a literal `0..2`
+worker range the CLI emits two spawn sites so rustc sees constant indices.
+Programs without mailboxes or dormant workers skip the corresponding allocations.
 
 Reproduce with `python3 bench/agent/run.py` from the repo root. The [runner](bench/agent/run.py)
 checks the Danger expectations, builds once, shuffles all 12 binaries each round
