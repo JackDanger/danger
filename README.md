@@ -20,31 +20,20 @@ your Rust program to Danger and see it get faster and safer.
 
 ## Getting started
 
-Install [stable Rust](https://rustup.rs) and a native linker. Open a new
-terminal and check that `rustc -V` and `cargo -V` work. Run from the checkout
-root. The launcher builds the CLI on first use. No release installer, SSH,
-Bazel, or separate Rattle checkout is needed for these commands.
-
-| Host | Linker setup | Launcher |
-|---|---|---|
-| Apple silicon or Intel Mac | `xcode-select --install` | `./danger` |
-| Linux on x86-64 or Arm64 | Debian/Ubuntu users can run `sudo apt install build-essential`. On Fedora use `sudo dnf install gcc`. | `./danger` |
-| Windows x64 | Visual Studio Build Tools with Desktop development with C++ and a Windows SDK, plus the MSVC Rust toolchain | `.\danger.cmd` in PowerShell or cmd |
-| Other x86-64 Rust hosts | A linker for your native Rust target | Replace `./danger` with `cargo run --locked --release -p dangerc --` |
-
-Start with a passing test of the [shared counter](bench/agent/counter/counter.dg).
-
 ```sh
-./danger test bench/agent/counter/counter.dg
-./danger run bench/agent/counter/counter.dg --release
+curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh | bash
 ```
 
-Expect four `ok` results, including the expected failure of the racy variant.
-One worker should report `4000000` in the native run. To inspect the bug,
-run the checker directly. This command deliberately exits with status 1.
+## See a lost update
+
+The [installer](docs/installation.md) runs a compiled demo and prints the
+location of the [shared counter](bench/agent/counter/counter.dg). In a new
+terminal on macOS or Linux, try the broken variant. It deliberately exits
+with status 1.
 
 ```sh
-./danger check bench/agent/counter/counter.dg --variant racy
+counter="$HOME/.danger/current/lib/danger/examples/counter.dg"
+danger check "$counter" --variant racy
 ```
 
 The model gives each of two workers two increments. Here's what the checker found
@@ -64,9 +53,9 @@ equivalent of Rust's `fetch_add`. The example keeps both versions so the agent c
 check that the rule still catches the original mistake.
 
 ```sh
-./danger check bench/agent/counter/counter.dg
-./danger test bench/agent/counter/counter.dg
-./danger run bench/agent/counter/counter.dg --release --backend rustc
+danger check "$counter"
+danger test "$counter"
+danger run "$counter" --release --backend rustc
 ```
 
 - **Check** explores all 35 reachable states of the fixed model and reports `PASS`.
