@@ -38,6 +38,7 @@ struct Invocation {
     module: Option<String>,
     fine: bool,
     quick: bool,
+    list: bool,
     json: bool,
     verbose: bool,
     on_host: bool,
@@ -89,6 +90,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         module: None,
         fine: false,
         quick: false,
+        list: false,
         json: false,
         verbose: false,
         on_host: false,
@@ -114,6 +116,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--module" => invocation.module = Some(args.next().ok_or("--module takes a module path")?),
             "--fine" => invocation.fine = true,
             "--quick" => invocation.quick = true,
+            "--list" => invocation.list = true,
             "--verbose" => invocation.verbose = true,
             "--json" => invocation.json = true,
             "--on-host" => invocation.on_host = true,
@@ -142,6 +145,15 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             }
         }
     }
+    // A test plan must never claim coarse coverage for a checker run
+    // with a forwarded --fine flag. Rust's test harness owns its own argv.
+    if (is_dg || is_cargo || direct.as_ref().is_some_and(|d| d.is_rattle))
+        && matches!(invocation.command.as_str(), "check" | "test")
+        && invocation.passthrough.iter().any(|flag| flag == "--fine")
+    {
+        invocation.fine = true;
+        invocation.passthrough.retain(|flag| flag != "--fine");
+    }
     cli::options(&invocation, is_cargo, rust)?;
     Ok(invocation)
 }
@@ -150,7 +162,7 @@ fn main() -> ExitCode {
     match drive() {
         Ok(code) => code,
         Err(message) => {
-            eprintln!("error: {message}");
+            cli::report::error(&message);
             ExitCode::from(2)
         }
     }
@@ -628,7 +640,7 @@ fn drive() -> Result<ExitCode, String> {
             return Err(format!("{}: no `spec {spec}`", source.display));
         }
     }
-    let _lock = if invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
+    let _lock = if invocation.list || invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
     let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
     if invocation.command == "test" {
         return suite::file(&invocation, &source);

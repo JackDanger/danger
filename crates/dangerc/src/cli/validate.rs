@@ -34,6 +34,12 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     if inv.backend.is_some() && !compile {
         return Err("--backend selects a compiler for build or run. Use --explorer mir to explore schedules.".into());
     }
+    if inv.list && (cmd != "test" || rust) {
+        return Err(
+            "--list shows .dg model expectations. For Rust tests use `danger test -- --list`."
+                .into(),
+        );
+    }
     if inv.quick && cmd != "test" {
         return Err("--quick skips slow expectations in `danger test`".into());
     }
@@ -106,7 +112,7 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
                 .into(),
         );
     }
-    if inv.explorer == Some(Explorer::Prototype) && cmd == "test" && inv.fine {
+    if !cargo && !rust && inv.explorer != Some(Explorer::Mir) && cmd == "test" && inv.fine {
         return Err(
             "local tests already run both atomicity modes. Omit --fine or use --explorer mir."
                 .into(),

@@ -6,6 +6,45 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// Even syntax and setup errors must be readable by clients that requested
+/// JSON. Arguments after -- belong to the program, test runner or checker.
+pub(crate) fn error(message: &str) {
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next().unwrap_or_default();
+    let name = command.to_string_lossy();
+    if matches!(name.as_ref(), "check" | "test" | "doctor")
+        && args.take_while(|v| v != "--").any(|v| v == "--json")
+    {
+        println!("{{\"version\":1,\"command\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":2,\"error\":{}}}", quoted(&name), quoted(message));
+    }
+    eprintln!("error: {message}");
+}
+
+fn command_text(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_./:+-=".contains(c))
+            {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn interrupted(code: i32) -> Option<&'static str> {
+    match code {
+        124 => Some("The checker timed out. No verdict was produced."),
+        137 | 143 => Some("The checker was terminated. No verdict was produced. Check the host's resource limits or try a smaller model."),
+        _ => None,
+    }
+}
+
 pub(crate) struct Case {
     pub mode: &'static str,
     pub variants: Vec<String>,
@@ -96,6 +135,9 @@ impl Outcome {
             string(verdict.as_deref()),
             output.exit_code
         );
+        if let Some(reason) = interrupted(output.exit_code) {
+            json.push_str(&format!(",\"error\":{}", quoted(reason)));
+        }
         if trace {
             json.push_str(&format!(
                 ",\"stdout\":{},\"stderr\":{}",
@@ -110,11 +152,13 @@ impl Outcome {
 pub(crate) fn check(inv: &Invocation, explorer: &str, output: ExploreOutput) -> ExitCode {
     if inv.json {
         let result = Outcome::read(&output);
-        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"fine\":{},{} }}",
-            quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),inv.fine,result.json(&output,true));
+        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"fine\":{},\"options\":[{}],{} }}",
+            quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true));
         if output.exit_code == 0 && result.status != "pass" {
             return ExitCode::from(2);
         }
+    } else if let Some(reason) = interrupted(output.exit_code) {
+        eprintln!("danger: {reason}");
     }
     ExitCode::from(output.exit_code as u8)
 }
@@ -137,6 +181,7 @@ pub(crate) struct Report<'a> {
     results: Vec<String>,
     total: usize,
     failed: usize,
+    missing_verdicts: usize,
     pub skipped: usize,
     pub deferred: usize,
 }
@@ -152,7 +197,8 @@ impl<'a> Report<'a> {
             } else {
                 "local checker"
             };
-            println!("Testing {}  ({engine})", inv.file.display());
+            let action = if inv.list { "Test plan for" } else { "Testing" };
+            println!("{action} {}  ({engine})", inv.file.display());
         }
         Self {
             inv,
@@ -161,8 +207,72 @@ impl<'a> Report<'a> {
             results: Vec::new(),
             total: 0,
             failed: 0,
+            missing_verdicts: 0,
             skipped: 0,
             deferred: 0,
+        }
+    }
+
+    // Assemble argv directly, without flattening paths and options into a shell string.
+    fn replay(&self, module: Option<&str>, case: &Case) -> Vec<String> {
+        let inv = self.inv;
+        let mut args = vec![
+            "danger".into(),
+            "check".into(),
+            inv.file.to_string_lossy().into_owned(),
+        ];
+        if self.explorer == "mir" {
+            args.extend(["--explorer".into(), "mir".into()]);
+        }
+        if case.mode == "fine" || (case.spec.is_some() && inv.fine) {
+            args.push("--fine".into());
+        }
+        if inv.lib {
+            args.push("--lib".into());
+        }
+        if inv.selection.no_default_features {
+            args.push("--no-default-features".into());
+        }
+        for (flag, value) in [
+            ("--module", module),
+            ("--model", case.model.as_deref()),
+            ("--spec", case.spec.as_deref()),
+            ("--bin", inv.bin.as_deref()),
+        ] {
+            if let Some(value) = value {
+                args.extend([flag.into(), value.into()]);
+            }
+        }
+        for feature in &inv.selection.features {
+            args.extend(["--features".into(), feature.clone()]);
+        }
+        for variant in &case.variants {
+            args.extend(["--variant".into(), variant.clone()]);
+        }
+        if !inv.passthrough.is_empty() {
+            args.push("--".into());
+            args.extend(inv.passthrough.iter().cloned());
+        }
+        args
+    }
+
+    fn fields(&self, module: Option<&str>, case: &Case) -> String {
+        format!("\"module\":{},\"mode\":{},\"variants\":[{}],\"model\":{},\"spec\":{},\"expected\":{},\"replay\":[{}]",
+            string(module),quoted(case.mode),list(&case.variants),string(case.model.as_deref()),string(case.spec.as_deref()),
+            quoted(&case.expected.to_string()),list(&self.replay(module,case)))
+    }
+
+    pub fn plan(&mut self, module: Option<&str>, case: &Case) {
+        self.total += 1;
+        if self.inv.json {
+            self.results
+                .push(format!("{{{}}}", self.fields(module, case)));
+        } else {
+            println!(
+                "  {}  →  {}",
+                command_text(&self.replay(module, case)),
+                case.expected
+            );
         }
     }
 
@@ -188,11 +298,15 @@ impl<'a> Report<'a> {
         if !ok {
             self.failed += 1;
         }
+        if outcome.verdict.is_none() {
+            self.missing_verdicts += 1;
+        }
         if self.inv.json {
             self.results.push(format!(
-                "{{\"module\":{},\"mode\":{},\"variants\":[{}],\"model\":{},\"spec\":{},\"expected\":{},\"matched\":{ok},\"elapsed_ms\":{},{} }}",
-                string(module),quoted(case.mode),list(&case.variants),string(case.model.as_deref()),string(case.spec.as_deref()),
-                quoted(&case.expected.to_string()),elapsed.as_millis(),outcome.json(&output,!ok)
+                "{{{},\"matched\":{ok},\"elapsed_ms\":{},{} }}",
+                self.fields(module, case),
+                elapsed.as_millis(),
+                outcome.json(&output, !ok)
             ));
             return;
         }
@@ -235,15 +349,37 @@ impl<'a> Report<'a> {
                 .into_iter()
                 .rev()
             {
-                println!("    | {line}");
+                if !line.is_empty() {
+                    println!("    | {line}");
+                }
             }
+            if let Some(reason) = interrupted(output.exit_code) {
+                println!("    {reason}");
+            }
+            println!(
+                "    Replay with {}",
+                command_text(&self.replay(module, case))
+            );
         }
     }
 
     pub fn finish(self) -> ExitCode {
+        if self.inv.list {
+            if self.inv.json {
+                println!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"planned\":{},\"skipped\":{},\"deferred\":{},\"cases\":[{}]}}",
+                    quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.total,self.skipped,self.deferred,self.results.join(","));
+            } else {
+                println!(
+                    "{} planned, {} skipped, {} deferred. No checks were run.",
+                    self.total, self.skipped, self.deferred
+                );
+            }
+            return ExitCode::SUCCESS;
+        }
         let passed = self.total - self.failed;
+        let complete = self.missing_verdicts == 0 && self.skipped == 0 && self.deferred == 0;
         if self.inv.json {
-            println!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"passed\":{passed},\"failed\":{},\"skipped\":{},\"deferred\":{},\"results\":[{}]}}",
+            println!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"passed\":{passed},\"failed\":{},\"skipped\":{},\"deferred\":{},\"complete\":{complete},\"results\":[{}]}}",
                 quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.failed,self.skipped,self.deferred,self.results.join(","));
         } else {
             let mut summary = format!("{passed} matched, {} failed", self.failed);

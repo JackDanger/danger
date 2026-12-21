@@ -87,6 +87,11 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
             });
         }
         for case in cases {
+            let label = if module.is_empty() { "<root>" } else { &module };
+            if inv.list {
+                report.plan(Some(label), &case);
+                continue;
+            }
             let progress = report.checking(&case);
             let started = Instant::now();
             let output = cargo::check(&cargo::CheckRequest {
@@ -103,7 +108,6 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
                 passthrough: inv.passthrough.clone(),
                 stream: false,
             })?;
-            let label = if module.is_empty() { "<root>" } else { &module };
             drop(progress);
             report.record(Some(label), &case, output, started.elapsed());
         }
@@ -123,6 +127,10 @@ pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String
     let mut binary = PathBuf::new();
     for case in &cases {
         source.known_variants(&case.variants)?;
+        if inv.list {
+            report.plan(None, case);
+            continue;
+        }
         let started = Instant::now();
         let progress = report.checking(case);
         let output = if local {

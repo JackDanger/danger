@@ -14,6 +14,8 @@ export CARGO_NET_OFFLINE=true DANGER_TARGET_DIR="$work/cache" CARGO_TARGET_DIR="
 "$cli" demo --source > counter-source
 "$cli" example counter -o "my counter.dg"
 cmp counter-source "my counter.dg"
+"$cli" test "my counter.dg" --list --json | grep -F '"planned":4' >/dev/null
+test ! -e "$DANGER_TARGET_DIR"
 "$cli" test "my counter.dg" --json | grep -F '"passed":4,"failed":0'
 if "$cli" check "my counter.dg" --variant racy --json > result.json; then
   echo "expected the racy counter to fail" >&2

@@ -143,6 +143,8 @@ violation counts as a successful test. Use danger check for its trace.
 
 Model options
   --cargo           Force cargo test, even in a mixed project
+  --list            Show expected verdicts and replay commands without
+                    compiling or contacting a build host
   --quick           Skip expectations marked #[slow]
   --explorer NAME   prototype (local .dg) or mir (Rattle toolchain)
   --module PATH     Select a model in a Cargo project
@@ -154,6 +156,8 @@ Model options
 
   danger test --workspace
   danger test my_test -- --nocapture
+  danger test -- --list         List Rust tests
+  danger test counter.dg --list --json
   danger test counter.dg
   danger test --module work_queue";
 

@@ -404,6 +404,7 @@ fn tests_reuse_binaries_and_keep_incomplete_separate_from_expected_failures() {
     let json = stdout(p.run(&["test", "--json", "my counter.dg"]));
     assert_eq!(json.lines().count(), 1);
     assert_eq!(json.matches("\"matched\":true").count(), 4, "{json}");
+    assert!(json.contains("\"complete\":true"), "{json}");
     assert_eq!(json.matches("\"outcome\":\"fail\"").count(), 2);
     assert!(!json.contains("\"states\":null"), "{json}");
     assert!(json.contains("\"passed\":4,\"failed\":0"));
@@ -555,4 +556,70 @@ fn host_execution_quotes_argv_and_never_implicitly_runs_or_downloads_junk() {
     assert!(error(p.run(&["run", "app.rt", "-o", "download", "--on-host"])).contains("--output"));
     p.file("app.rs", RUST);
     assert!(error(p.run(&["run", "app.rs", "--on-host"])).contains("--backend rattle"));
+}
+
+#[test]
+fn list_models_without_a_compiler_host_or_cache() {
+    let p = Project::new("plan");
+    let counter = include_str!("../../../bench/agent/counter/counter.dg");
+    p.file("my counter.dg", counter);
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file("src/model.dg", counter);
+    let plan = |args: &[&str]| {
+        stdout(
+            p.cmd()
+                .env("PATH", "")
+                .env("DANGER_BUILD_HOST", "exit 97")
+                .args(["test", "--list"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let human = plan(&["my counter.dg"]);
+    assert!(human.contains("danger check 'my counter.dg' --fine --variant racy"));
+    assert!(human.contains("4 planned") && human.contains("No checks were run"));
+    let json = plan(&["--json", "--module", "model", "--fine", "--max-states=3"]);
+    assert_eq!(json.lines().count(), 1);
+    assert!(
+        json.contains("\"planned\":2") && !json.contains("\"passed\""),
+        "{json}"
+    );
+    assert!(json.contains(r#""--explorer","mir","--fine","--module","model","--variant","racy","--","--max-states","3""#), "{json}");
+    assert!(!p.0.join("cache").exists() && !p.0.join("target").exists());
+    for args in [["--fine"].as_slice(), &["--", "--fine"]] {
+        let attempted = p
+            .cmd()
+            .args(["test", "my counter.dg"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(error(attempted).contains("both atomicity modes"));
+    }
+}
+
+#[test]
+fn json_errors_remain_machine_readable_before_the_checker_starts() {
+    let p = Project::new("json-error");
+    p.file("broken.dg", "unknown item;");
+    for args in [
+        vec!["check", "missing.dg", "--json"],
+        vec!["test", "--json", "broken.dg"],
+        vec!["check", "broken.dg", "--json", "--max-states=0"],
+        vec!["doctor", "--json", "--backend=missing"],
+    ] {
+        let result = p.run(&args);
+        assert_eq!(result.status.code(), Some(2));
+        let json = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(json.lines().count(), 1);
+        assert!(
+            json.contains("\"outcome\":\"error\"")
+                && json.contains("\"verdict\":null")
+                && json.contains("\"error\":"),
+            "{json}"
+        );
+    }
+    let program_args = p.run(&["run", "missing.rs", "--", "--json"]);
+    assert!(program_args.stdout.is_empty());
 }
