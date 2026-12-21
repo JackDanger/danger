@@ -56,6 +56,10 @@ fn prepare(
     let scratch = Scratch::new()?;
     let dir = scratch.0.clone();
     let mut origins = HashMap::new();
+    let existing = inv
+        .output
+        .as_ref()
+        .and_then(|output| output.canonicalize().ok());
     let mut crates = String::new();
     let mut options = String::new();
     for unit in &units {
@@ -67,18 +71,32 @@ fn prepare(
         };
         let files = direct::crate_files(&unit.root, &unit.root.join(file))?;
         let to = dir.join("units").join(name);
-        for relative in &files {
-            let src = unit.root.join(relative);
+        if existing.as_ref() == Some(&unit.root.join("BUILD.bazel")) {
+            return Err("refusing to overwrite BUILD.bazel. Choose another --output.".into());
+        }
+        for relative in &files.files {
+            let src = files
+                .modules
+                .get(relative)
+                .cloned()
+                .unwrap_or_else(|| unit.root.join(relative));
+            if existing.as_ref() == Some(&src) {
+                return Err(format!(
+                    "refusing to overwrite {}. Choose another --output.",
+                    src.display()
+                ));
+            }
             let dest = to.join(relative);
             fs::create_dir_all(dest.parent().ok_or("missing source directory")?)
                 .and_then(|()| fs::copy(&src, &dest))
                 .map_err(|e| format!("cannot stage {}: {e}", src.display()))?;
         }
         if inv.verbose {
+            let count = files.files.len();
+            let noun = if count == 1 { "file" } else { "files" };
             eprintln!(
-                "danger: {name} from {} ({} files)",
-                unit.root.display(),
-                files.len()
+                "danger: {name} from {} ({count} {noun})",
+                unit.root.display()
             );
         }
         origins.insert(name.clone(), unit.root.clone());
@@ -106,6 +124,7 @@ fn prepare(
             origins,
             program,
             expansions: 0,
+            transformed: false,
         },
         scratch,
     ))
@@ -140,6 +159,9 @@ pub(crate) fn build(
 ) -> Result<ExitCode, String> {
     build.validate()?;
     validate(inv)?;
+    if library && build.source.ends_with("src/main.rt") {
+        return Err("use --lib with a Rattle project directory or pass src/lib.rt".into());
+    }
     if build.verdict {
         return Err("Multi-crate Rattle proofs require the project's Bazel rules. Use Bazel for a verdict or explicitly choose --unproved to compile without proofs.".into());
     }

@@ -418,6 +418,9 @@ struct Prepared {
     origins: HashMap<String, PathBuf>,
     program: String,
     expansions: usize,
+    // Cargo may rewrite a source file. Rattle stages exact copies, whose
+    // scratch directory is removed after the command.
+    transformed: bool,
 }
 
 /// Writes each unit's source, its procedural macros expanded, with `crates.tsv` and
@@ -550,7 +553,7 @@ fn prepare(
     std::fs::write(dir.join("crates.tsv"), crates).map_err(|e| format!("cannot write crates.tsv: {e}"))?;
     std::fs::write(dir.join("options.txt"), options.join("\n") + "\n").map_err(|e| format!("cannot write options.txt: {e}"))?;
     let program = units.last().map(|unit| unit.name.clone()).ok_or("the package has no crate to build")?;
-    Ok(Prepared { dir, origins, program, expansions })
+    Ok(Prepared { dir, origins, program, expansions, transformed: true })
 }
 
 /// Pack the staged sources once. Keeping the compressed stream in memory
@@ -602,7 +605,7 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
         archive(prepared)?
     );
     Ok(backend::RemoteBuild {
-        host: host.with_packages(&format!("cargo-{program}"), prepared.dir.clone(), prepared.origins.clone()),
+        host: host.with_packages(&format!("cargo-{program}"), prepared.transformed.then(|| prepared.dir.clone()), prepared.origins.clone()),
         script,
         output: format!("{program}.out"),
         description: format!("{} build of {program}", request.backend.name()),

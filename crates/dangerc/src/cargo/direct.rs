@@ -2,7 +2,7 @@
 //! projects. Follow literal source references instead of archiving the tree.
 use super::rewrite::literal_path;
 use super::tokens::{Kind, Tokens};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 struct Sources<'a> {
@@ -10,6 +10,8 @@ struct Sources<'a> {
     files: BTreeSet<PathBuf>,
     visited: HashSet<PathBuf>,
     first_link: Option<PathBuf>,
+    workspace: Option<&'a Path>,
+    modules: HashMap<PathBuf, PathBuf>,
     todo: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -27,6 +29,22 @@ impl Sources<'_> {
                     }
                     file.push(part);
                     if self.root.join(&file).is_symlink() {
+                        // Only an explicitly requested Rattle dependency graph
+                        // follows tracked .rt modules. Parent links and resources
+                        // (including include_bytes!) never qualify.
+                        if file == relative
+                            && directory.is_some()
+                            && file.extension().is_some_and(|e| e == "rt")
+                        {
+                            if let Some(target) = self.workspace.and_then(|workspace| {
+                                let target =
+                                    tracked_rattle_file(self.root, &self.root.join(&file))?;
+                                (workspace_of(&target) == Some(workspace)).then_some(target)
+                            }) {
+                                self.modules.insert(file.clone(), target);
+                                continue;
+                            }
+                        }
                         self.first_link.get_or_insert_with(|| self.root.join(&file));
                         return;
                     }
@@ -49,7 +67,11 @@ impl Sources<'_> {
     }
 
     fn scan(&mut self, file: &Path, dir: PathBuf) -> Result<(), String> {
-        let path = self.root.join(file);
+        let path = self
+            .modules
+            .get(file)
+            .cloned()
+            .unwrap_or_else(|| self.root.join(file));
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         self.scan_text(file, dir, &text);
@@ -124,15 +146,17 @@ impl Sources<'_> {
 pub(crate) struct DirectFiles {
     pub files: Vec<PathBuf>,
     pub linked_entry: Option<String>,
+    pub(super) modules: HashMap<PathBuf, PathBuf>,
 }
 
-/// Some Rattle examples share a main.rt or lib.rt with another crate in the same
-/// checkout. Only accept a tracked link to a tracked .rt file. Never give
-/// tar permission to follow links or search the destination for siblings.
-fn tracked_entry(root: &Path, entry: &Path) -> Option<PathBuf> {
-    if entry != root.join("src/main.rt") && entry != root.join("src/lib.rt") {
-        return None;
-    }
+fn workspace_of(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|dir| dir.join("MODULE.bazel").is_file())
+}
+
+/// Accept a tracked link to a tracked .rt file. Never give tar permission
+/// to follow links or search the destination for siblings.
+fn tracked_rattle_file(root: &Path, entry: &Path) -> Option<PathBuf> {
     let checkout = root.ancestors().find(|dir| dir.join(".git").exists())?;
     let target = entry.canonicalize().ok()?;
     if !target.is_file() || target.extension()? != "rt" {
@@ -163,16 +187,16 @@ fn tracked_entry(root: &Path, entry: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<DirectFiles, String> {
-    sources(root, entry, false)
+    sources(root, entry, None)
 }
 
-/// Multi-crate checkouts are opt-in. Do not follow a symlink while
-/// collecting a dependency, even when its target is tracked in Git.
-pub(super) fn crate_files(root: &Path, entry: &Path) -> Result<Vec<PathBuf>, String> {
-    Ok(sources(root, entry, true)?.files)
+/// Opt-in graph discovery must also keep a module in its own workspace.
+pub(super) fn crate_files(root: &Path, entry: &Path) -> Result<DirectFiles, String> {
+    let workspace = workspace_of(root).ok_or("expected a Rattle workspace with MODULE.bazel")?;
+    sources(root, entry, Some(workspace))
 }
 
-fn sources(root: &Path, entry: &Path, reject_links: bool) -> Result<DirectFiles, String> {
+fn sources(root: &Path, entry: &Path, workspace: Option<&Path>) -> Result<DirectFiles, String> {
     let relative = entry
         .strip_prefix(root)
         .map_err(|_| format!("{} is outside {}", entry.display(), root.display()))?;
@@ -181,13 +205,15 @@ fn sources(root: &Path, entry: &Path, reject_links: bool) -> Result<DirectFiles,
     for part in relative.components() {
         current.push(part.as_os_str());
         if current.is_symlink() {
-            if reject_links {
+            if workspace.is_some()
+                || (current != root.join("src/main.rt") && current != root.join("src/lib.rt"))
+            {
                 return Err(format!(
                     "{} is a symlink. Use Bazel for linked Rattle sources.",
                     current.display()
                 ));
             }
-            let target = tracked_entry(root, &current).ok_or_else(|| format!(
+            let target = tracked_rattle_file(root, &current).ok_or_else(|| format!(
                 "{} is a symlink. Use a regular entry file or track both the entry file and its .rt target in the same Git checkout.",
                 current.display()
             ))?;
@@ -203,6 +229,8 @@ fn sources(root: &Path, entry: &Path, reject_links: bool) -> Result<DirectFiles,
         visited: HashSet::from([relative.to_owned()]),
         todo: vec![],
         first_link: None,
+        workspace,
+        modules: HashMap::new(),
     };
     let dir = relative.parent().unwrap_or(Path::new("")).to_owned();
     if let Some(text) = &linked_entry {
@@ -215,9 +243,9 @@ fn sources(root: &Path, entry: &Path, reject_links: bool) -> Result<DirectFiles,
         sources.scan(&file, dir)?;
     }
     if let Some(link) = sources.first_link {
-        if reject_links {
+        if workspace.is_some() {
             return Err(format!(
-                "{} is a symlink. Use Bazel for linked Rattle sources.",
+                "{} is a symlink. Only tracked .rt modules inside the same Git checkout and Bazel workspace can be included.",
                 link.display()
             ));
         }
@@ -225,6 +253,7 @@ fn sources(root: &Path, entry: &Path, reject_links: bool) -> Result<DirectFiles,
     Ok(DirectFiles {
         files: sources.files.into_iter().collect(),
         linked_entry,
+        modules: sources.modules,
     })
 }
 

@@ -1,9 +1,16 @@
-# Before Danger goes public
+# Publishing Danger
 
-Danger and its Rattle fork are private. This page lists the decisions that publishing needs, each
-with the facts it turns on. Each box is the owner's to check; none is decided here. Until every
-box in "Before any release" is checked, `scripts/release.sh` and `install.sh` stay unrun except
-with the owner's go-ahead, which each requires as `--go-ahead`.
+## Native CLI releases
+
+The [native release workflow](../.github/workflows/release.yml) builds the public CLI, Rust checker runtime, examples and precompiled demo for five platforms. These archives do not bundle Rattle or its proof kits. For installation and supported platforms, see [Install Danger](installation.md).
+
+1. Run `gh workflow run release.yml --ref main -f version=X.Y.Z` with an unused release number after testing the intended commit on `main`.
+2. Verify that the [published release](https://github.com/JackDanger/danger/releases) contains each archive and `SHA256SUMS`. Download and verify all five archives. The [Homebrew workflow](../.github/workflows/homebrew.yml) tests and updates the tap separately.
+3. Pin the version and the SHA-256 of the published `SHA256SUMS` file in both `install.sh` and `install.ps1`. Test a fresh installation and `danger demo` before pushing the installer changes.
+
+## Historical checklist for a bundled Rattle toolchain
+
+The remaining notes predate public CLI releases. They record open distribution questions and the original plan for `scripts/release.sh`. They do not describe the current CLI installer. The separate bundled-toolchain script still requires `--go-ahead`.
 
 ## Licenses
 
@@ -69,7 +76,7 @@ the fork, in source or as the prebuilt toolchain, must do:
   all carry it.
 - [ ] **Check the crate names** `danger-rt` and `dangerc` on crates.io before publishing any crate.
 
-## Before any release
+## Before a bundled release
 
 - [ ] **Make the repositories public, or not.** `JackDanger/danger` and `JackDanger/danger-rattle`
   are private. `install.sh` downloads from

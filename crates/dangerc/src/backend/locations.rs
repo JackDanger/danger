@@ -20,7 +20,7 @@ enum Files {
         remote: String,
     },
     Cargo {
-        prepared: PathBuf,
+        prepared: Option<PathBuf>,
         origins: HashMap<String, PathBuf>,
     },
 }
@@ -46,7 +46,11 @@ impl Locations {
         }
     }
 
-    pub(super) fn cargo(stem: &str, prepared: PathBuf, origins: HashMap<String, PathBuf>) -> Self {
+    pub(super) fn cargo(
+        stem: &str,
+        prepared: Option<PathBuf>,
+        origins: HashMap<String, PathBuf>,
+    ) -> Self {
         Self {
             scratch: format!("/{stem}."),
             files: Files::Cargo { prepared, origins },
@@ -78,6 +82,9 @@ impl Locations {
             Files::Cargo { prepared, origins } => {
                 let (unit, file) = relative.strip_prefix("units/")?.split_once('/')?;
                 let original = origins.get(unit)?.join(file);
+                let Some(prepared) = prepared else {
+                    return Some(original);
+                };
                 let staged = prepared.join(relative);
                 // Generated code and expanded macros can have different line
                 // numbers. Point to the actual prepared file in that case.
@@ -257,7 +264,11 @@ mod tests {
         let staged = copy.join("units/dep/src/lib.rs");
         std::fs::write(&original, "original").unwrap();
         std::fs::write(&staged, "original").unwrap();
-        let paths = Locations::cargo("cargo-demo", copy, HashMap::from([("dep".to_owned(), dir)]));
+        let paths = Locations::cargo(
+            "cargo-demo",
+            Some(copy),
+            HashMap::from([("dep".to_owned(), dir)]),
+        );
         let remote = "/tmp/cargo-demo.X12345/units/dep/src/lib.rs";
         assert_eq!(paths.local(remote), Some(original));
         std::fs::write(&staged, "expanded").unwrap();

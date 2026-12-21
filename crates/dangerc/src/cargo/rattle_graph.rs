@@ -231,11 +231,17 @@ fn visit(
     let build = root.join("BUILD.bazel");
     let src = root.join("src");
     let entry = src.join(if library { "lib.rt" } else { "main.rt" });
-    if !regular(&build, false)? || !regular(&src, true)? || !regular(&entry, false)? {
+    if !regular(&build, false)? {
         return Err(format!(
-            "expected {} and {}",
-            build.display(),
-            entry.display()
+            "no local Rattle rules at {}. Use Bazel to resolve this dependency.",
+            build.display()
+        ));
+    }
+    if !regular(&src, true)? || !regular(&entry, false)? {
+        return Err(format!(
+            "no crate entry at {}. Use Bazel for aliases and generated targets in {}.",
+            entry.display(),
+            build.display()
         ));
     }
     let text = std::fs::read_to_string(&build)

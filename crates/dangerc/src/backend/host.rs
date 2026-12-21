@@ -255,7 +255,7 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
     pub(crate) fn with_packages(
         self,
         stem: &str,
-        prepared: PathBuf,
+        prepared: Option<PathBuf>,
         origins: std::collections::HashMap<String, PathBuf>,
     ) -> Self {
         self.with_locations(Locations::cargo(stem, prepared, origins))

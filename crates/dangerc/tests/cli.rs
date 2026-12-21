@@ -1722,3 +1722,70 @@ fn rattle_deps_require_a_rattle_crate() {
     assert!(error(p.run(&["build", "--rattle-deps"])).contains("Rattle project"));
     assert!(error(p.run(&["check", "--rattle-deps", "src/lib.rt"])).contains("BUILD.bazel"));
 }
+
+#[cfg(unix)]
+#[test]
+fn linked_dependencies_must_stay_tracked_inside_the_same_workspace() {
+    use std::os::unix::fs::symlink;
+    let p = Project::new("tracked-rt-modules");
+    p.file("work/MODULE.bazel", "");
+    p.file(
+        "work/app/BUILD.bazel",
+        r#"rattle_binary(name="app",deps=["//math"])"#,
+    );
+    p.file("work/app/src/main.rt", "fn main() { math::answer(); }");
+    p.file("work/math/BUILD.bazel", r#"rattle_library(name="math")"#);
+    p.file(
+        "work/math/src/lib.rt",
+        "mod sum; pub fn answer() -> u8 { sum::answer() }",
+    );
+    p.file("work/math/src/sum/worker.rt", "pub fn value() -> u8 { 42 }");
+    p.file(
+        "work/shared/common.rt",
+        "mod worker; pub fn answer() -> u8 { worker::value() }",
+    );
+    p.file("outside.rt", "pub fn secret() {}");
+    let module = p.0.join("work/math/src/sum.rt");
+    symlink("../../shared/common.rt", &module).unwrap();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .current_dir(&p.0)
+            .args(args)
+            .status()
+            .unwrap()
+            .success())
+    };
+    git(&["init", "-q"]);
+    git(&["add", "--", "work/math/src/sum.rt", "outside.rt"]);
+    let run = |args: &[&str]| {
+        p.cmd().env("DANGER_BUILD_HOST", r#"cat > request; echo ' --> /tmp/cargo-app.Aa12xQ/units/math/src/sum.rt:1:7' >&2; exit 1"#).args(["b","work/app","--rattle-deps"]).args(args).output().unwrap()
+    };
+    let invalid = || {
+        assert!(error(run(&[])).contains("symlink"));
+        assert!(!p.0.join("request").exists());
+    };
+    invalid();
+    git(&["add", "--", "work/shared/common.rt"]);
+    for path in [
+        "work/math/src/lib.rt",
+        "work/shared/common.rt",
+        "work/math/BUILD.bazel",
+    ] {
+        assert!(error(run(&["--output", path])).contains("overwrite"));
+        assert!(!p.0.join("request").exists());
+    }
+    let message = error(run(&[]));
+    assert!(message.contains("work/math/src/sum.rt:1:7"), "{message}");
+    assert!(!message.contains("danger-build/stage"), "{message}");
+    fs::remove_file(p.0.join("request")).unwrap();
+    fs::remove_file(&module).unwrap();
+    symlink("../../../outside.rt", &module).unwrap();
+    git(&["add", "--", "work/math/src/sum.rt"]);
+    invalid();
+    assert_eq!(
+        fs::read_dir(p.0.join("cache/danger-build/stage"))
+            .unwrap()
+            .count(),
+        0
+    );
+}

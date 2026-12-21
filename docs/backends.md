@@ -44,7 +44,9 @@ Use `danger check --rattle-deps` to explore a program or type-check a library. A
 
 Danger reads literal `rattle_library`, `rattle_binary` and `program_test` declarations within one `MODULE.bazel` workspace. It follows local labels such as `//examples/chunks` and `//path/to:crate`. It sends referenced source files and literal includes to your configured host. The host supplies the standard library. Danger neither evaluates Starlark nor runs Bazel tests.
 
-These builds skip proofs. Use the project's Bazel rules for proofs, external repositories, linked modules, dynamic targets or target-specific compiler settings. For an x86-64 release build, Danger will require explicit `--unproved` before skipping the usual proof.
+A module declared with `mod name;` may link to another `.rt` file. Both paths must be tracked in the same Git checkout and belong to the same Bazel workspace. Danger copies the target’s contents under the declared module name. A linked directory, build file or included resource is refused.
+
+These builds skip proofs. Use the project's Bazel rules for proofs, external repositories, linked entry points, dynamic targets or target-specific compiler settings. For an x86-64 release build, Danger will require explicit `--unproved` before skipping the usual proof.
 
 
 ## Build from another machine

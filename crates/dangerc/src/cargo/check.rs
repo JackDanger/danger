@@ -249,7 +249,7 @@ pub(super) fn from_prepared(
     Ok(CheckProgram {
         host: host.with_packages(
             &format!("cargo-check-{program}"),
-            prepared.dir,
+            prepared.transformed.then_some(prepared.dir),
             prepared.origins,
         ),
         program: prepared.program,
