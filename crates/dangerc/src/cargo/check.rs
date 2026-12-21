@@ -318,7 +318,7 @@ for word in "$@"; do printf '%s\n' "$word" >> "$dir/options.txt"; done
         let output = self.host.run(
             script,
             if self.stream {
-                backend::Capture::Stream
+                backend::Capture::Stdout
             } else {
                 backend::Capture::Both
             },

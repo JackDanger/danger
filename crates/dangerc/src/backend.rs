@@ -439,7 +439,7 @@ pub struct Explore<'a> {
     pub spec: Option<&'a str>,
     pub fine: bool,
     pub passthrough: &'a [String],
-    /// When true, stream the explorer's output directly to stdout/stderr.
+    /// Stream progress on stderr. The explorer writes its final report on stdout.
     pub stream: bool,
 }
 
@@ -522,7 +522,7 @@ impl Explore<'_> {
 
     pub fn run(&self) -> Result<ExploreOutput, String> {
         let host = self.host()?;
-        let output = host.run(self.build_script()?, if self.stream { Capture::Stream } else { Capture::Both })?;
+        let output = host.run(self.build_script()?, if self.stream { Capture::Stdout } else { Capture::Both })?;
         Ok(output.into())
     }
 

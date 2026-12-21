@@ -16,9 +16,9 @@ pub(crate) struct BuildHost {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Capture {
-    /// A build returns its executable on stdout and streams diagnostics.
-    Binary,
-    /// Show a checker trace as it arrives.
+    /// Collect an artifact or final checker report and stream diagnostics.
+    Stdout,
+    /// A program running remotely owns both streams.
     Stream,
     /// Compare a checker's result with its expected verdict.
     Both,
@@ -453,7 +453,7 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
             .envs(self.environment.iter().map(|(k, v)| (*k, v)))
             .stdin(Stdio::piped());
         match capture {
-            Capture::Binary => {
+            Capture::Stdout => {
                 command.stdout(Stdio::piped());
             }
             Capture::Both => {
@@ -506,7 +506,7 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
     }
 
     pub(crate) fn build(&self, script: String, description: &str) -> Result<Vec<u8>, String> {
-        let out = self.run(script, Capture::Binary)?;
+        let out = self.run(script, Capture::Stdout)?;
         if !out.status.success() {
             return Err(format!(
                 "{description} failed {} ({}). See the diagnostic above.",

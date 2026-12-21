@@ -127,6 +127,7 @@ struct Outcome {
     status: &'static str,
     verdict: Option<Verdict>,
     states: Option<usize>,
+    retry_limit: Option<usize>,
 }
 
 impl Outcome {
@@ -160,7 +161,7 @@ impl Outcome {
             (_, "REFUSED") => ("refused", None),
             _ => ("error", None),
         };
-        let states = summary
+        let states: Option<usize> = summary
             .split(", ")
             .find_map(|field| field.strip_suffix(" states")?.parse().ok())
             .or_else(|| {
@@ -171,10 +172,22 @@ impl Outcome {
                     numbers.split_whitespace().next()?.parse().ok()
                 })
             });
+        // Preemption bounds and partial replays can also be INCOMPLETE.
+        // Suggest a larger search only for an actual state cutoff.
+        let state_cutoff = status == "incomplete"
+            && (summary.starts_with("INCOMPLETE, the state bound was reached")
+                || output.stdout.lines().any(|s| {
+                    s.starts_with("stopped after ")
+                        && s.contains(" states; the newest is reached by")
+                }));
+        let retry_limit = states
+            .filter(|_| state_cutoff)
+            .and_then(|n| n.checked_add(1)?.checked_next_power_of_two());
         Self {
             status,
             verdict,
             states,
+            retry_limit,
         }
     }
     fn json(&self, output: &ExploreOutput, trace: bool) -> String {
@@ -198,6 +211,36 @@ impl Outcome {
         }
         json
     }
+}
+
+/// Keep JSON replay arguments exact. In a human report a repeat with the
+/// same limit would just stop at the same state.
+fn replay_hint(mut args: Vec<String>, retry_limit: Option<usize>) -> String {
+    let Some(limit) = retry_limit else {
+        return format!("Replay with {}", command_text(&args));
+    };
+    let split = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut options = args.split_off(split).into_iter().skip(1);
+    let mut keep = Vec::new();
+    while let Some(arg) = options.next() {
+        if arg == "--max-states" {
+            options.next();
+        } else if !arg.starts_with("--max-states=") {
+            keep.push(arg);
+        }
+    }
+    args.extend(["--max-states".into(), limit.to_string()]);
+    if !keep.is_empty() {
+        args.push("--".into());
+        args.extend(keep);
+    }
+    format!(
+        "No verdict. Try a higher state limit with {}",
+        command_text(&args)
+    )
 }
 
 /// A successful type check must never be mistaken for a schedule verdict.
@@ -342,8 +385,15 @@ pub(crate) fn check(inv: &Invocation, explorer: &str, output: ExploreOutput) -> 
         if output.exit_code == 0 && result.status != "pass" {
             return ExitCode::from(2);
         }
-    } else if let Some(reason) = interrupted(output.exit_code) {
-        eprintln!("danger: {reason}");
+    } else {
+        // MIR progress is streamed on stderr during the search. Show the
+        // final trace once, even when this is a single-module check.
+        print!("{}", output.stdout);
+        if let Some(reason) = interrupted(output.exit_code) {
+            eprintln!("danger: {reason}");
+        } else if let Some(limit) = Outcome::read(&output).retry_limit {
+            eprintln!("danger: No verdict. Retry with a higher state limit, for example --max-states {limit}.");
+        }
     }
     ExitCode::from(output.exit_code as u8)
 }
@@ -557,13 +607,17 @@ impl<'a> Report<'a> {
             let reset = if self.color { "\x1b[0m" } else { "" };
             println!("  {color}{mark}{reset}  {name}{states}{timing}");
             if !ok {
-                for line in output
-                    .stdout
-                    .lines()
-                    .chain(output.stderr.lines())
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    println!("        {line}");
+                // At the state limit MIR calls its path to the newest state a
+                // counterexample. It hasn't found a failing schedule.
+                if outcome.retry_limit.is_none() || inv.verbose {
+                    for line in output
+                        .stdout
+                        .lines()
+                        .chain(output.stderr.lines())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        println!("        {line}");
+                    }
                 }
                 if let Some(reason) = interrupted(output.exit_code) {
                     println!("        {reason}");
@@ -571,7 +625,7 @@ impl<'a> Report<'a> {
                 if short {
                     replay.remove(2);
                 }
-                println!("        Replay with {}", command_text(&replay));
+                println!("        {}", replay_hint(replay, outcome.retry_limit));
             }
         }
         let failed = total - passed;
@@ -706,16 +760,18 @@ impl<'a> Report<'a> {
         };
         println!("  {mark}  {name:<12}  {mode:<6}  {verdict}{states}{timing}");
         if !ok {
-            let combined = format!("{}\n{}", output.stdout.trim_end(), output.stderr.trim_end());
-            for line in excerpt(&combined) {
-                println!("    | {line}");
+            if outcome.retry_limit.is_none() || self.inv.verbose {
+                let combined = format!("{}\n{}", output.stdout.trim_end(), output.stderr.trim_end());
+                for line in excerpt(&combined) {
+                    println!("    | {line}");
+                }
             }
             if let Some(reason) = interrupted(output.exit_code) {
                 println!("    {reason}");
             }
             println!(
-                "    Replay with {}",
-                command_text(&self.replay(module, case))
+                "    {}",
+                replay_hint(self.replay(module, case), outcome.retry_limit)
             );
         }
     }
@@ -771,6 +827,62 @@ mod tests {
         assert_eq!(kept[0], "reason");
         assert_eq!(kept[3], "…");
         assert_eq!(kept.last(), Some(&"result"));
+    }
+
+    #[test]
+    fn only_a_state_cutoff_suggests_a_larger_limit() {
+        let retry = |text: &str| {
+            Outcome::read(&ExploreOutput {
+                exit_code: 1,
+                stdout: text.into(),
+                stderr: String::new(),
+            })
+            .retry_limit
+        };
+        assert_eq!(
+            retry("stopped after 200001 states; the newest is reached by\nRESULT: INCOMPLETE, 200001 states"),
+            Some(262144)
+        );
+        assert_eq!(
+            retry("stopped after 2 states, the bound that --max-states sets\nRESULT: INCOMPLETE, the state bound was reached (0.1s)"),
+            Some(4)
+        );
+        for reason in [
+            "stopped after the script's 10 picks",
+            "explored 100 distinct states, every run with at most 4 preemptions",
+        ] {
+            assert_eq!(
+                retry(&format!("{reason}\nRESULT: INCOMPLETE, 100 states")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn retry_preserves_other_options_and_replaces_the_limit_once() {
+        let args = [
+            "danger",
+            "check",
+            "my crate",
+            "--module",
+            "queue",
+            "--",
+            "--max-states=2",
+            "--depth-first",
+            "--max-states",
+            "9",
+        ]
+        .map(String::from)
+        .to_vec();
+        let exact = replay_hint(args.clone(), None);
+        assert!(exact.ends_with("--max-states=2 --depth-first --max-states 9"));
+        let retry = replay_hint(args, Some(16));
+        assert!(
+            retry.ends_with(
+                "danger check 'my crate' --module queue --max-states 16 -- --depth-first"
+            ),
+            "{retry}"
+        );
     }
 
     #[test]

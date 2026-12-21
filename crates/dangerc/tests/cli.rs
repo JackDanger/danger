@@ -1508,6 +1508,46 @@ fn rattle_library_checks_select_the_right_source_and_require_confirmation() {
 
 #[cfg(unix)]
 #[test]
+fn mir_state_limit_preserves_the_trace_and_suggests_a_retry() {
+    let p = Project::new("mir-state-limit");
+    p.file("main.rt", "fn main() {}");
+    let run = |json: bool| {
+        let mut cmd = p.cmd();
+        cmd.env(
+            "DANGER_BUILD_HOST",
+            r#"cat >/dev/null
+echo 'exploring schedules' >&2
+echo 'stopped after 200001 states; the newest is reached by'
+echo 'RESULT: INCOMPLETE, 200001 states, 556822 transitions'
+exit 1"#,
+        )
+        .args(["check", "main.rt"]);
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.output().unwrap()
+    };
+    let human = run(false);
+    assert_eq!(human.status.code(), Some(1));
+    let trace = String::from_utf8(human.stdout).unwrap();
+    assert_eq!(trace.matches("RESULT: INCOMPLETE").count(), 1, "{trace}");
+    let message = String::from_utf8(human.stderr).unwrap();
+    assert!(
+        message.contains("exploring schedules") && message.contains("--max-states 262144"),
+        "{message}"
+    );
+    let json = run(true);
+    assert_eq!(json.status.code(), Some(1));
+    let report = String::from_utf8(json.stdout).unwrap();
+    assert_eq!(report.lines().count(), 1);
+    assert!(
+        report.contains(r#""outcome":"incomplete","verdict":null"#) && !report.contains("262144"),
+        "{report}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn remote_diagnostics_use_the_local_path_without_disclosing_it_to_the_host() {
     let p = Project::new("diagnostic-private");
     p.file("my work/odd name.rt", "fn main() {}");
@@ -2103,6 +2143,27 @@ fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module
             && result.contains("violates nothing_lost"),
         "{result}"
     );
+    let human = p.run(&["check", "--max-states=32"]);
+    assert_eq!(human.status.code(), Some(2));
+    let hint = String::from_utf8(human.stdout).unwrap();
+    assert_eq!(
+        hint.matches("No verdict. Try a higher state limit").count(),
+        2,
+        "{hint}"
+    );
+    let retry = hint
+        .lines()
+        .find_map(|line| line.split_once("with danger ").map(|(_, args)| args))
+        .unwrap();
+    assert!(
+        retry.ends_with("--module queue::dispatch --max-states 64"),
+        "{hint}"
+    );
+    assert!(!hint.contains("stopped after"), "{hint}");
+    let verbose = p.run(&["check", "--max-states=32", "--verbose"]);
+    assert_eq!(verbose.status.code(), Some(2));
+    assert!(String::from_utf8(verbose.stdout).unwrap().contains("stopped after"));
+    stdout(p.run(&retry.split_whitespace().collect::<Vec<_>>()));
     let small = p.run(&["check", "--max-states=1", "--json"]);
     assert_eq!(small.status.code(), Some(2));
     let report = String::from_utf8(small.stdout).unwrap();
