@@ -169,6 +169,15 @@ the attribute says. mir-llvm reads `MIR.features` and gives the function `"targe
      to it instead of declining. Selection picks `pclmulqdq` with the halves in its immediate.
    - `heuristics/cost.rt` and `heuristics/vectors.rt` stop pricing these forms as declined, and
      `_mm_clmulepi64_si128` becomes `#[inline(always)]`.
+   - Written on `wip/simd`: the instruction (`Whole::Clmul`, 128 bits from registers alone, no
+     256-bit or memory form), its bytes, `Needs`, the level, the plain host's CPUID bit, its value
+     from the model's `Crypto.run` and the performs proof. Still to write: a Mid operation for the
+     product with its meaning in `codegen/common/words/`, lowering of `CarrylessMul` to it, its
+     selection and the heuristics. A new Mid operation reaches about 70 files (simplify, the loop
+     vectorizer, walk rules), as `Deposit` does.
+   - The hypothesis is the program's, not each function's: a function's `#[target_feature]` set
+     would have to reach `runs` in every emission proof, and no covered processor lacks
+     PCLMULQDQ.
 3. **What the `core::arch` bodies reach (M3).** Build each kernel with `--notes`, which names
    every function O3 hands to the baseline generator and why, and give O3 each operation a gzippy
    kernel hands over, smallest first. `Gather` is the known one.
