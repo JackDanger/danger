@@ -43,7 +43,7 @@ danger build --help
 
 The demo runs two precompiled model checkers without Rust, a network connection or a writable compiler cache. It succeeds when the atomic counter passes and the deliberately broken one loses an update. `danger demo --trace` shows the complete schedule. `danger demo --source` prints the program used to build the checkers. Redirect output or set `NO_COLOR=1` to disable color.
 
-The standard archive includes the CLI, local checker runtime, examples and compiled demo. Rattle and LLVM have [separate setup](backends.md). `danger doctor` can report a missing optional Rattle setup on a working Rust installation.
+The standard archive includes the CLI, local checker runtime, examples and compiled demo. On Apple Silicon macOS and Linux x86-64, install the optional prebuilt Rattle + LLVM toolchain in one command with `danger toolchain install` (see [Backends](backends.md)). `danger doctor` can report a missing optional Rattle setup on a working Rust installation.
 
 ## Shell completion
 

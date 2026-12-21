@@ -130,8 +130,17 @@ elif [[ ! -s $library/std/std.rtm ]]; then
     done
     if mv -T "$tmp" "$library" 2>/dev/null; then
       :
-    elif [[ ! -d $library ]] && mv "$tmp" "$library" 2>/dev/null; then
-      :
+    else
+      # Atomic publish on systems without GNU mv -T (e.g. macOS): mkdir is atomic on POSIX.
+      lock="$library.lock"
+      while ! mkdir "$lock" 2>/dev/null; do
+        [[ -d $library ]] && break
+        sleep 0.05
+      done
+      if [[ ! -d $library ]]; then
+        mv "$tmp" "$library" 2>/dev/null || true
+      fi
+      rmdir "$lock" 2>/dev/null || true
     fi
     [[ -s $library/std/std.rtm ]]
   )
