@@ -70,23 +70,23 @@ The rest of the small tier is in the order below: `core::arch`, `#[target_featur
 
 ### `asm!`, `repr(C)` on enums, `union` and `repr(packed)`
 
-Branch `wip/dialect` of the fork has the first two. It is written but not yet built or run.
+Branch `wip/dialect` of the fork has the first two, and MIR's layout for the rest. None of it is built or run yet.
 Its differential programs wait for the integration build: `inline_asm.rs`, `global_asm.rs` and
 `c_enums.rs` under `tools/mir-llvm/tests/programs`.
 
 | Feature | Meaning | Back ends | What a verdict covers |
 |---|---|---|---|
 | `repr(C)`, `repr(C, uN)` on an enum without fields | A 32-bit tag, or the written one, through MIR's existing tag layout | Both | Unchanged. It needs no new proof |
-| `repr(C)` on an enum with fields | Refused. C puts the payloads in one union after the tag, and MIR doesn't | None | Not applicable |
+| `repr(C)` on an enum with fields | MIR's `c_payloads` form: a tag, and then every variant at one offset, as C's union of them | mir-llvm. Rattle's back ends wait for their layout code and its proofs | Unchanged once those proofs exist |
 | `asm!`, `global_asm!` | LLVM inline or module assembly with rustc's x86-64 constraints and options. A `const` must be an integer literal, and `sym` is refused | LLVM. On Rattle's back ends, reaching an `asm!` aborts, so a path that checks for the feature first still runs | Nothing after an `asm!`: MIR sees an abort there. The assembly is trusted, as LLVM is |
-| `union` | Deferred. MIR's layout has no overlapping fields, and adding them changes the back ends' layout and its proofs | None | A future field read is a byte reinterpretation in `unsafe`, proved by hand |
-| `repr(packed)` | Deferred for the same reason. When it lands, a reference to an unaligned field is refused, and a read or write goes through MIR's `Unaligned` projection | None | Unchanged for code that doesn't name a packed field |
+| `union` | MIR's `overlaid` form: each field a variant at offset 0, no tag or niche, and any bytes are a value. A field read reinterprets bytes, in `unsafe` | mir-llvm's layout. The front end's `union` item and Rattle's back ends are still to write | A field read is proved by hand |
+| `repr(packed)`, `packed(n)` | MIR's `pack`: field alignment capped before placement. A reference to an unaligned field is to be refused, and a field read or write to go through MIR's `Unaligned` projection | Resolve and mir-llvm's layout. The unaligned places and Rattle's back ends are still to write | Unchanged for code that doesn't name a packed field |
 
 `asm!` is written down to the type system. The expander turns each call into a call of
 `core::inline_asm::block`, whose type argument spells out the template, options and operands.
-mir-llvm replaces that call, so MIR, the borrow checker and the proofs are unchanged. The
-`union` and `repr(packed)` designs each need an extension of MIR's `Repr`, with its proofs in
-`Layout*.antt` and the verified back ends, before the dialect can use them.
+mir-llvm replaces that call, so MIR, the borrow checker and the proofs are unchanged. MIR's
+`Repr` now has `pack` and `form`, defined in `Layout/Rules.antt`. The proofs about
+`arrangement_of`, the back ends' layout code and the front end's `union` are the remaining work.
 
 ## Order and estimate
 
