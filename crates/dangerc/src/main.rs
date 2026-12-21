@@ -6,6 +6,7 @@ mod gen;
 mod home;
 mod lexer;
 mod model;
+mod fold;
 mod native;
 mod reduction;
 mod ops;

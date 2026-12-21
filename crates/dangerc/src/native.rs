@@ -415,6 +415,8 @@ impl Emitter<'_> {
             StmtKind::Let { name, ty, mutable, rhs, .. } => {
                 let ty = ty.as_ref().map(|t| format!(": {}", render(t))).unwrap_or_default();
                 let value = match rhs {
+                    Rhs::Expr(e) if self.proc.body.first().is_some_and(|first| std::ptr::eq(first, s)) =>
+                        crate::fold::specialize(self.program, self.proc).unwrap_or_else(|| render(e)),
                     Rhs::Expr(e) => render(e),
                     Rhs::Op(op) => self.op(op),
                 };

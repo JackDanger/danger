@@ -669,3 +669,25 @@ fn reduce_only_a_complete_run_of_unused_increments() {
         assert!(!compiles(&source.replace("fetch count += 1;", other)).0.contains("fetch_add(ROUNDS,"));
     }
 }
+
+#[test]
+fn precompute_closed_integer_folds_only() {
+    let src = "param LEN: u64 = 4;
+        fn total(base: u64) -> u64 {
+            let mut sum = base;
+            for pos in 0..LEN { sum = sum + pos; }
+            sum
+        }
+        proc p[k in 2..5] { let value = total(k as u64); }";
+    let (rs, model) = compiles(src);
+    assert!(rs.contains("2u64 => 8u64, 3u64 => 9u64, 4u64 => 10u64,"));
+    assert!(rs.contains("__dg_arg => total(__dg_arg)"));
+    assert!(!model.contains("__dg_arg"));
+    let empty = compiles(&src.replace("= 4;", "= 0;")).0;
+    assert!(empty.contains("2u64 => 2u64,"));
+    for expr in ["sum % 0", "sum + 18446744073709551615", "sum.rotate_left(1)", "sum + pos * 2"] {
+        assert!(!compiles(&src.replace("sum + pos", expr)).0.contains("__dg_arg"));
+    }
+    let wrapped = compiles(&src.replace("sum + pos", "sum.wrapping_sub(1)")).0;
+    assert!(wrapped.contains("2u64 => 18446744073709551614u64"));
+}

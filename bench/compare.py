@@ -17,6 +17,7 @@ TOOLS = ("danger", "rattle", "rustc")
 def stage(folder, tasks, cli):
     folder.mkdir(parents=True, exist_ok=True)
     shutil.copy2(__file__, folder / "compare.py")
+    shutil.copy2(ROOT / "bench/parity.py", folder)
     shutil.copy2(ROOT / "scripts/rattle-build.sh", folder)
     for name in tasks:
         base = ROOT / "bench/agent" / name / name
@@ -24,7 +25,7 @@ def stage(folder, tasks, cli):
             base = ROOT / "bench/native" / name
         model = ROOT / "examples/peterson.dg" if name == "peterson" else base.with_suffix(".dg")
         subprocess.run([cli, "test", model], cwd=ROOT, check=True)
-        subprocess.run([cli, "emit", model], cwd=ROOT, check=True)
+        # test generates the same native source alongside the model checker.
         shutil.copyfile(ROOT / "target/danger" / name / f"{name}.rs", folder / f"{name}_danger.rs")
         shutil.copyfile(base.with_suffix(".rs"), folder / f"{name}.rs")
 

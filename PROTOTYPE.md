@@ -181,3 +181,21 @@ intermediate counts. [Stuttering.antt](proofs/src/Stuttering.antt) proves
 Expanding each batch in place gives the same count at each following load.
 The proof concerns contiguous increments and makes no commutativity claim
 about moving an increment past another worker's load.
+
+### Closed scalar folds
+
+For one indexed worker declaration, the native emitter considers a leading
+call to a single unaffixed Rust function with a u64 argument and result.
+It recognizes a scalar accumulator initialized from that argument, one
+zero-based range with a literal u64 parameter as its bound, and a final
+integer expression. The evaluator supports checked unsigned arithmetic,
+explicit wrapping methods and bitwise operators. Unsupported syntax, checked
+overflow, division by zero or exceeding the work budget retains the call.
+It interprets the arithmetic without running user code. The worker evaluates
+the argument once and matches it against computed inputs. An unmatched input
+calls the original function. Shared operations remain in the worker.
+
+[Stuttering.antt](proofs/src/Stuttering.antt) proves `fold_agrees` by
+induction assuming each scalar step agrees. Recognition and evaluation of
+Rust expressions remain trusted compiler code, covered by differential tests.
+The model uses the original function with its own bounds.
