@@ -106,6 +106,8 @@ if __name__ == "__main__":
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--csv", type=Path, default=Path("comparison.csv"))
+    parser.add_argument("--defer-parity", action="store_true",
+                        help="collect partial rounds for an aggregate check by bench-quiet.sh")
     args = parser.parse_args()
     if args.rounds < 1 or args.warmups < 0 or len(set(args.tasks)) != len(args.tasks):
         parser.error("provide positive rounds, nonnegative warmups and distinct tasks")
@@ -116,3 +118,8 @@ if __name__ == "__main__":
         build(folder, args.tasks)
     else:
         measure(folder, args.tasks, args.rounds, args.seed, args.csv, args.warmups)
+        if not args.defer_parity:
+            import parity
+            with args.csv.open(newline="") as results:
+                if not parity.check(results):
+                    raise SystemExit(1)

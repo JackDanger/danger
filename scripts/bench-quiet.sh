@@ -130,7 +130,7 @@ compare_all() {
   warmups=3
   for round in \$(seq 1 $rounds); do
     wait_until_quiet
-    taskset -c "\$cores" python3 compare.py measure . --seed "\$((42 + round))" --rounds 1 --warmups "\$warmups" --csv out/round.csv $tasks >&2
+    taskset -c "\$cores" python3 compare.py measure . --seed "\$((42 + round))" --defer-parity --rounds 1 --warmups "\$warmups" --csv out/round.csv $tasks >&2
     if [ "\$round" = 1 ]; then head -1 out/round.csv; fi
     tail -1 out/round.csv
     warmups=0
@@ -147,6 +147,7 @@ EOF
   ' "$temp" || { echo "incomplete comparison data" >&2; exit 1; }
   mv "$temp" "$work/compare.csv"
   echo "Wrote $work/compare.csv"
+  python3 "$root/bench/parity.py" "$work/compare.csv"
   exit
 fi
 

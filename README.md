@@ -93,21 +93,23 @@ Rattle O3 and rustc -O compiled the same handwritten `.rs` for each row.
 
 | Workload | Danger | Rattle | rustc |
 |---|---:|---:|---:|
-| Shared counter | 46.07 | 56.87 | 44.33 |
-| Peterson’s lock | 55.04 | 32.81 | 51.37 |
-| Single-slot handoff | 28.22 | 29.11 | 40.34 |
-| Parallel checksum | 35.38 | 34.86 | 35.31 |
-| Self-delivery | 4.71 | 9.98 | 12.39 |
-| Two-thread stream | 4.95 | 4.97 | 5.18 |
-| Single-owner mutex | 0.82 | 24.94 | 25.22 |
+| Shared counter | 44.62 | 57.28 | 44.74 |
+| Peterson’s lock | 32.42 | 41.37 | 51.75 |
+| Single-slot handoff | 27.27 | 28.92 | 39.53 |
+| Parallel checksum | 35.23 | 34.81 | 35.20 |
+| Self-delivery | 4.59 | 9.92 | 12.32 |
+| Two-thread stream | 4.81 | 5.08 | 5.11 |
+| Single-owner mutex | 0.72 | 24.81 | 25.07 |
 
 The largest gain came from moving a single owner's lock outside a loop,
 which let LLVM simplify the loop itself. For the stream, Danger could tell
 that every receive takes the oldest message. Switching to a standard channel
-cut the median from 11.34 ms to 4.95 ms, close to both Rust implementations.
-Peterson’s lock was slower in Danger than in either comparison.
+cut the median from 11.34 ms to 4.81 ms across runs. A single x86 pause
+after a failed poll brought Peterson’s lock down from 55.04 to 32.42 ms.
+The checksum still trails Rattle by 1.22%. The counter ranking changed in a
+repeat run.
 
-These are 31 shuffled rounds on four efficiency cores of a shared i9-14900K.
+These are 61 shuffled rounds on four efficiency cores of a shared i9-14900K.
 Small differences can change between runs. See [samples and reproduction
 steps](bench/README.md#linux-measurements).
 

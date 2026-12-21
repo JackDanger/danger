@@ -76,3 +76,23 @@ rustc order, Peterson took 55.29, 42.51 and 50.55 ms. The counter took
 Peterson remained slower in Danger. Its x86-64 worker loop contains atomic
 exchanges and polling loads with no runtime call in the spin loop. The timing
 difference remains unexplained.
+
+### Checking both baselines
+
+The [61-round comparison](linux-poll.csv) used the polling change in
+`ad7997b`, the same host, flags and warmups, and seed 42. The x86-64 worker
+loops use one PAUSE after all probes fail. In a separate 41-round experiment
+zero, one, two, four and eight pauses took 54.91, 31.62, 34.81, 46.46 and
+71.12 ms respectively. Rattle took 49.45 ms and rustc took 50.57 ms.
+
+A [31-round follow-up](linux-backends.csv) added a fourth binary per workload
+(seed 44). The `dgrattle` column uses the same emitted Danger source with
+Rattle O3. This brought checksum from 35.258 to 34.865 ms, behind Rattle's
+34.799 ms. Counter also lost to rustc in this repeat. The headline table
+keeps one Danger backend throughout.
+
+Both `compare.py measure` and `bench-quiet.sh --compare-dir` save the CSV
+then exit nonzero if any Danger median exceeds either baseline. Exact ties
+pass. This is a strict measurement check. Noise alone can trigger a failure.
+Repeat on an isolated host before attributing small differences to codegen.
+Recheck an existing three-way file with `python3 bench/parity.py bench/linux-poll.csv`.
