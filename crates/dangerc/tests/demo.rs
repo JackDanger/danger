@@ -18,7 +18,19 @@ fn demo_shows_the_collision_and_keeps_the_full_trace_optional() {
     assert_eq!(text.matches("write 2").count(), 3);
     assert!(text.contains("already written"));
     assert!(text.contains("danger demo --trace"));
-    assert!(!text.contains("Counterexample") && !text.contains('\x1b'));
+    assert!(text.contains("counter.dg"));
+    assert!(text.contains("compiles a model checker"));
+    assert!(text.contains("nothing_lost"));
+    let example = include_str!("../../../bench/agent/counter/counter.dg");
+    for statement in [
+        "fetch count += 1;",
+        "let seen: u64 = load count;",
+        "store count = seen + 1;",
+    ] {
+        let line = example.lines().position(|l| l.trim() == statement).unwrap() + 1;
+        assert!(text.contains(&format!("{line} │ {statement}")));
+    }
+    assert!(!text.contains("Counterexample,") && !text.contains('\x1b'));
     assert!(!String::from_utf8_lossy(&summary.stderr).contains("checker build"));
     let full = cmd.arg("--trace").output().unwrap();
     assert!(full.status.success());

@@ -1,7 +1,41 @@
 //! A guided view of the bundled counter. Only the presentation is specific
 //! to this example. Both verdicts come from the regular model checker.
 use super::{verdict_of, Command, ExitCode, Home, Source, Verdict};
+use crate::ast::{Stmt, StmtKind};
 use std::io::IsTerminal;
+
+// Take locations from the parser so edits to the bundled example move
+// the numbered snippets along with the checker trace.
+fn branches(body: &[Stmt]) -> Option<(&[Stmt], &[Stmt])> {
+    for stmt in body {
+        if let StmtKind::If {
+            cond,
+            then,
+            otherwise: Some(other),
+        } = &stmt.kind
+        {
+            if matches!(cond.as_slice(), [v] if v.is("racy")) {
+                return Some((other, then));
+            }
+        }
+        if let Some(pair) = stmt
+            .children()
+            .into_iter()
+            .find_map(|child| branches(child))
+        {
+            return Some(pair);
+        }
+    }
+    None
+}
+
+fn excerpt(text: &str, stmts: &[Stmt], accent: &str, reset: &str) {
+    for stmt in stmts {
+        if let Some(line) = text.lines().nth(stmt.line as usize - 1) {
+            println!("     {accent}{:>3} │{reset} {}", stmt.line, line.trim());
+        }
+    }
+}
 
 pub fn run(full: bool) -> Result<ExitCode, String> {
     let root = Home::find()?.root;
@@ -25,8 +59,21 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
     } else {
         ("", "", "", "", "")
     };
+    let (atomic, racy) = source
+        .program
+        .procs
+        .iter()
+        .find_map(|p| branches(&p.body))
+        .ok_or_else(|| format!("missing the racy branch in {}", source.display))?;
+    let path = std::env::var_os("HOME")
+        .and_then(|home| file.strip_prefix(home).ok())
+        .map(|relative| format!("~/{}", relative.display()))
+        .unwrap_or_else(|| source.display.clone());
     println!("\n  {bold}Danger  /  The lost update{reset}");
-    println!("  2 workers × 2 increments  →  expected count {bold}4{reset}\n");
+    println!("  Source  {accent}{path}{reset}\n");
+    println!("  Danger compiles a model checker from this file for each variant.");
+    println!("  Each checker explores schedules for 2 workers × 2 increments.");
+    println!("  Rule  {bold}nothing_lost{reset}  →  the final count must be 4.\n");
     source.generate(None)?;
     let safe = check(&source, &[], Verdict::Pass)?;
     let states = safe.lines().find_map(|line| {
@@ -37,7 +84,8 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
             .ok()
     });
     let detail = states.map_or(String::new(), |n| format!("   {n} states explored"));
-    println!("  {good}✓{reset}  Atomic increment   {good}4 of 4{reset}{detail}");
+    println!("  {good}✓ PASS{reset}  default   {good}4 of 4{reset}{detail}");
+    excerpt(&source.text, atomic, accent, reset);
     let trace = check(
         &source,
         &["racy".to_string()],
@@ -45,12 +93,13 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
     )?;
     if let Some(race) = Race::from_trace(&trace) {
         println!(
-            "  {warn}×{reset}  Read then write    {warn}{} of 4{reset}   1 increment lost",
+            "\n  {warn}× FAIL{reset}  racy      {warn}{} of 4{reset}   1 increment lost",
             race.count
         );
-        println!("\n  {bold}Where it went wrong{reset}\n");
-        println!("  Step    Worker 0      Worker 1      Count");
-        println!("  ────    ──────────    ──────────    ─────");
+        excerpt(&source.text, racy, accent, reset);
+        println!("\n  {bold}Counterexample{reset}  ·  four steps from the checker’s trace\n");
+        println!("  Step    Line    Worker 0      Worker 1      Count");
+        println!("  ────    ────    ──────────    ──────────    ─────");
         for event in race.events {
             let action = format!("{} {}", event.verb, event.value);
             let (left, right) = if event.worker == 0 {
@@ -64,8 +113,8 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
                 ("", "")
             };
             println!(
-                "  {style}{:>4}    {left:<10}    {right:<10}    {:>3}{note}{reset}",
-                event.step, event.count
+                "  {style}{:>4}    {:>4}    {left:<10}    {right:<10}    {:>3}{note}{reset}",
+                event.step, event.line, event.count
             );
         }
         println!(
@@ -74,7 +123,8 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
             race.read + 1
         );
     } else {
-        println!("  {warn}×{reset}  Read then write    Lost update detected");
+        println!("\n  {warn}× FAIL{reset}  racy      Lost update detected");
+        excerpt(&source.text, racy, accent, reset);
     }
     println!("  The atomic counter passed because {bold}fetch_add{reset} does both in one step.");
     if full {
@@ -115,6 +165,7 @@ fn check(source: &Source, variants: &[String], expected: Verdict) -> Result<Stri
 
 struct Event {
     step: usize,
+    line: usize,
     worker: usize,
     verb: &'static str,
     value: u64,
@@ -156,6 +207,13 @@ impl Race {
                 };
             events.push(Event {
                 step: step.parse().ok()?,
+                line: stmt
+                    .trim_start()
+                    .strip_prefix("line ")?
+                    .split_once(':')?
+                    .0
+                    .parse()
+                    .ok()?,
                 worker,
                 verb,
                 value,
