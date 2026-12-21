@@ -72,10 +72,17 @@ brew install danger
 danger demo
 ```
 
-The formula installs the native CLI, runtime and examples, with Rust as a
-dependency. If you also used the shell installer, `command -v danger` shows
-which installation your shell finds first. Run `"$(brew --prefix danger)/bin/danger" --version`
-to inspect the Homebrew copy directly.
+The formula installs the native CLI, runtime, precompiled demo, examples, and
+Bash/Zsh/Fish completions with **no Homebrew dependencies** (~4.4 MB, installs
+in about a second). It does not install Homebrew's `rust` formula and will not
+shadow an existing `rustup` toolchain; custom `.dg` models and Rust builds use
+`cargo` and `rustc` from your `PATH`.
+
+If you previously installed with `install.sh`, `command -v -a danger` shows
+whether `~/.local/bin/danger` or `~/.danger/bin/danger` shadows Homebrew's copy
+(`danger doctor` warns about this too). Remove the shell install with
+`rm -rf ~/.danger ~/.local/bin/danger` to use Homebrew exclusively, or run
+`"$(brew --prefix danger)/bin/danger" --version` to inspect the Homebrew copy directly.
 
 ### Publishing the formula
 

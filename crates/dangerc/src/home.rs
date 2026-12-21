@@ -69,7 +69,7 @@ impl Home {
                     None if checkout(&built_from) => built_from.canonicalize().unwrap_or(built_from),
                     None => {
                         return Err("cannot find Danger's runtime crate, crates/danger-rt.\n  \
-                             Run the `danger` that install.sh put in PREFIX/bin, or set DANGER_HOME to a Danger checkout."
+                             Run the `danger` installed by Homebrew or install.sh, or set DANGER_HOME to a Danger checkout."
                             .to_string())
                     }
                 }

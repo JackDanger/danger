@@ -29,6 +29,36 @@ struct Row {
     detail: String,
 }
 
+fn duplicate_danger_on_path() -> Option<String> {
+    let exe_name = format!("danger{}", std::env::consts::EXE_SUFFIX);
+    let path_var = std::env::var_os("PATH")?;
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    let mut canonicals: Vec<std::path::PathBuf> = Vec::new();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(&exe_name);
+        if !candidate.is_file() {
+            continue;
+        }
+        let canon = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
+        if !canonicals.contains(&canon) {
+            canonicals.push(canon);
+            found.push(candidate);
+        }
+    }
+    if found.len() <= 1 {
+        return None;
+    }
+    let active = found[0].display();
+    let others = found[1..]
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "{active} shadows {others}. Remove the extra install so `danger` runs the version you expect."
+    ))
+}
+
 pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     let mut json = false;
     let mut probe = false;
@@ -151,6 +181,13 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         state,
         detail,
     });
+    if let Some(shadow) = duplicate_danger_on_path() {
+        rows.push(Row {
+            name: "PATH",
+            state: "warning",
+            detail: shadow,
+        });
+    }
     let ok = rows.iter().all(|r| r.state != "error");
     if json {
         let entries = rows
