@@ -465,6 +465,9 @@ AArch64 rests on the mapping table under "Atomics" until the tests run on real h
 | `option_bool_array.rs` | the size of `Option<[bool; 4]>` |
 | `atomic_bool_nand.rs` | `AtomicBool::fetch_nand`, which must store 0 or 1 |
 | `saturating_abs.rs` | `saturating_abs` at `MIN` on every width |
+| `vector_loop.rs` (fork `wip/llvm-simd`) | `std::simd` loops against scalar ones: wrapping arithmetic, shifts, `simd_min`/`simd_max`, `f32` lanes, `swizzle_dyn`, `to_bitmask`, casts, saturation |
+| `crc32_pclmul.rs` (fork `wip/llvm-simd`) | crc32fast's `pclmulqdq` folding with detection, by the instruction and by the bodies, against a table CRC-32 |
+| `memchr_sse2.rs` (fork `wip/llvm-simd`) | `memchr2` by SSE2 and by an `avx2` function, against `iter().position` |
 | `many_threads.rs` | 10,000 threads with 16 GiB stacks, spawned and joined in turn; leaked stacks would fill the address space |
 
 Two bulk runs use the same harness:
@@ -499,8 +502,21 @@ How each construct is lowered:
 
 - **Coroutines:** a `Resume` entry loads the tag and `switch`es to the matching `Label`'s block.
   The default is a user abort, as in the interpreter.
-- **Vector operations** compile lane by lane as scalar code. LLVM's SLP vectorizer may or may not
-  re-vectorize them, and that is not checked.
+- **Vector operations** (fork `wip/llvm-simd`) are one LLVM vector operation each, by the table in
+  [simd.md](simd.md) ("LLVM: what each operation lowers to"), when the lanes are integers of up to
+  64 bits or floats and the count is a power of two up to 64. Lanes of `bool`s, pointers or
+  `i128`, and other counts, still compile lane by lane.
+- **`#[target_feature]`** (fork `wip/llvm-simd`): each crate's `MIR.features` gives a function
+  LLVM's `target-features`, led by the `--target-feature` flags clang got, and its
+  `#[inline(always)]` becomes `inlinehint`, as in rustc, so LLVM never inlines the instruction
+  into a caller without the feature. A callee with a carry-less product, a swizzle or an
+  intrinsic that needs a feature is compiled again with its caller's features, only for that
+  caller, so an `#[inline]` body such as `u128::carryless_mul` reaches `pclmulqdq`.
+- **`core::arch` intrinsics** (fork `wip/llvm-simd`) are matched by the `ItemId` of
+  `core::arch::x86_64::NAME` or `extern-NAME`, never by name, and written as LLVM IR in place.
+  One that needs an instruction is written in place only where the function's features have it;
+  elsewhere the call goes to its MIR body, or, if it has none, to a helper with the needed
+  features. `__cpuid_count` and `_xgetbv` are inline assembly.
 - **Bit operations and the SHA-256 steps** are runtime functions written from the interpreter's
   definitions.
 - **Float remainder** is `frem`, which on these targets calls the runtime's `fmod`/`fmodf`: exact,
@@ -614,6 +630,11 @@ proved.
 | `nonnull` assumed where a raw pointer becomes a reference (fork `wip/mir-llvm-speed`) | ~15 lines of Rust | holds in every run with no fault: writing a local checks the value against the local's type (`Denotation.antt`), `retype` decodes at the new type (`Intrinsics.antt`), and a `non_null` below 1 does not decode (`Layout/Scalars.antt`). It states inside a function, where inlining keeps it, the fact a reference parameter's `nonnull` states at the call, so a slice iterator's `Option<&mut T>` loop has no null exit |
 | core's `fence` as LLVM's `fence seq_cst` for `SeqCst`, nothing otherwise (fork `wip/mir-llvm-speed`) | ~30 lines of Rust | core makes a `SeqCst` fence a `SeqCst` swap on a fresh local, which the machine treats as a fence (`World.antt`), and leaves every other ordering empty, since every access already acquires and releases; `mfence` and `dmb ish` order every earlier access before every later one, as `Replay.antt` models a fence. That they implement the swap's `before_seq_cst` and `after_seq_cst` is open, with the rest of the `SeqCst` mapping (proof-track.md) |
 | `inbounds` on a step the claim lists in `steps` (fork `wip/mir-llvm-speed`) | ~40 lines of Rust | only in a function whose MIR is exactly `WithAddr` of its two parameters: `keeps_steps` puts the pointer and the address in one live block. Waits on the compiler writing `steps` after the hints in the whole-program file, and LLVM 19's zero-offset rule is not yet checked with `opt-19` |
+| Vector IR for `VectorOp` (fork `wip/llvm-simd`, `emit/lanes.rs`) | ~700 lines of Rust | each row of simd.md's LLVM table must mean what `Vectors.antt` says lane by lane; float `min`/`max` keep the scalar NaN rule and a float fold stays ordered. Checked by `ops_test.sh` and the programs |
+| `core::arch` rows by `ItemId` (fork `wip/llvm-simd`, `emit/arch.rs`) | ~900 lines of Rust | each row's IR must do what the intrinsic's MIR body does; `arch_lanes.rs`, `crc32_pclmul.rs` and `memchr_sse2.rs` compare them. A row with needs runs only in a function whose features include them, from `MIR.features` and the CPU tables in `features.rs` |
+| `target-features`, implied features and featured clones (fork `wip/llvm-simd`, `features.rs`, `emit/placement.rs`) | ~450 lines of Rust | the implication table and `-march` baselines are copied from LLVM and rustc by hand; a missing implication only costs speed, an extra one could put an instruction in code that runs where it is absent. A clone carries its caller's features only on paths that start in that caller |
+| `pclmulqdq` and `pmull64` for carry-less products (fork `wip/llvm-simd`, `emit/carryless.rs`) | ~120 lines of Rust | the low and high halves of `llvm.x86.pclmulqdq` with selector 0 and `pmull64` are the polynomial product; at `u128` it is used only when both high halves are 0, otherwise the runtime function |
+| `cpuid` and `xgetbv` as inline assembly (fork `wip/llvm-simd`) | ~60 lines of Rust | saves `rbx` as rustc's `__cpuid_count` does; its four results must land in `CpuidResult`'s fields by MIR's layout |
 | `rattle mir`'s `.references` file | ~120 lines of Rattle | names each `&T` and `&mut T` parameter and its pointee; the emitter checks it against the MIR before it trusts it. A proved build takes it from outside the verdict |
 | `decode::whole_program` and `sha256.rs` | ~120 lines of Rust | read the verdict's `MirFile` and check its SHA-256 against the one recorded when the verdict passed |
 | `runtime.c` | ~600 lines of C | syscalls, threads and their teardown, futex, TLS, guard pages and the overflow handler, `fmod`, bit operations and SHA-256 steps, outside `logic/semantics` |

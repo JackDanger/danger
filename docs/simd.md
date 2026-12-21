@@ -22,7 +22,7 @@ set of vector operations.
 | Loop vectorizer | O3 runs one-block counted loops as lanes behind run-time overlap and range tests, keeping the scalar loop for the rest | `codegen/optimizing/passes/vector/README.md` |
 | Proofs | O3's theorem covers all of it: `compile` gives code that does what the MIR does, on the x86 model with x86-64-v3's features. A proved build refuses vectors of generic lanes | `codegen/optimizing/README.md`, `codegen/common/interface/` |
 | Processor | x86-64-v3 always (`x86/inst/specs/Level.antt`). `--processor x86-64-v4+…` only picks `asm fn` code in `theorem` and `verdict`; `build` refuses it and no code generator reads it | `compiler/cli/src/arguments.rt`, `compiler/prover/src/theorem.rt` |
-| LLVM | `tools/mir-llvm` compiles every `VectorOp` lane by lane as scalar code | `tools/mir-llvm/src/emit.rs` (`fn vector`) |
+| LLVM | `tools/mir-llvm` lowers each `VectorOp` to one LLVM vector operation by the table below, lane by lane only for `bool`, pointer or `i128` lanes and counts that are not a power of two up to 64; `core::arch` rows by `ItemId`, and `#[target_feature]` as `target-features` (fork `wip/llvm-simd`, not yet built) | `tools/mir-llvm/src/emit/lanes.rs`, `emit/arch.rs`, `features.rs` |
 
 What O3 leaves to the baseline generator, for the whole function that contains it
 (`codegen/optimizing/README.md`): carry-less products, masked and scattered accesses,
