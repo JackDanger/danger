@@ -406,11 +406,7 @@ impl Explore<'_> {
     pub fn run(&self) -> Result<ExploreOutput, String> {
         let host = BuildHost::choose()?;
         let output = host.run(self.build_script()?, if self.stream { Capture::Stream } else { Capture::Both })?;
-        Ok(ExploreOutput {
-            exit_code: output.status.code().unwrap_or(1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        Ok(output.into())
     }
 
     pub(crate) fn build_script(&self) -> Result<String, String> {
@@ -574,4 +570,14 @@ pub fn run_program(path: &Path, backend: Backend, target: Target, args: &[String
         format!("cannot run {runner}: {e}{hint}")
     })?;
     Ok(std::process::ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+impl From<std::process::Output> for ExploreOutput {
+    fn from(output: std::process::Output) -> Self {
+        Self {
+            exit_code: output.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
 }

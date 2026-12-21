@@ -303,7 +303,7 @@ pub fn check<M: Model>(name: &str, options: Options) {
         Verdict::Incomplete => (
             "INCOMPLETE, the state bound was reached",
             2,
-            "Nothing failed in the states explored, but not every state was. Raise the bound with `-- --max-states N`, or shrink the values in the file's `model { .. }` block.",
+            "Nothing failed in the states explored, but not every state was. Raise the bound with `--max-states N`, or shrink the values in the file's `model { .. }` block.",
         ),
         Verdict::NotRobust => (
             "REFUSED, the program may have behaviors that are not sequentially consistent",

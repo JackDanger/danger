@@ -16,6 +16,7 @@ mod ops;
 mod parser;
 mod sema;
 mod sugar;
+mod suite;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,8 @@ struct Invocation {
     module: Option<String>,
     fine: bool,
     quick: bool,
+    json: bool,
+    verbose: bool,
     backend: Option<Backend>,
     target: Option<Target>,
     release: bool,
@@ -85,6 +88,8 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         module: None,
         fine: false,
         quick: false,
+        json: false,
+        verbose: false,
         backend: None,
         target: None,
         release: false,
@@ -107,6 +112,8 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--module" => invocation.module = Some(args.next().ok_or("--module takes a module path")?),
             "--fine" => invocation.fine = true,
             "--quick" => invocation.quick = true,
+            "--verbose" => invocation.verbose = true,
+            "--json" => invocation.json = true,
             "--backend" => invocation.backend = Some(Backend::parse(&args.next().ok_or("--backend takes a name")?)?),
             "--target" => invocation.target = Some(Target::parse(&args.next().ok_or("--target takes a name")?)?),
             "--release" => invocation.release = true,
@@ -311,15 +318,15 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
                 lib: invocation.lib,
                 selection: invocation.selection.clone(),
                 passthrough: invocation.passthrough.clone(),
-                stream: true,
+                stream: !invocation.json,
             })?;
-            return Ok(ExitCode::from(output.exit_code as u8));
+            return Ok(cli::report::check(invocation, "mir", output));
         }
         "test" => {
             if invocation.explorer == Some(Explorer::Prototype) {
                 return Err("Cargo packages use the MIR explorer; omit --explorer or pass --explorer mir".to_string());
             }
-            return test_cargo(invocation, manifest);
+            return suite::cargo(invocation, manifest);
         }
         "build" | "run" => {}
         other => return Err(format!("danger {other} reads a .dg file; a Cargo package takes build, run, check or test")),
@@ -367,102 +374,6 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         return Ok(ExitCode::SUCCESS);
     }
     backend::run_program(&executable, backend, target, &invocation.passthrough)
-}
-
-/// `danger test` of a Cargo package: checks every `expect` (and every `spec` with properties) in
-/// each `.dg` module of the package using the fork's MIR explorer.
-fn test_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, String> {
-    let package_dir = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
-    let modules = cargo::model_modules(&package_dir)?;
-    if modules.is_empty() {
-        return Err(format!("{} has no .dg models under src/. Use `danger test --cargo` for Rust tests or `danger check --explorer mir` to explore a binary.", manifest.display()));
-    }
-    let mut failures = 0usize;
-    let mut matched = false;
-    let mut total_runs = 0usize;
-    for (module, path) in &modules {
-        if let Some(wanted) = &invocation.module {
-            let normalized = wanted.trim().trim_start_matches("crate::").trim_end_matches(".dg").replace('/', "::");
-            if module != &normalized {
-                continue;
-            }
-        }
-        matched = true;
-        let source = Source::load(path)?;
-        let label = if module.is_empty() { "<root>" } else { module.as_str() };
-        let mut runs: Vec<Run> = Vec::new();
-        for e in &source.program.expectations {
-            if e.slow && invocation.quick {
-                continue;
-            }
-            runs.push(Run { mode: if invocation.fine { "fine" } else { "coarse" }, variants: e.variants.clone(), model: e.model.clone(), spec: None, expected: e.verdict.clone() });
-        }
-        for spec in &source.program.specs {
-            if !spec.invariants.is_empty() || !spec.properties.is_empty() {
-                runs.push(Run { mode: "spec", variants: Vec::new(), model: None, spec: Some(spec.name.clone()), expected: Verdict::Pass });
-            }
-        }
-        if runs.is_empty() && source.program.expectations.is_empty() {
-            runs.push(Run { mode: "coarse", variants: Vec::new(), model: None, spec: None, expected: Verdict::Pass });
-        }
-        for run in &runs {
-            total_runs += 1;
-            let started = Instant::now();
-            let output = cargo::check(&cargo::CheckRequest {
-                manifest: manifest.clone(),
-                module: Some(module.clone()),
-                model: run.model.clone(),
-                explore_rust: false,
-                spec: run.spec.clone(),
-                variants: run.variants.clone(),
-                fine: invocation.fine,
-                bin: invocation.bin.clone(),
-                lib: invocation.lib,
-                selection: invocation.selection.clone(),
-                passthrough: invocation.passthrough.clone(),
-                stream: false,
-            })?;
-            let combined = format!("{}\n{}", output.stdout, output.stderr);
-            let found = verdict_of(&combined);
-            let ok = found.as_ref() == Some(&run.expected);
-            if !ok {
-                failures += 1;
-            }
-            let states = combined
-                .lines()
-                .find_map(|l| l.strip_prefix("RESULT: ").and_then(|r| r.split(", ").nth(1)))
-                .unwrap_or_default();
-            println!(
-                "{:<8} {:<16} {:<24} {:<6} expected {:<22} got {:<22} {:>6.1}s  {states}",
-                if ok { "ok" } else { "MISMATCH" },
-                label,
-                run.describe(),
-                run.mode,
-                run.expected.to_string(),
-                found.map_or_else(|| "no verdict".to_string(), |v| v.to_string()),
-                started.elapsed().as_secs_f64()
-            );
-            if !ok {
-                for line in combined.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
-                    println!("    | {line}");
-                }
-            }
-        }
-    }
-    if !matched {
-        let available = modules.iter().map(|(name, _)| if name.is_empty() { "<root>" } else { name.as_str() }).collect::<Vec<_>>().join(", ");
-        return Err(format!("unknown --module. Available models: {available}"));
-    }
-    if total_runs == 0 {
-        println!("No checks run. Remove --quick to include slow expectations.");
-        return Ok(ExitCode::SUCCESS);
-    }
-    if failures > 0 {
-        println!("{}: {failures} of {total_runs} checks mismatched", manifest.display());
-        return Ok(ExitCode::from(1));
-    }
-    println!("{}: all {total_runs} Danger checks passed", manifest.display());
-    Ok(ExitCode::SUCCESS)
 }
 
 /// A direct Rattle (`.rt`) or standalone Rust (`.rs`) build target.
@@ -589,11 +500,11 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
             spec: None,
             fine: invocation.fine,
             passthrough: &invocation.passthrough,
-            stream: true,
+            stream: !invocation.json,
         }
         .run()?;
-        eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64());
-        return Ok(ExitCode::from(output.exit_code as u8));
+        if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
+        return Ok(cli::report::check(invocation, "mir", output));
     }
     let backend = match invocation.backend {
         Some(b) => b,
@@ -693,13 +604,11 @@ fn drive() -> Result<ExitCode, String> {
     if let Some(direct) = direct_source_of(&invocation.file) {
         return drive_direct_source(&invocation, direct);
     }
-    let source = Source::load(&invocation.file)?;
+    let mut source = Source::load(&invocation.file)?;
+    source.show_timings = invocation.verbose;
     let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
     if invocation.command == "test" {
-        return match explorer {
-            Explorer::Prototype => test(&source, &invocation),
-            Explorer::Mir => test_mir(&source, &invocation),
-        };
+        return suite::file(&invocation, &source);
     }
     if invocation.command == "check" && explorer == Explorer::Mir {
         source.known_variants(&invocation.variants)?;
@@ -724,11 +633,11 @@ fn drive() -> Result<ExitCode, String> {
             spec: invocation.spec.as_deref(),
             fine: invocation.fine,
             passthrough: &invocation.passthrough,
-            stream: true,
+            stream: !invocation.json,
         }
         .run()?;
-        eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64());
-        return Ok(ExitCode::from(output.exit_code as u8));
+        if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
+        return Ok(cli::report::check(&invocation, "mir", output));
     }
     source.generate(invocation.model.as_deref())?;
     if invocation.command == "emit" {
@@ -739,7 +648,7 @@ fn drive() -> Result<ExitCode, String> {
         println!("{}", source.build_native(&invocation)?.display());
         return Ok(ExitCode::SUCCESS);
     }
-    if invocation.command == "check" && source.program.unwinds {
+    if invocation.command == "check" && source.program.unwinds && !invocation.json {
         print!("{}", UNWIND_NOTICE);
     }
     if invocation.command == "run" {
@@ -755,205 +664,15 @@ fn drive() -> Result<ExitCode, String> {
     }
     if let Some(spec) = &invocation.spec {
         run.env("DANGER_SPEC", spec);
+    } else {
+        run.env_remove("DANGER_SPEC");
+    }
+    if invocation.json {
+        let output = run.output().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
+        return Ok(cli::report::check(&invocation, "prototype", output.into()));
     }
     let status = run.status().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
-}
-
-/// One checker run of `danger test`.
-struct Run {
-    mode: &'static str,
-    variants: Vec<String>,
-    model: Option<String>,
-    spec: Option<String>,
-    expected: Verdict,
-}
-
-impl Run {
-    fn describe(&self) -> String {
-        let mut parts: Vec<String> = self.variants.iter().map(|f| format!("+{f}")).collect();
-        if let Some(m) = &self.model {
-            parts.push(format!("model {m}"));
-        }
-        if let Some(s) = &self.spec {
-            parts.push(format!("spec {s}"));
-        }
-        if parts.is_empty() {
-            "-".to_string()
-        } else {
-            parts.join(" ")
-        }
-    }
-}
-
-/// `danger test`: every expectation in both atomicity modes, then every spec with properties of its
-/// own, which must pass.
-fn test(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
-    if source.program.expectations.is_empty() {
-        return Err(format!(
-            "{} states no `expect` line, so `danger test` has nothing to compare. Add one per variant at the end of the file, such as `expect [] => pass;`, or run `danger check`",
-            source.display
-        ));
-    }
-    if source.program.unwinds {
-        return Ok(defer_unwind_expectations(source, invocation));
-    }
-    let mut runs = Vec::new();
-    for e in &source.program.expectations {
-        if e.slow && invocation.quick {
-            continue;
-        }
-        for mode in ["coarse", "fine"] {
-            runs.push(Run { mode, variants: e.variants.clone(), model: e.model.clone(), spec: None, expected: e.verdict.clone() });
-        }
-    }
-    for spec in &source.program.specs {
-        if !spec.invariants.is_empty() || !spec.properties.is_empty() {
-            runs.push(Run { mode: "spec", variants: Vec::new(), model: None, spec: Some(spec.name.clone()), expected: Verdict::Pass });
-        }
-    }
-    let mut failures = 0;
-    let mut generated_for: Option<Option<String>> = None;
-    let mut weak = false;
-    for run in &runs {
-        if generated_for.as_ref() != Some(&run.model) {
-            weak |= source.generate(run.model.as_deref())?;
-            generated_for = Some(run.model.clone());
-        }
-        let binary = source.build_checker(&run.variants)?;
-        let started = Instant::now();
-        let mut command = Command::new(binary);
-        command.args(&invocation.passthrough);
-        if run.mode == "fine" {
-            command.arg("--fine");
-        }
-        if let Some(spec) = &run.spec {
-            command.env("DANGER_SPEC", spec);
-        }
-        let output = command.output().map_err(|e| format!("cannot run the checker built for {}: {e}", source.display))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let found = verdict_of(&stdout);
-        let ok = found.as_ref() == Some(&run.expected);
-        if !ok {
-            failures += 1;
-        }
-        let states = stdout
-            .lines()
-            .find_map(|l| l.strip_prefix("explored ").and_then(|r| r.split(' ').next()).map(|n| format!("{n} states")))
-            .unwrap_or_default();
-        println!(
-            "{:<8} {:<34} {:<6} expected {:<24} got {:<24} {:>6.1}s  {states}",
-            if ok { "ok" } else { "MISMATCH" },
-            run.describe(),
-            run.mode,
-            run.expected.to_string(),
-            found.map_or_else(|| if stdout.contains("NOT ROBUST") { "refused: not robust".to_string() } else { "no verdict".to_string() }, |v| v.to_string()),
-            started.elapsed().as_secs_f64()
-        );
-        if !ok {
-            let tail: Vec<&str> = stdout.lines().rev().take(12).collect();
-            for line in tail.into_iter().rev() {
-                println!("    | {line}");
-            }
-        }
-    }
-    if weak {
-        println!("{}: uses orderings weaker than seqcst; a native run exercises none of their weak behaviors on x86-64 and only some on AArch64; the checker does", source.display);
-    }
-    if failures > 0 {
-        println!("{}: {failures} mismatches", source.display);
-        return Ok(ExitCode::from(1));
-    }
-    println!("{}: every expectation holds in both atomicity modes", source.display);
-    Ok(ExitCode::SUCCESS)
-}
-
-/// `danger test --explorer mir`: checks every `expect` (including unwind expectations) and each
-/// `spec` with properties through the Rattle fork's MIR explorer.
-fn test_mir(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
-    if source.program.expectations.is_empty() {
-        return Err(format!(
-            "{} states no `expect` line, so `danger test` has nothing to compare. Add one per variant at the end of the file, such as `expect [] => pass;`, or run `danger check`",
-            source.display
-        ));
-    }
-    let mut runs = Vec::new();
-    let mode = if invocation.fine { "fine" } else { "mir" };
-    for e in &source.program.expectations {
-        if e.slow && invocation.quick {
-            continue;
-        }
-        runs.push(Run {
-            mode,
-            variants: e.variants.clone(),
-            model: e.model.clone(),
-            spec: None,
-            expected: e.verdict.clone(),
-        });
-    }
-    for spec in &source.program.specs {
-        if !spec.invariants.is_empty() || !spec.properties.is_empty() {
-            runs.push(Run {
-                mode: "spec",
-                variants: Vec::new(),
-                model: None,
-                spec: Some(spec.name.clone()),
-                expected: Verdict::Pass,
-            });
-        }
-    }
-    let mut failures = 0;
-    for run in &runs {
-        source.known_variants(&run.variants)?;
-        let started = Instant::now();
-        let output = backend::Explore {
-            source: &invocation.file,
-            project_root: None,
-            crate_name: &source.stem,
-            danger_model: true,
-            variants: &run.variants,
-            model: run.model.as_deref(),
-            spec: run.spec.as_deref(),
-            fine: invocation.fine,
-            passthrough: &invocation.passthrough,
-            stream: false,
-        }
-        .run()?;
-        let combined = format!("{}\n{}", output.stdout, output.stderr);
-        let found = verdict_of(&combined);
-        let ok = found.as_ref() == Some(&run.expected);
-        if !ok {
-            failures += 1;
-        }
-        let states = combined
-            .lines()
-            .find_map(|l| l.strip_prefix("RESULT: ").and_then(|r| r.split(", ").nth(1)))
-            .unwrap_or_default();
-        println!(
-            "{:<8} {:<34} {:<6} expected {:<24} got {:<24} {:>6.1}s  {states}",
-            if ok { "ok" } else { "MISMATCH" },
-            run.describe(),
-            run.mode,
-            run.expected.to_string(),
-            found.map_or_else(
-                || if combined.contains("RESULT: INCOMPLETE") { "incomplete".to_string() } else { "no verdict".to_string() },
-                |v| v.to_string(),
-            ),
-            started.elapsed().as_secs_f64()
-        );
-        if !ok {
-            let tail: Vec<&str> = combined.lines().rev().take(12).collect();
-            for line in tail.into_iter().rev() {
-                println!("    | {line}");
-            }
-        }
-    }
-    if failures > 0 {
-        println!("{}: {failures} mismatches", source.display);
-        return Ok(ExitCode::from(1));
-    }
-    println!("{}: every expectation holds in the MIR explorer", source.display);
-    Ok(ExitCode::SUCCESS)
 }
 
 /// What the prototype prints in place of the `panics` line of an unwind verdict
@@ -962,23 +681,8 @@ fn test_mir(source: &Source, invocation: &Invocation) -> Result<ExitCode, String
 const UNWIND_NOTICE: &str = concat!(
     "  meaning:    unwind (reference: MIR interpreter, compiler/interpreter)\n",
     "  panics:     unwind crate: caught panics are not explored\n",
-    "              every panic is reported as a violation here; scripts/fork-model.sh judges the unwind meaning\n",
+    "              every panic is reported as a violation here; use --explorer mir to check caught panics\n",
 );
-
-/// An unwind file's expectations are about the unwind meaning, which only the fork's explorer
-/// gives. The prototype lists them as deferred, so a verdict it cannot give is never scored.
-fn defer_unwind_expectations(source: &Source, invocation: &Invocation) -> ExitCode {
-    print!("{}", UNWIND_NOTICE);
-    for e in &source.program.expectations {
-        if e.slow && invocation.quick {
-            continue;
-        }
-        let run = Run { mode: "unwind", variants: e.variants.clone(), model: e.model.clone(), spec: None, expected: e.verdict.clone() };
-        println!("{:<8} {:<34} {:<6} expected {:<24} judged by scripts/fork-model.sh", "deferred", run.describe(), run.mode, run.expected.to_string());
-    }
-    println!("{}: unwind crate: its expectations are judged by the fork's explorer", source.display);
-    ExitCode::SUCCESS
-}
 
 fn verdict_of(output: &str) -> Option<Verdict> {
     for line in output.lines() {

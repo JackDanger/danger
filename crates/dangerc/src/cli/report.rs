@@ -1,0 +1,270 @@
+//! A single interpretation of checker output for humans and JSON consumers.
+use super::quoted;
+use crate::backend::ExploreOutput;
+use crate::{verdict_of, Invocation, Verdict};
+use std::io::IsTerminal;
+use std::process::ExitCode;
+use std::time::Duration;
+
+pub(crate) struct Case {
+    pub mode: &'static str,
+    pub variants: Vec<String>,
+    pub model: Option<String>,
+    pub spec: Option<String>,
+    pub expected: Verdict,
+}
+
+fn string(value: Option<&str>) -> String {
+    value.map(quoted).unwrap_or_else(|| "null".to_owned())
+}
+
+fn list(values: &[String]) -> String {
+    values
+        .iter()
+        .map(|v| quoted(v))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+impl Case {
+    fn describe(&self) -> String {
+        let mut parts: Vec<String> = self.variants.iter().map(|v| format!("+{v}")).collect();
+        if let Some(m) = &self.model {
+            parts.push(format!("model {m}"));
+        }
+        if let Some(s) = &self.spec {
+            parts.push(format!("spec {s}"));
+        }
+        if parts.is_empty() {
+            "default".into()
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
+struct Outcome {
+    status: &'static str,
+    verdict: Option<Verdict>,
+    states: Option<usize>,
+}
+
+impl Outcome {
+    fn read(output: &ExploreOutput) -> Self {
+        // Never count a compiler panic, a truncated pipe, or an incomplete
+        // exploration as an expected failure. Require the final status too.
+        let summary = output
+            .stdout
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("RESULT: "))
+            .unwrap_or("");
+        let word = summary.split([',', ' ']).next().unwrap_or("");
+        let (status, verdict) = match (output.exit_code, word) {
+            (0, "PASS") => ("pass", Some(Verdict::Pass)),
+            (1, "FAIL") => (
+                "fail",
+                verdict_of(&output.stdout).filter(|v| *v != Verdict::Pass),
+            ),
+            (_, "INCOMPLETE") => ("incomplete", None),
+            (_, "REFUSED") => ("refused", None),
+            _ => ("error", None),
+        };
+        let states = summary
+            .split(", ")
+            .find_map(|field| field.strip_suffix(" states")?.parse().ok())
+            .or_else(|| {
+                output.stdout.lines().find_map(|line| {
+                    let numbers = line
+                        .strip_prefix("explored ")
+                        .or_else(|| line.strip_prefix("stopped after "))?;
+                    numbers.split_whitespace().next()?.parse().ok()
+                })
+            });
+        Self {
+            status,
+            verdict,
+            states,
+        }
+    }
+    fn json(&self, output: &ExploreOutput, trace: bool) -> String {
+        let state = self.states.map_or_else(|| "null".into(), |n| n.to_string());
+        let verdict = self.verdict.as_ref().map(ToString::to_string);
+        let mut json = format!(
+            "\"outcome\":{},\"verdict\":{},\"states\":{state},\"exit_code\":{}",
+            quoted(self.status),
+            string(verdict.as_deref()),
+            output.exit_code
+        );
+        if trace {
+            json.push_str(&format!(
+                ",\"stdout\":{},\"stderr\":{}",
+                quoted(&output.stdout),
+                quoted(&output.stderr)
+            ));
+        }
+        json
+    }
+}
+
+pub(crate) fn check(inv: &Invocation, explorer: &str, output: ExploreOutput) -> ExitCode {
+    if inv.json {
+        let result = Outcome::read(&output);
+        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"fine\":{},{} }}",
+            quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),inv.fine,result.json(&output,true));
+        if output.exit_code == 0 && result.status != "pass" {
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::from(output.exit_code as u8)
+}
+
+pub(crate) struct Report<'a> {
+    inv: &'a Invocation,
+    explorer: &'static str,
+    color: bool,
+    results: Vec<String>,
+    total: usize,
+    failed: usize,
+    pub skipped: usize,
+    pub deferred: usize,
+}
+
+impl<'a> Report<'a> {
+    pub fn start(inv: &'a Invocation, explorer: &'static str) -> Self {
+        let color = std::io::stdout().is_terminal()
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+        if !inv.json {
+            let engine = if explorer == "mir" {
+                "MIR explorer"
+            } else {
+                "local checker"
+            };
+            println!("Testing {}  ({engine})", inv.file.display());
+        }
+        Self {
+            inv,
+            explorer,
+            color,
+            results: Vec::new(),
+            total: 0,
+            failed: 0,
+            skipped: 0,
+            deferred: 0,
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        module: Option<&str>,
+        case: &Case,
+        output: ExploreOutput,
+        elapsed: Duration,
+    ) {
+        let outcome = Outcome::read(&output);
+        let ok = outcome.verdict.as_ref() == Some(&case.expected);
+        self.total += 1;
+        if !ok {
+            self.failed += 1;
+        }
+        if self.inv.json {
+            self.results.push(format!(
+                "{{\"module\":{},\"mode\":{},\"variants\":[{}],\"model\":{},\"spec\":{},\"expected\":{},\"matched\":{ok},\"elapsed_ms\":{},{} }}",
+                string(module),quoted(case.mode),list(&case.variants),string(case.model.as_deref()),string(case.spec.as_deref()),
+                quoted(&case.expected.to_string()),elapsed.as_millis(),outcome.json(&output,!ok)
+            ));
+            return;
+        }
+        let mark = match (ok, self.color) {
+            (true, true) => "\x1b[32mok\x1b[0m",
+            (true, false) => "ok",
+            (false, true) => "\x1b[31mFAIL\x1b[0m",
+            (false, false) => "FAIL",
+        };
+        let mut name = case.describe();
+        if let Some(module) = module {
+            name = format!("{module}  {name}");
+        }
+        let mode = if case.spec.is_some() { "" } else { case.mode };
+        let actual = outcome
+            .verdict
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| outcome.status.into());
+        let verdict = if ok {
+            actual
+        } else {
+            format!("expected {}, got {actual}", case.expected)
+        };
+        let states = outcome
+            .states
+            .map_or_else(String::new, |n| format!("  {n} states"));
+        let timing = if self.inv.verbose {
+            format!("  {:.2}s", elapsed.as_secs_f64())
+        } else {
+            String::new()
+        };
+        println!("  {mark}  {name:<12}  {mode:<6}  {verdict}{states}{timing}");
+        if !ok {
+            let combined = format!("{}\n{}", output.stdout.trim_end(), output.stderr.trim_end());
+            for line in combined
+                .lines()
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                println!("    | {line}");
+            }
+        }
+    }
+
+    pub fn finish(self) -> ExitCode {
+        let passed = self.total - self.failed;
+        if self.inv.json {
+            println!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"passed\":{passed},\"failed\":{},\"skipped\":{},\"deferred\":{},\"results\":[{}]}}",
+                quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.failed,self.skipped,self.deferred,self.results.join(","));
+        } else {
+            let mut summary = format!("{passed} matched, {} failed", self.failed);
+            if self.skipped > 0 {
+                summary.push_str(&format!(", {} skipped by --quick", self.skipped));
+            }
+            if self.deferred > 0 {
+                summary.push_str(&format!(", {} deferred", self.deferred));
+            }
+            println!("{summary}");
+            if self.deferred > 0 {
+                println!("Unwinding requires the MIR explorer. Run the same command with --explorer mir.");
+            }
+        }
+        if self.failed == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_or_failed_tool_never_counts_as_an_expected_violation() {
+        for (code, text) in [
+            (1, "thread 'main' panicked at compiler.rs"),
+            (1, "RESULT: PASS, 10 states"),
+            (0, "INVARIANT VIOLATED: `foo`\nRESULT: FAIL"),
+            (2, "ASSERTION FAILED\nRESULT: INCOMPLETE, 23 states"),
+            (1, "RESULT: PASS\nRESULT: INCOMPLETE, 1 states"),
+        ] {
+            let out = ExploreOutput {
+                exit_code: code,
+                stdout: text.into(),
+                stderr: "".into(),
+            };
+            assert_eq!(Outcome::read(&out).verdict, None);
+        }
+    }
+}

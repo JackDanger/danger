@@ -105,3 +105,20 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
 
 mod validate;
 pub(crate) use validate::options;
+
+pub(crate) mod report;
+
+fn quoted(text: &str) -> String {
+    use std::fmt::Write;
+    let mut value = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' => value.push_str("\\\""),
+            '\\' => value.push_str("\\\\"),
+            '\0'..='\x1f' => write!(value, "\\u{:04x}", ch as u32).unwrap(),
+            _ => value.push(ch),
+        }
+    }
+    value.push('"');
+    value
+}

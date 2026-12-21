@@ -354,3 +354,73 @@ fn ordinary_cargo_preserves_non_utf8_and_the_double_dash_boundary() {
         b"run\n--target-dir\na\xffb\n--\n--backend\nllvm\n--help\na\xffb\n"
     );
 }
+
+#[test]
+fn tests_reuse_binaries_and_keep_incomplete_separate_from_expected_failures() {
+    let p = Project::new("verdicts");
+    let counter = include_str!("../../../bench/agent/counter/counter.dg");
+    p.file("my counter.dg", counter);
+    let human = p.run(&["test", "my counter.dg", "--verbose"]);
+    let log = String::from_utf8_lossy(&human.stderr);
+    assert_eq!(log.matches("checker build").count(), 2, "{log}");
+    let text = stdout(human);
+    assert!(
+        text.contains("4 matched, 0 failed") && text.contains("violates nothing_lost"),
+        "{text}"
+    );
+    for line in text.lines().skip(1) {
+        assert!(line.len() < 90, "{line}");
+    }
+    let json = stdout(p.run(&["test", "--json", "my counter.dg"]));
+    assert_eq!(json.lines().count(), 1);
+    assert_eq!(json.matches("\"matched\":true").count(), 4, "{json}");
+    assert_eq!(json.matches("\"outcome\":\"fail\"").count(), 2);
+    assert!(json.contains("\"passed\":4,\"failed\":0"));
+    let failed = p.run(&["check", "my counter.dg", "--variant=racy", "--json"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let data = String::from_utf8(failed.stdout).unwrap();
+    assert_eq!(data.lines().count(), 1);
+    assert!(
+        data.contains("\"outcome\":\"fail\"")
+            && data.contains("Counterexample")
+            && data.contains("violates nothing_lost"),
+        "{data}"
+    );
+    let incomplete = p.run(&["check", "my counter.dg", "--max-states=1", "--json"]);
+    assert_eq!(incomplete.status.code(), Some(2));
+    let data = String::from_utf8(incomplete.stdout).unwrap();
+    assert!(
+        data.contains("\"outcome\":\"incomplete\"") && data.contains("\"verdict\":null"),
+        "{data}"
+    );
+    let bad = p.run(&["test", "my counter.dg", "--max-states=1", "--json"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8(bad.stdout)
+        .unwrap()
+        .contains("\"failed\":4"));
+    p.file("slow.dg", &counter.replace("expect ", "#[slow]\nexpect "));
+    let skipped = stdout(p.run(&["test", "slow.dg", "--quick", "--json"]));
+    assert!(
+        skipped.contains("\"passed\":0,\"failed\":0,\"skipped\":2"),
+        "{skipped}"
+    );
+}
+
+#[test]
+fn deferred_checks_are_labeled_and_explain_how_to_run_them() {
+    let p = Project::new("deferred");
+    p.file(
+        "unwinds.dg",
+        include_str!("../../../examples/unwind_linear.dg"),
+    );
+    let out = stdout(p.run(&["test", "unwinds.dg"]));
+    assert!(
+        out.contains("deferred") && out.contains("--explorer mir"),
+        "{out}"
+    );
+    let json = stdout(p.run(&["test", "--json", "unwinds.dg"]));
+    assert!(
+        json.contains("\"passed\":0") && !json.contains("\"deferred\":0"),
+        "{json}"
+    );
+}

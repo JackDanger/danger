@@ -73,6 +73,7 @@ fn danger_options(args: &mut Vec<OsString>, project: Option<PathBuf>) -> Result<
             "-r" => "--release",
             "-F" => "--features",
             "-p" => "--package",
+            "-v" => "--verbose",
             "-o" => "--output",
             other => other,
         };
@@ -120,6 +121,8 @@ fn danger_options(args: &mut Vec<OsString>, project: Option<PathBuf>) -> Result<
             | "--trust-deps"
             | "--no-default-features"
             | "--quick"
+            | "--verbose"
+            | "--json"
             | "--fine"
                 if inline.is_none() =>
             {
@@ -199,7 +202,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
             }
             "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
             | "--model" | "-o" | "--output" | "--module" | "--explorer" | "--spec" | "--fine"
-            | "--quick" | "--max-states" | "--no-liveness" | "--edition" => {
+            | "--quick" | "--max-states" | "--no-liveness" | "--edition" | "--json" => {
                 danger = true;
                 // Our parser will handle all remaining options and their values.
                 break;

@@ -114,6 +114,9 @@ Model options
   --explorer NAME   prototype (local .dg) or mir (Rattle toolchain)
   --fine            Explore smaller steps
   --max-states N    Limit exploration. An incomplete search is not a pass.
+  --no-liveness     Skip liveness checks for a model
+  --json            Emit one JSON result with verdict and checker output
+  -v, --verbose     Show compiler timings
 
 Examples
   danger check --workspace --all-targets
@@ -140,6 +143,8 @@ Model options
   --module PATH     Select a model in a Cargo project
   --fine            Use smaller steps in MIR. Local tests run both modes.
   --max-states N    Limit each search
+  --json            Emit one JSON object with all results and counts
+  -v, --verbose     Show compiler and test timings
 
   danger test --workspace
   danger test my_test -- --nocapture

@@ -65,11 +65,12 @@ pub struct CheckRequest {
     pub stream: bool,
 }
 
-/// The result of model-checking one Danger module inside a Cargo package.
-pub struct CheckOutput {
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
+pub(crate) fn module_name(name: &str) -> String {
+    let name = name.trim().trim_start_matches("crate::").trim_start_matches("src/").trim_end_matches(".dg");
+    match name {
+        "<root>" | "crate" => String::new(),
+        _ => name.replace('/', "::"),
+    }
 }
 
 /// Every `.dg` module under `package_dir/src`, as `(module_path, file_path)` pairs.
@@ -733,7 +734,7 @@ fn shell_quote(word: &str) -> String {
 }
 
 /// Model-checks one `.dg` module inside a Cargo package on the build host.
-pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
+pub fn check(request: &CheckRequest) -> Result<backend::ExploreOutput, String> {
     let started = Instant::now();
     let package_dir = request.manifest.parent().map(Path::to_path_buf).unwrap_or_default();
     let modules = model_modules(&package_dir)?;
@@ -750,7 +751,7 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
     let root_name = request.manifest.display();
     let chosen_module = match &request.module {
         Some(wanted) => {
-            let normalized = wanted.trim().trim_start_matches("crate::").trim_end_matches(".dg").replace('/', "::");
+            let normalized = module_name(wanted);
             if modules.iter().any(|(name, _)| name == &normalized) {
                 normalized
             } else {
@@ -890,11 +891,7 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
         base64(&bytes)
     );
     let output = host.run(script, if request.stream { backend::Capture::Stream } else { backend::Capture::Both })?;
-    Ok(CheckOutput {
-        exit_code: output.status.code().unwrap_or(1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    Ok(output.into())
 }
 
 #[cfg(test)]

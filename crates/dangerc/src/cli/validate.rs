@@ -8,6 +8,12 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     let checking = matches!(cmd, "check" | "test");
     let local_rust =
         rust && inv.explorer.is_none() && inv.backend.unwrap_or(Backend::Rustc) == Backend::Rustc;
+    if inv.json && (!checking || local_rust) {
+        return Err("--json is for model checks and tests. For Rust builds use --message-format=json with Cargo. To explore Rust use `danger check --explorer mir --json`.".into());
+    }
+    if inv.json && inv.verbose {
+        return Err("choose either --json or --verbose".into());
+    }
     if inv.explorer.is_some() && !checking {
         return Err("--explorer applies only to `danger check` and `danger test`".into());
     }
