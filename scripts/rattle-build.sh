@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
+usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Builds a single-file Danger native program with the Rattle fork, on the build host. With --release,
 the program and its standard library are built without debug assertions, so integer overflow wraps
 as in Rust's release builds; otherwise it panics. --target-cpu sets the processor that LLVM builds
 may assume. --no-alias-attributes leaves noalias and readonly off an LLVM build's parameters, to
-measure what they are worth.
+measure what they are worth. --panic-unwind, for the LLVM back end only, builds the program with
+#![panic(unwind)] added, and it and its library with --panic unwind, as Danger's docs/unwinding.md
+section 7 measures an unwind crate against rustc -O.
   RATTLE          the compiler (default ~/dg/rattle/rattle/build/rattle)
   RATTLE_SOURCES  the fork's rattle/ directory (default ~/dg/rattle/rattle, a worktree of the fork)
   RATTLE_LIBRARY  the standard library that Bazel built, if any (default \$RATTLE_SOURCES/bazel-bin/library)
@@ -15,7 +17,7 @@ measure what they are worth.
   MIR_CACHE       where the library is kept between builds, its MIR and, for --release, the whole
                   library built without debug assertions (default ~/dg/mir)"
 
-backend= target=x86_64 release= target_cpu= features=() emit_options=() positional=()
+backend= target=x86_64 release= target_cpu= unwinds= features=() emit_options=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
@@ -24,12 +26,14 @@ while [ $# -gt 0 ]; do
     --release) release=1; shift ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
     --no-alias-attributes) emit_options+=("$1"); shift ;;
+    --panic-unwind) unwinds=1; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) positional+=("$1"); shift ;;
   esac
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
 source_file=${positional[0]} output=${positional[1]}
+[ -z "$unwinds" ] || [ "$backend" = llvm ] || { echo "--panic-unwind is for the LLVM back end only" >&2; exit 2; }
 name=$(basename "$source_file"); name=${name%.*}
 build_mode=debug
 [ -n "$release" ] && build_mode=release
@@ -45,8 +49,17 @@ toolchain_inputs=("$rattle")
 [ ! -e "$bazel_library/std/std.rti" ] || toolchain_inputs+=("$bazel_library/std/std.rti")
 toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
 library=${MIR_CACHE:-$HOME/dg/mir}/$toolchain/$build_mode
+panic_options=()
+if [ -n "$unwinds" ]; then
+  library=$library-unwind
+  panic_options=(--panic unwind)
+  emit_options+=(--unwind)
+  unwind_source=$output.unwind.${source_file##*.}
+  { echo '#![panic(unwind)]'; cat "$source_file"; } > "$unwind_source"
+  source_file=$unwind_source
+fi
 "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
-  --output "$library"
+  "${panic_options[@]}" --output "$library"
 
 options=(--edition "$name/2021")
 for feature in "${features[@]}"; do options+=(--feature "$name/$feature"); done
@@ -68,7 +81,7 @@ case $backend in
       interfaces+=(--interface "$library/$crate/$crate.rti" --codegen-interface "$library/$crate/$crate.rtc")
       library_mir+=("$library/$crate/$crate.rtm")
     done
-    "$rattle" mir --crate-name "$name" --output "$output.rtm" --library-crates "$crate_list" "${options[@]}" \
+    "$rattle" mir "${panic_options[@]}" --crate-name "$name" --output "$output.rtm" --library-crates "$crate_list" "${options[@]}" \
       "${interfaces[@]}" "$source_file"
     MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$name" --target "$target" "${emit_options[@]}" \
       --output "$output" "${library_mir[@]}" "$output.rtm"

@@ -13,8 +13,10 @@ it fails and reports nothing, since only quiet numbers are kept. It prints each 
 minimum and maximum time and the spread, (max - min) / median. --report-only prints the report
 of the last run again, from target/bench-quiet, without running anything.
 
-With BENCH.rs files, each benchmark is built six ways: Rattle O3 release, LLVM release, LLVM
-release without noalias, LLVM with checks on, rustc -O and rustc -O with checks on. Builds take
+With BENCH.rs files, each benchmark is built seven ways: Rattle O3 release, LLVM release, LLVM
+release without noalias, LLVM release with #![panic(unwind)] and --panic unwind, LLVM with checks
+on, rustc -O and rustc -O with checks on. The unwind build is docs/unwinding.md's speed gate: it
+must run within the spread of rustc -O, whose default also unwinds. Builds take
 an ordinary lane, and the runs one thread per physical performance core. The time is the one
 the program reports, and every build has to print the same output, apart from its timing lines.
 The benchmarks default to bench/*.rs, built with scripts/rattle-build.sh and its defaults.
@@ -120,7 +122,7 @@ dir=$remote_dir
 builtin cd "\$dir"
 mkdir -p bin out
 names="${names[*]}"
-builds="rattle-o3-release llvm-release llvm-release-noalias llvm-checked rustc rustc-checked"
+builds="rattle-o3-release llvm-release llvm-release-noalias llvm-unwind-release llvm-checked rustc rustc-checked"
 quiet_deadline=$quiet_deadline
 build_all() {
   set -e
@@ -131,6 +133,8 @@ build_all() {
     bash src/rattle-build.sh --backend llvm --target-cpu x86-64-v3 \$source bin/\$name.llvm-checked
     bash src/rattle-build.sh --backend llvm --release --no-alias-attributes --target-cpu x86-64-v3 \$source \
       bin/\$name.llvm-release-noalias
+    bash src/rattle-build.sh --backend llvm --release --panic-unwind --target-cpu x86-64-v3 \$source \
+      bin/\$name.llvm-unwind-release
     rustc -O -C target-cpu=x86-64-v3 --edition 2021 -o bin/\$name.rustc \$source
     rustc -O -C overflow-checks=on -C target-cpu=x86-64-v3 --edition 2021 -o bin/\$name.rustc-checked \$source
   done
@@ -263,7 +267,7 @@ cat "$work/out/quiet.log"
 printf '%-18s %-22s %10s %10s %10s %8s\n' benchmark build median min max spread
 for name in "${names[@]}"; do
   reference=
-  for build in rattle-o3-release llvm-release llvm-release-noalias llvm-checked rustc rustc-checked; do
+  for build in rattle-o3-release llvm-release llvm-release-noalias llvm-unwind-release llvm-checked rustc rustc-checked; do
     times=()
     for round in $(seq 1 "$rounds"); do
       base=$work/out/$name.$build.$round
