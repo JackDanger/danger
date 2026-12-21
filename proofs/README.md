@@ -80,3 +80,10 @@ allowed exactly when this candidate is consistent.
 window of at most two elements have the same effects and remaining elements
 as ordinary iteration. The [LLVM design](../docs/llvm-backend.md#fixed-size-array-loops)
 explains where the compiler requests unrolling.
+
+## Integer truncation
+
+[NarrowOffset.antt](src/NarrowOffset.antt) proves that truncating a wrapping
+sum is equivalent to adding the low bits at the narrower width. The
+[LLVM design](../docs/llvm-backend.md#narrow-integer-offsets) describes how
+the emitter keeps the original wide value available for indexing.

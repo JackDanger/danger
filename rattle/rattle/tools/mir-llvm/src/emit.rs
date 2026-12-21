@@ -1655,15 +1655,62 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
     fn body(&mut self, body: &[Statement]) -> Result<()> {
         let mut index = 0;
         while index < body.len() {
-            match self.unwinding_statement(&body[index..])? {
-                Some(written) => index += written,
-                None => {
-                    self.statement(&body[index])?;
-                    index += 1;
-                }
+            let rest = &body[index..];
+            if let Some(written) = self.unwinding_statement(rest)? {
+                index += written;
+            } else if let Some(written) = self.narrow_offset(rest)? {
+                index += written;
+            } else {
+                self.statement(&rest[0])?;
+                index += 1;
             }
         }
         Ok(())
+    }
+
+    /// Keep a truncated offset separate from the wide add used to address
+    /// an element. Otherwise LLVM can share the induction variable and
+    /// repeatedly pack pointer-width lanes into short elements.
+    fn narrow_offset(&mut self, rest: &[Statement]) -> Result<Option<usize>> {
+        let [Statement::Assign(sum, Rvalue::Binary(BinaryOp::Add(Mode::Wrapping), wide, a, b)), tail @ ..] = rest
+            else { return Ok(None) };
+        let (input, constant, offset) = match (a, b) {
+            (input @ Operand::Copy(_), Operand::Constant(ty, n))
+            | (Operand::Constant(ty, n), input @ Operand::Copy(_)) => (input, ty, n),
+            _ => return Ok(None),
+        };
+        // Rust lowering can introduce a temporary between the add and cast.
+        let (source, tail, count) = match tail {
+            [Statement::Assign(tmp, Rvalue::Operand(Operand::Copy(local))), tail @ ..] if local == sum =>
+                (tmp, tail, 3),
+            _ => (sum, tail, 2),
+        };
+        let [Statement::Assign(dst, Rvalue::TruncatingCast(from, to, Operand::Copy(value))), ..] = tail
+            else { return Ok(None) };
+        if source != value || wide != from || constant != wide
+            || !is_integer(*wide) || !is_integer(*to) || bits_of(*wide) <= bits_of(*to)
+            || self.lane.is_some()
+        {
+            return Ok(None);
+        }
+        let input_ty = self.operand_type(input)?;
+        if [input_ty, self.locals[*sum as usize].ty, self.locals[*source as usize].ty]
+            .iter().any(|&ty| self.concrete_scalar(ty) != Some(*wide))
+        {
+            return Ok(None);
+        }
+        // Read before a possible reassignment of the input, and preserve
+        // every wide result. Only the cast changes. NarrowOffset.antt
+        // proves the low bits agree even when the wider addition wraps.
+        let (_, x) = self.scalar_operand(input)?;
+        for statement in &rest[..count - 1] {
+            self.statement(statement)?;
+        }
+        let low = self.convert_integer(*wide, &x, bits_of(*to), false);
+        let result = self.fresh();
+        self.line(&format!("{result} = add {} {low}, {}", value_type(*to), constant_text(*to, *offset)));
+        self.write_local(*dst, Value::Scalar(*to, result))?;
+        Ok(Some(count))
     }
 
     fn statement(&mut self, statement: &Statement) -> Result<()> {
@@ -3820,6 +3867,48 @@ mod tests {
         assert!(!is_bare_step(&step(vec![Operand::Copy(1), Operand::Copy(0)], 2)));
         assert!(!is_bare_step(&step(vec![Operand::Copy(0), Operand::Copy(1)], 0)));
         assert!(!is_bare_step(&step(vec![Operand::Copy(0), Operand::Constant(Ty::Usize, 8)], 2)));
+    }
+
+    #[test]
+    fn only_narrow_an_immediately_truncated_wrapping_offset() {
+        fn ir(mode: Mode, copy: bool, overwrite: bool) -> String {
+            let wide = Ty::Usize;
+            let short = Ty::Int(IntTy::U16);
+            let mut body = vec![
+                Statement::Assign(0, Rvalue::Operand(Operand::Constant(wide, 3))),
+                Statement::Assign(1, Rvalue::Binary(BinaryOp::Add(mode), wide, Operand::Copy(0), Operand::Constant(wide, 7))),
+            ];
+            if copy {
+                body.push(Statement::Assign(2, Rvalue::Operand(Operand::Copy(1))));
+            }
+            let src = if copy { 2 } else { 1 };
+            if overwrite {
+                body.push(Statement::Assign(src, Rvalue::Operand(Operand::Constant(wide, 19))));
+            }
+            body.push(Statement::Assign(3, Rvalue::TruncatingCast(wide, short, Operand::Copy(src))));
+            body.push(Statement::Return(Operand::Constant(Ty::Unit, 0)));
+            let main = Function {
+                generics: Generics::default(),
+                parameters: vec![],
+                result: Ty::Unit,
+                variables: vec![wide, wide, wide, short],
+                entry: Entry::Start,
+                body,
+            };
+            let mut program = Program::load(&[]).unwrap();
+            program.functions.insert(1, ("main".into(), main));
+            let mut module = Module::new(&program, Target::X86_64);
+            let text = module.emit_program(1).unwrap();
+            assert!(module.failures.is_empty(), "{:?}", module.failures);
+            text
+        }
+        for copy in [false, true] {
+            let text = ir(Mode::Wrapping, copy, false);
+            assert!(text.contains(" = add i16 ") && text.contains(" = add i64 "));
+            assert!(!ir(Mode::Wrapping, copy, true).contains(" = add i16 "));
+            assert!(!ir(Mode::Strict, copy, false).contains(" = add i16 "));
+            assert!(!ir(Mode::Saturating, copy, false).contains(" = add i16 "));
+        }
     }
 
     #[test]

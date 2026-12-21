@@ -122,6 +122,24 @@ larger array. Its output matched rustc, the interpreter, both Rattle builds
 and LLVM on x86-64 and AArch64. The proof concerns the iterator model.
 Generated code and timings are checked separately.
 
+## Narrow integer offsets
+
+In a loop such as `a[base + i] = (base + i) as u16`, LLVM 19 can use the
+same 64-bit lane for the address and the value being stored. This requires
+packing wide values down to 16-bit elements on each iteration. The emitter
+gives LLVM a separate narrow addition for the value. It retains the full
+addition, all bounds checks and the original array address.
+
+The rule matches a wrapping integer addition by a constant followed
+immediately by a truncating cast, allowing one intervening copy of the
+sum. Checked and saturating operations keep their normal lowering.
+[NarrowOffset.antt](../proofs/src/NarrowOffset.antt) proves the low bits
+agree for all source and destination widths, including a carry out of
+the source word. Signed integers have the same low-bit operation. The
+[differential test](../rattle/rattle/tools/mir-llvm/tests/programs/narrow_offset.rs)
+covers a partially filled array, both operand orders, signed values and
+release overflow.
+
 ## Calls and ABI
 
 Inside the program, the LLVM back end uses its own calling convention. Rattle's native ABI uses
