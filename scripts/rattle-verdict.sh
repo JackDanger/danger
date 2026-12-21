@@ -84,7 +84,26 @@ if [ -z "${RATTLE_VERDICT_SCOPED:-}" ]; then
   exec env RATTLE_VERDICT_SCOPED=1 "${DANGER_LIMIT:-timeout}" 10m bash "$0" "${arguments[@]}"
 fi
 
-source_file=$(realpath "${positional[0]}") output=$(realpath "${positional[1]}")
+abs_path() {
+  local p=$1
+  if [ -e "$p" ]; then
+    realpath "$p"
+  else
+    local parent
+    parent=$(dirname -- "$p")
+    mkdir -p "$parent"
+    printf '%s/%s\n' "$(cd "$parent" && pwd -P)" "$(basename -- "$p")"
+  fi
+}
+hash256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+source_file=$(realpath "${positional[0]}") output=$(abs_path "${positional[1]}")
 name=${crate_name:-$(basename "$source_file")}
 name=${name%.*}
 default_kit=current
@@ -193,7 +212,7 @@ if [ -z "$llvm" ]; then
   exit 0
 fi
 
-sha256=$(sha256sum "$work/verdict" | cut -d' ' -f1)
+sha256=$(hash256 "$work/verdict")
 records=${RATTLE_VERDICTS:-$fork_root/verdicts}
 crate_list=$(IFS=,; echo "${crates[*]}")
 in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" --output "$work/$name.rtm" \
@@ -242,13 +261,13 @@ if [ ! -d "$record" ]; then
   cp -- "$work/verdict" "$staging/program.mir"
   [ ! -e "$work/verdict.axioms" ] || cp -- "$work/verdict.axioms" "$staging/axioms"
   {
-    echo "program $(sha256sum "$source_file" | cut -d' ' -f1) $name ${options[*]}"
+    echo "program $(hash256 "$source_file") $name ${options[*]}"
     echo "kit $(basename "$kit")"
     echo "verified-mir $sha256"
     if [ -e "$work/verdict.axioms" ]; then echo "axioms listed in axioms"; else echo "axioms none"; fi
     for file in "$mir_llvm/target/release/mir-llvm" "$mir_llvm/compile.sh" "$mir_llvm/runtime/runtime.c" "$mir_llvm"/runtime/compiler-rt/*.c \
       "$(command -v "$clang")" "$(command -v ld.lld || command -v ld.lld-19)"; do
-      echo "tool $(sha256sum "$(realpath "$file")" | cut -d' ' -f1) $file"
+      echo "tool $(hash256 "$(realpath "$file")") $file"
     done
     echo "target $target"
     if [ "$target" = aarch64 ]; then default_cpu=armv8-a; else default_cpu=x86-64-v3; fi
@@ -256,7 +275,22 @@ if [ ! -d "$record" ]; then
   } > "$staging/provenance"
   chmod -R a-w "$staging"
   chmod u+w "$staging"
-  mv -T -- "$staging" "$record" 2> /dev/null || { find "$staging" -type f -delete; rmdir "$staging"; }
+  if mv -T -- "$staging" "$record" 2> /dev/null; then
+    :
+  else
+    lock="$record.lock"
+    while ! mkdir "$lock" 2>/dev/null; do
+      [[ -d $record ]] && break
+      sleep 0.05
+    done
+    if [[ ! -d $record ]]; then
+      mv -- "$staging" "$record" 2>/dev/null || { find "$staging" -type f -delete; rmdir "$staging"; }
+    else
+      find "$staging" -type f -delete; rmdir "$staging"
+    fi
+    rmdir "$lock" 2>/dev/null || true
+  fi
 fi
 mv -- "$work/$name" "$output"
-echo "rattle-verdict: $name proved in $proved s with kit $(basename "$kit"), and its verified MIR (sha256 ${sha256:0:16}) compiled by mir-llvm $(sha256sum "$mir_llvm/target/release/mir-llvm" | cut -c1-16) in $((SECONDS - started - proved)) s; record in $record" >&2
+mir_llvm_hash=$(hash256 "$mir_llvm/target/release/mir-llvm")
+echo "rattle-verdict: $name proved in $proved s with kit $(basename "$kit"), and its verified MIR (sha256 ${sha256:0:16}) compiled by mir-llvm ${mir_llvm_hash:0:16} in $((SECONDS - started - proved)) s; record in $record" >&2
