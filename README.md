@@ -17,7 +17,7 @@ danger build --backend rattle
 ```
 
 ## Getting started
-I put it in my homebrew cask but this is easier:
+`brew install jackdanger/tap/danger` or:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh | bash
