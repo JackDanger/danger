@@ -66,6 +66,14 @@ user instructions per run on AMD. The median dropped from 448.99 to
 In a second batch rustc finished 9 ms ahead of Danger LLVM. At level 6
 the change had little effect on the instruction count.
 
+With x86-64 paths enabled, [narrowing the stored value](llvm-backend.md#narrow-integer-offsets)
+cut the time spent initializing marker entries. The [reference stream](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#the-current-x86-64-comparison)
+decoded in 189.23 ms, down from 399.28 ms. In the same batch rustc took
+269.98 ms, rustc targeting x86-64-v3 took 218.62 ms, and Rattle took
+216.70 ms. An alternative encoding of the same input hardly touched
+the affected loop, and the improvement disappeared. The five additional
+streams include a Parquet file where rustc finished 73 ms ahead of LLVM.
+
 The [Linux build instructions](https://github.com/JackDanger/gzippy/blob/danger/danger/README.md#building-with-rattle-on-linux)
 now work with the x86-64 code enabled. Use `--archless` when reproducing
 the portable tests. The Linux builds use the in-tree fork of Rattle,
