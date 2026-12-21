@@ -68,6 +68,129 @@ and 12 programs that use none of them build byte for byte the same.
 The rest of the small tier is in the order below: `core::arch`, `#[target_feature]`, `asm!`,
 `include!`, and `repr(C)` on an enum.
 
+## Cargo, build scripts and procedural macros
+
+`danger build` and `danger run` take a `Cargo.toml`, or a folder that has one, and build the
+package with every crate it depends on. This is steps 9 and 12 of the plan below, as designed and
+written on `wip/cargo` (danger) and `wip/cargo` (the fork, `979fd8498`). It has not been built yet.
+
+### What runs where
+
+| Part | Done by | Where |
+|---|---|---|
+| Resolution and features | `cargo metadata --filter-platform x86_64-unknown-linux-gnu`, over the vendored sources | Here |
+| Sources | `cargo vendor --versioned-dirs`, which checks each crate against `Cargo.lock`'s sha256s; with no lock, Cargo resolves one first | Here, in `target/danger-cargo/vendor` |
+| Build scripts | `cargo check`, which compiles and runs every build script with Cargo's environment (`OUT_DIR`, `DEP_*`, the profile) and reports what each printed | Here |
+| Procedural macros | rustc compiles each macro crate into an expander, which the rewriter calls | Here |
+| Every crate of the program | The fork: `rattle build` for `rattle` and `rattle-o3`, or `interface` and `mir` per crate and mir-llvm for `llvm` | The build host, through `scripts/cargo-build.sh` |
+
+Cargo does the resolving, vendoring and build-script running. Danger doesn't reimplement any of
+them; it reads their JSON. `--backend rustc` is plain `cargo build`, the baseline to compare with.
+
+### What Cargo's choices become
+
+Each crate of the program gets a name of its own in the fork's build: its crate name, or, when two
+versions of it are in the graph, the name and the version. The fork options carry the rest:
+
+| Cargo | The fork |
+|---|---|
+| An enabled feature | `--feature CRATE/NAME` |
+| A build script's `cargo:rustc-cfg=name` or `name="value"` | `--cfg CRATE/NAME` or `--cfg CRATE/NAME="VALUE"`, new in the fork; a `feature` cfg becomes `--feature`. A cfg that names something the target fixes, such as `target_os`, is refused. |
+| A dependency renamed by `package =`, or a second version of a crate | `--extern CRATE/ALIAS=NAME`, new in the fork: the source's name for the dependency |
+| `cargo:rustc-env`, `OUT_DIR`, `CARGO_PKG_*`, `CARGO_MANIFEST_DIR` | `--env CRATE/NAME=VALUE`. `OUT_DIR` points at a copy of the build script's output inside the crate. |
+| The edition; `--release` | `--edition`; `--no-debug-assertions` on every crate |
+| `cargo:rustc-link-lib` | Refused: Danger's back ends link no native code |
+
+The fork's `cargo_options_test` covers `--cfg` and `--extern`.
+
+### Procedural macros
+
+A procedural macro crate is compiled by the host's rustc as an ordinary library, its
+`#[proc_macro_derive]`, `#[proc_macro_attribute]` and `#[proc_macro]` attributes taken off, and
+linked into an expander program. Its `proc_macro` is a shim that re-exports proc-macro2's pure-Rust
+implementation; syn and quote are compiled against the same shim, and proc-macro2 without its
+`proc-macro` feature. So a macro's entry point takes the same `TokenStream` that syn parses, and
+its `.into()` is the identity. The expander reads requests on its standard input and answers each
+with the macro's output as text (`crates/dangerc/src/cargo/host.rs`).
+
+This route needs nothing unstable from rustc. A rustc proc-macro dylib speaks
+`proc_macro::bridge`, whose ABI changes with every rustc. Driving the dylibs would mean
+rust-analyzer's `proc-macro-srv` protocol, which is tied to each version too. A `cargo expand` step
+was also rejected: `-Zunpretty=expanded` needs nightly and expands every macro, `format_args!`
+included, into rustc's internal library API, which the fork's `std` doesn't have.
+
+The rewriter (`crates/dangerc/src/cargo/rewrite.rs`) runs before the fork's parser sees a file. It
+finds a `#[derive]` entry, an attribute on an item and a `name!(..)` call, and treats a name as a
+procedural macro only when it resolves to one. It resolves names through a path, a `use`, a glob
+or the root's `#[macro_use] extern crate`, to a macro that a procedural macro crate exports and that
+the crate reaches by its dependencies. Everything else is left for the fork.
+
+A derive sees its item configured as rustc gives it, with `cfg` and `cfg_attr` evaluated by the
+fork's rules for that crate (`cargo/cfg.rs` mirrors `conditions.rt`). Its output follows the item,
+and its helper attributes are taken off the item. An attribute macro's output, and a call's,
+replace them. A call in an expression is bracketed. Each output is scanned again, up to 64 levels.
+An item whose `cfg` fails is not expanded. A macro that panics or fails becomes a `compile_error!`
+where it was, so the fork reports it only if it compiles that code. The rewriter also splices in
+`include!` of a literal path or of `concat!(env!("OUT_DIR"), ..)`. It points `include_str!` and
+`include_bytes!` of an `OUT_DIR` file at the copy, because the fork reads only files inside the
+crate.
+
+### What it doesn't do yet
+
+Most of these fail loudly: the fork refuses an unknown derive or attribute, or reports the
+`compile_error!`. The exceptions are marked **silent**.
+
+- **A procedural macro that `macro_rules!` writes, or that a `macro_rules!` call's arguments
+  hold**, as `bitflags! { #[derive(Serialize)] .. }` does, is not expanded. The fix is for the fork
+  to call the expander itself, through the same pipe protocol, when its own expansion meets one.
+- **Hygiene (silent).** Token streams cross as text, so `Span::mixed_site()` and `def_site()` are
+  lost. A macro that relies on hygiene to keep its own local apart from the caller's can bind a
+  different variable than under rustc. Most macros use `call_site` and absolute paths, but this
+  breaks "no silent change of meaning". The fix is a shim of our own over proc-macro2 that records
+  which identifiers a macro made with `mixed_site`, so the expander can refuse an output whose names
+  collide.
+- **Spans.** A macro that reads locations (`Span::start`, `source_text`) gets none.
+- **Name resolution is per file, not per module.** A `use` in one module counts for the whole
+  file. A name that two reachable macro crates export at the same distance is an error that asks
+  for a path.
+- **Features are Cargo's union.** `cargo metadata` reports the features the whole graph enables.
+  Cargo's resolver 2 can build a crate for the program with fewer features than for the host.
+- **Build-script probes ask the host's rustc.** Their cfgs describe rustc, so the code they pick
+  is the code rustc builds. Where the fork lacks what that code uses, the fork refuses it. That is
+  loud, and it is the reason the plan's probe shim is not built.
+- **A package rustc rejects stops at `cargo check`.**
+- **Native code** from a build script is refused.
+- **No verdict.** A Cargo build is unproved, as "What a verdict covers" below explains.
+
+### What the build trusts
+
+In the terms of [power.md](power.md):
+- **The build machine.** Build scripts and procedural macros run here with the user's privileges,
+  unsandboxed, as they do under `cargo build`. A malicious one can do anything the user can. Danger
+  adds no sandbox, and claims none.
+- **The program's meaning.** A macro's output is source text that the fork parses, resolves,
+  type-checks and borrow-checks like any other. A build script's cfgs, environment and files are
+  inputs like the source. Neither can weaken a check the fork makes of the code it is given.
+- **Fidelity to rustc.** Danger trusts the rewriter and the expander to hand the fork what rustc
+  would have compiled: which calls are procedural macros, how a derive's input is configured, and
+  where output is spliced. A bug there changes meaning against rustc, never what the fork checks.
+  The hygiene gap above is the known case.
+
+### Expected corpus effect (an estimate)
+
+The baseline is 32 of 200 (16.0%). `scripts/corpus.sh` compiles crate by crate without Cargo, so
+it can't see this work. Measuring it needs a `--cargo` mode that builds each top-200 crate with
+`danger build --lib` as the only dependency of an empty package. That mode is not written yet.
+
+The table below lists procedural macros as a blocker of 49 crates, 19 of which have no other known
+blocker, and build scripts as a blocker of 5 crates, 1 of them alone. Renames and second versions
+block only crates that are also behind other causes, such as the rustls stack. The upper bound is
+therefore 32 + 19 + 1 = 52 of 200 (26%). With the plan's assumption that a step yields half its
+upper bound, the expected figure is 42 of 200: **about 21%, between 19% and 26%**. Leaving out the
+15 procedural macro crates, which run on the host and never compile with the fork, it is 42 of 185
+(23%). This is an estimate. It holds only once the integration build passes, and the `--cargo`
+corpus run is the measurement.
+
 ## Order and estimate
 
 The steps that both the corpus and gzippy need come first. Then come gzippy's own steps, the
@@ -95,10 +218,10 @@ Columns:
 | 6 | `union`. A new definition kind with every field at offset 0, which the layout code already does for enum payloads. Reading a field is `unsafe`, as in Rust, and a field with a destructor must be `ManuallyDrop`. A read is a reinterpretation of bytes, so it is proved by hand. Unblocks `memchr`, and through it the regex stack. | `memchr` | 26 / 10 | 4 | 67 | 42.0% | 29% |
 | 7 | C variadic declarations. `fn open(path: *const c_char, flags: c_int, ...)` lowers to a `varargs` call on LLVM. On Rattle's back ends, a call passes integer and pointer arguments by the System V convention, with `%al` set to 0, the count of vector registers it uses. A float argument is refused there. | `libc` | 18 / 6 | 3 | 70 | 45.5% | 31% |
 | 8 | The cheap corpus causes: `serde_core`'s modules inside a macro, `Drop` bounds, `include!`, `log`'s `Location`, the syntax gaps (bare 2015 trait objects, an impl for a `dyn`), `u128` const generics, `repr(C)` and `repr(u8)` on enums, and `repr(packed)`. Also a `final` std method that a crate overrides, which is refused with a message naming the method, never silently rerouted. | `same-file` | 54 / 21 together | 22 | 92 | 60.0% | 38% |
-| 9 | Procedural macros and `danger vendor`. Each macro runs in a sandbox with rustc's toolchain, on every build that changes its input, cached by an input hash. `danger vendor` resolves a `Cargo.toml` as `scripts/corpus/lock.py` does, and pins sources by sha256. | `thiserror` | 49 / 19 | 20 | 112 | 73.5% | 45% |
+| 9 | Procedural macros and vendoring, written as "Cargo, build scripts and procedural macros" above, and not yet built. `cargo vendor` pins sources by `Cargo.lock`'s sha256s. Each macro runs on the host in an expander that rustc compiles, unsandboxed as under Cargo; expanders and their libraries are cached by an input hash. | `thiserror` | 49 / 19 | 20 | 112 | 73.5% | 45% |
 | 10 | Trait resolution gaps, fixed one typeck message at a time | | 38 / 10 | 10 | 122 | 91.5% | 54% |
 | 11 | Constants that depend on generic parameters, as functions of the parameter at monomorphization, as `constants_as_methods` already does | | 16 / 8 | 5 | 127 | 97.5% | 57% |
-| 12 | Build scripts, run in step 9's sandbox. `RUSTC` points at a probe shim that answers as Danger, so a build script's version and feature probes describe Danger, not rustc. Its `OUT_DIR` files and `cargo:rustc-cfg` lines are kept. One that links native code is refused. | | 5 / 1 | 5 | 132 | 100.0% | 58% |
+| 12 | Build scripts, run by `cargo check` and written with step 9. Their probes ask the host's rustc, so the code they pick is the code rustc builds; the fork refuses what it lacks. Their `OUT_DIR` files, `cargo:rustc-cfg` and `cargo:rustc-env` lines are kept. One that links native code is refused. | | 5 / 1 | 5 | 132 | 100.0% | 58% |
 
 ## What each step must keep
 
