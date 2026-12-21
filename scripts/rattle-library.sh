@@ -32,6 +32,10 @@ if [[ -n ${danger_model:-} && $rattle_help != *--danger-model* ]]; then
   echo "This Rattle compiler cannot lower .dg models. For a standalone .dg file omit --explorer mir. For a Cargo model configure the Danger fork." >&2
   exit 2
 fi
+if [[ -n ${unwinds:-} && $rattle_help != *"--panic "* ]]; then
+  echo "This Rattle compiler lacks --panic unwind. Use the compiler and library in the Danger checkout for unwind models." >&2
+  exit 2
+fi
 require_sources() {
   if [[ ! -f $sources/library/core/src/lib.rt ]]; then
     echo "No Rattle standard library at $sources/library. Set RATTLE_SOURCES to the rattle/ directory of the matching checkout." >&2
@@ -98,6 +102,7 @@ elif [[ ! -s $library/std/std.rtm ]]; then
     for c in "${crates[@]}"; do
       mkdir -p "$tmp/$c"
       flags=(--library-crates "$crate_list" --crate-name "$c")
+      if [[ -n ${unwinds:-} ]]; then flags+=(--panic unwind); fi
       [[ $build_mode != release ]] || flags+=(--no-debug-assertions "$c")
       for b in $(deps_of "$c"); do
         flags+=(--interface "$tmp/$b/$b.rti" --codegen-interface "$tmp/$b/$b.rtc")

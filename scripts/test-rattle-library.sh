@@ -70,3 +70,55 @@ echo '# new compiler' >> "$rattle"
   echo prebuilt > "$cached/std/std.rtm"
   [[ $(key) == "$cached" ]]
 )
+
+# Both the standalone fallback and mir-llvm/library.sh must use the
+# same panic mode for every interface and MIR, even in paths with spaces.
+cat > "$rattle" <<'FAKE'
+#!/usr/bin/env bash
+set -eu
+if [[ $1 == --help ]]; then
+  echo '--library-crates --panic unwind|abort'
+  exit 0
+fi
+shift
+panic=abort
+codegen=
+while (( $# > 1 )); do
+  case "$1" in
+    --panic) panic=$2 ;;
+    --output) output=$2 ;;
+    --codegen-output) codegen=$2 ;;
+    --interface|--codegen-interface) [[ -s $2 ]] || exit 7 ;;
+    --crate-name) crate=$2 ;;
+    --library-crates) ;;
+    *) exit 8 ;;
+  esac
+  shift 2
+done
+[[ $panic == unwind ]] || exit 9
+[[ $crate != "${FAIL_CRATE:-}" ]] || exit 10
+echo "$panic" > "$output"
+[[ -z $codegen ]] || echo "$panic" > "$codegen"
+FAKE
+(
+  mir_llvm="$work/absent"
+  unwinds=1
+  panic_options=(--panic unwind)
+  library=$(key)
+  [[ $library == */debug-unwind && $(cat "$library/std/std.rtm") == unwind ]]
+)
+writer="$(dirname "$helper")/../rattle/rattle/tools/mir-llvm/library.sh"
+if [[ -x $writer ]]; then
+  out="$work/MIR with spaces/debug-unwind"
+  write_library() {
+    "$writer" --rattle "$rattle" --sources "$sources" --library "$bazel_library" \
+      --mode debug --panic unwind --output "$out"
+  }
+  if FAIL_CRATE=alloc write_library; then exit 11; fi
+  [[ ! -d $out && -z $(find "$work/MIR with spaces" -mindepth 1 -print -quit) ]]
+  write_library & first_writer=$!
+  write_library
+  wait "$first_writer"
+  [[ $(cat "$out/std/std.rtm") == unwind ]]
+  [[ -z $(find "$work/MIR with spaces" -name 'debug-unwind.*' -print -quit) ]]
+fi

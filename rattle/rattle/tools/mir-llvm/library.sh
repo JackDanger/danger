@@ -47,8 +47,11 @@ deps_of() {
     *) echo "unknown library crate $1" >&2; return 1 ;;
   esac
 }
-building=$output.$$
-mkdir -p "$building"
+mkdir -p "$(dirname -- "$output")"
+building=$(mktemp -d "$output.XXXXXXXX")
+# Compilation can fail, or another process can publish the same cache
+# entry first. Only the process that created this directory cleans it.
+trap 'if [[ -d $building ]]; then find "$building" -depth -delete; fi' EXIT
 
 step() {
   local crate=$1 step=$2 extension=$3
@@ -59,13 +62,6 @@ step() {
   "$rattle" "$step" --crate-name "$crate" --library-crates "$crate_list" \
     ${mode_options[@]+"${mode_options[@]}"} \
     --output "$building/$crate/$crate.$extension" "$@"
-}
-
-crate_files() {
-  local crate
-  for crate in "$@"; do
-    echo --interface "$building/$crate/$crate.rti" --codegen-interface "$building/$crate/$crate.rtc"
-  done
 }
 
 for crate in "${crates[@]}"; do
@@ -99,7 +95,11 @@ for crate in "${crates[@]}"; do
     step "$crate" object rto "$building/$crate/$crate.rtb" ${bodies_below[@]+"${bodies_below[@]}"} -O3
     ln -s "$crate.rto" "$building/$crate/$crate.rts"
   fi
-  step "$crate" mir rtm $(crate_files $lower_crates) "$root"
+  mir_interfaces=()
+  for lower in $lower_crates; do
+    mir_interfaces+=(--interface "$building/$lower/$lower.rti" --codegen-interface "$building/$lower/$lower.rtc")
+  done
+  step "$crate" mir rtm ${mir_interfaces[@]+"${mir_interfaces[@]}"} "$root"
 done
 if mv -T -- "$building" "$output" 2>/dev/null; then
   :
