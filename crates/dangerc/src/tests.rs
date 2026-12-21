@@ -590,7 +590,7 @@ fn private_inbox_requires_exclusive_sends_and_no_selective_waits() {
         "proc q { let to: Pid<Msg> = pid::p(); send to to: Msg::Ping; }",
     ] {
         let (shared, _) = compiles(&format!("{MESSAGES}{inbox}{other}"));
-        assert!(!shared.contains("__inbox."));
+        assert!(shared.contains("native::Streams::new("));
         assert!(shared.contains("__mailboxes.send_fifo("));
         assert!(shared.contains("__mailboxes.receive_fifo("));
         if other.contains("let to") {
@@ -602,6 +602,7 @@ fn private_inbox_requires_exclusive_sends_and_no_selective_waits() {
         receive {{ Msg::Ping => {{}} defer Msg::Pong; }}
     }}"));
     assert!(!selective.contains("__inbox."));
+    assert!(!selective.contains("native::Streams::new("));
 }
 
 #[test]

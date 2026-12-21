@@ -183,11 +183,18 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
         .map(|p| p.name.clone())
         .collect();
     let mail = program.procs.iter().any(|p| p.mailbox.is_some() && delivery(p, private) != Delivery::Direct);
+    let transport = if !batched.is_empty() && program.procs.iter()
+        .filter(|p| p.mailbox.is_some()).all(|p| batched.contains(&p.name))
+    {
+        "Streams"
+    } else {
+        "Mailboxes"
+    };
     let gated = program.procs.iter().any(|p| p.dormant);
     let mut params = String::new();
     let mut args = String::new();
     if mail {
-        params.push_str(", __mailboxes: &'static danger_rt::native::Mailboxes<__Message>");
+        write!(params, ", __mailboxes: &'static danger_rt::native::{transport}<__Message>").unwrap();
         args.push_str(", mailboxes");
     }
     if gated {
@@ -211,7 +218,9 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
         }
         writeln!(out, "    let me = Pid::<{}>::new(__me);", gen::message_type(proc)).unwrap();
         let delivery = delivery(proc, private);
-        if matches!(delivery, Delivery::Private | Delivery::Batched) {
+        if delivery == Delivery::Batched {
+            out.push_str("    let __inbox = __mailboxes.reader(__me);\n");
+        } else if delivery == Delivery::Private {
             // Like the global mailbox, never drop messages left queued at exit or on unwind.
             out.push_str("    let __inbox: &mut std::collections::VecDeque<(usize, __Message)> = Box::leak(Box::new(std::collections::VecDeque::new()));\n");
         }
@@ -226,7 +235,7 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
     out.push_str("fn main() {\n    let started = std::time::Instant::now();\n");
     out.push_str("    let globals: &'static Globals = Box::leak(Box::new(Globals::new()));\n");
     if mail {
-        out.push_str("    let mailboxes: &'static danger_rt::native::Mailboxes<__Message> = Box::leak(Box::new(danger_rt::native::Mailboxes::new(pid::total())));\n");
+        writeln!(out, "    let mailboxes: &'static danger_rt::native::{transport}<__Message> = Box::leak(Box::new(danger_rt::native::{transport}::new(pid::total())));").unwrap();
     }
     if gated {
         out.push_str("    let gates: &'static danger_rt::native::Gates = Box::leak(Box::new(danger_rt::native::Gates::new(pid::total())));\n");

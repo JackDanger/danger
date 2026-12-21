@@ -81,7 +81,14 @@ binds the sender, evaluates guards and reports an unhandled message. Even for a
 shared inbox, an ordinary receive without `defer` needs no clone to select the head.
 
 For an ordered, reliable inbox without deferrals or timeouts, the process
-is its only reader even when other processes can send. The reader takes
+is its only reader even when other processes can send. On x86-64 Linux,
+if all mailboxes qualify for cross-thread FIFO delivery, the compiler uses
+one unbounded standard channel per PID. A reader takes its endpoint once.
+Both endpoints live until program exit so worker exit cannot disconnect the
+channel. The `no_defer` proof below applies to the (sender, payload) pair.
+This relies on the standard library implementing a blocking FIFO correctly.
+
+On the shared queue path, the reader takes
 the waiting FIFO prefix under the mutex and consumes it locally. New sends
 append to the shared suffix. A sender targeting a known FIFO signals one
 reader on the transition from empty to nonempty. On Apple Silicon macOS

@@ -12,7 +12,59 @@ pub struct Mailboxes<M> {
 /// Each waiting message with its sender.
 type Queue<M> = VecDeque<(usize, M)>;
 
+// Only for programs where every receiver consumes the head unconditionally.
+// Keep both endpoints alive for the process lifetime, like the global queues.
+// A finished worker must neither disconnect a sender nor drop queued payloads.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod streams {
+    use std::sync::{mpsc, Mutex};
+
+    type Reader<M> = mpsc::Receiver<(usize, M)>;
+
+    struct Stream<M> {
+        tx: mpsc::Sender<(usize, M)>,
+        rx: Mutex<Option<Reader<M>>>,
+    }
+
+    pub struct Streams<M>(Vec<Stream<M>>);
+
+    impl<M> Streams<M> {
+        pub fn new(processes: usize) -> Self {
+            Self((0..processes).map(|_| {
+                let (tx, rx) = mpsc::channel();
+                Stream { tx, rx: Mutex::new(Some(rx)) }
+            }).collect())
+        }
+
+        pub fn reader(&self, me: usize) -> &'static mut Reader<M> {
+            let rx = self.0[me].rx.lock().unwrap().take().expect("one reader per PID");
+            Box::leak(Box::new(rx))
+        }
+
+        pub fn send(&self, to: usize, from: usize, message: M) {
+            assert!(self.0[to].tx.send((from, message)).is_ok());
+        }
+
+        pub fn send_fifo(&self, to: usize, from: usize, message: M) {
+            self.send(to, from, message);
+        }
+
+        pub fn receive_fifo(&self, _me: usize, reader: &mut Reader<M>) -> (usize, M) {
+            reader.recv().unwrap()
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use self::streams::Streams;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub type Streams<M> = Mailboxes<M>;
+
 impl<M> Mailboxes<M> {
+    pub fn reader(&self, _me: usize) -> &'static mut Queue<M> {
+        Box::leak(Box::new(VecDeque::new()))
+    }
+
     pub fn new(processes: usize) -> Self {
         Mailboxes { boxes: (0..processes).map(|_| (Mutex::new(VecDeque::new()), Condvar::new())).collect() }
     }

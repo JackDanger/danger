@@ -50,3 +50,13 @@ fn repeated_empty_transitions_and_concurrent_publishers() {
     assert_eq!(result.recv_timeout(Duration::from_secs(10)).unwrap(), [0, 10_000, 10_000]);
     worker.join().unwrap();
 }
+
+#[test]
+fn stream_preserves_senders_across_static_and_dynamic_routes() {
+    let boxes = danger_rt::native::Streams::new(3);
+    boxes.send(0, 2, 7);
+    let reader = boxes.reader(0);
+    boxes.send_fifo(0, 1, 8);
+    assert_eq!(boxes.receive_fifo(0, reader), (2, 7));
+    assert_eq!(boxes.receive_fifo(0, reader), (1, 8));
+}
