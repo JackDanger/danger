@@ -4,8 +4,9 @@ Danger has two back ends over one MIR. Rattle's own back end (dev and O3) is for
 LLVM is for the speed of pure Rust and for AArch64. This note says how MIR maps to LLVM IR, what
 the first working version does, what it measured, and what still needs the proof track.
 
-Paths below are in the fork (`github.com/JackDanger/danger-rattle`, branch `danger`) under
-`rattle/` unless they start with `docs/`, `bench/` or `proofs/`, which are in this repo.
+Compiler paths are relative to [`rattle/rattle/`](../rattle/rattle/).
+Paths beginning with `docs/`, `proofs/`, `examples/`, `crates/` or `bench/`
+are relative to the repository root.
 
 ## Where it lives and why
 

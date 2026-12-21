@@ -1,9 +1,9 @@
 # SIMD on both back ends
 
 How vector code compiles, and is proved, on Rattle's verified back end and on the LLVM back end;
-what gzippy's hot spots still need; and the order in which to build it. Paths are in the fork
-(`github.com/JackDanger/danger-rattle`, branch `danger`) under `rattle/` unless they start with
-`docs/`, `bench/` or `proofs/`.
+what gzippy's hot spots still need; and the order in which to build it. Compiler paths are relative to [`rattle/rattle/`](../rattle/rattle/).
+Paths beginning with `docs/`, `proofs/`, `examples/`, `crates/` or `bench/`
+are relative to the repository root.
 
 ## What Rattle already has
 

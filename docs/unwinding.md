@@ -4,9 +4,9 @@ Danger supports Rust's unwinding on the LLVM back end only, for crates that ask 
 2026-12-20). A crate without the setting keeps today's meaning: a panic aborts, and no destructor
 runs ([syntax-v3.md](syntax-v3.md), S8).
 
-This page says how. Paths are in the fork (`github.com/JackDanger/danger-rattle`, branch `danger`)
-under `rattle/` unless they start with `docs/`, `proofs/`, `examples/`, `crates/` or `bench/`,
-which are in this repo.
+Compiler paths are relative to [`rattle/rattle/`](../rattle/rattle/).
+Paths beginning with `docs/`, `proofs/`, `examples/`, `crates/` or `bench/`
+are relative to the repository root.
 
 Each claim below is marked by how it is known:
 

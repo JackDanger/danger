@@ -2,37 +2,64 @@
 
 ## Run the current port
 
-[gzippy’s Danger branch](https://github.com/JackDanger/gzippy/tree/danger) contains
-the parallel gzip implementation and three bounded scheduler models.
-With Rust, Danger and Python 3 installed, run these commands in that checkout.
+On [gzippy’s Danger branch](https://github.com/JackDanger/gzippy/tree/danger),
+run these commands at the repository root with Rust, Danger 0.1.20 or
+newer, and Python 3 installed.
 
 ```sh
+danger
+danger check
+danger test
 danger build --release --locked --bin gzippy
 python3 danger/scripts/roundtrip.py target/release/gzippy
-danger test --explorer local
-danger test --explorer local --list --json
 ```
 
-The build uses Cargo and rustc with gzippy’s shared `.dg` sources. On the
-Apple Silicon development machine the [tested revision](https://github.com/JackDanger/gzippy/tree/f7f6341ac95db3eeac13d85cb58803b99967f1a3)
-exchanged gzip streams with Python in both directions using one and four
-workers. The inputs were empty, one byte, 9 MB of repeated data and 5 MB of
-random data.
+On gzippy's `main`, `danger check` type-checks the Rust package. On
+`danger`, it finds five models in the source tree and explores their
+default schedules locally. Run `danger check --cargo` to type-check the
+package separately. The normal release build uses Cargo and rustc. The
+round-trip test exchanges gzip streams with Python's gzip implementation
+using one and four workers.
 
-The local checker matched 21 expectations across three models. The last
-command above prints the checks and their replay arguments without running
-them. Select an individual model with `--module`.
+### Reproduce a missed wakeup
+
+```sh
+danger check --variant skip_recheck
+```
+
+The consumer checks for a result, the producer publishes it and then the
+consumer goes to sleep without checking again. This deliberately broken
+variant prints the deadlocking schedule and exits with status 1. The full
+`danger test` run succeeds when it finds that deadlock and all the other
+declared outcomes. Use `danger test --list --json` to get a replay command
+for each case or `danger test --module infra::reorder_window` to focus on one model.
 
 | Module | Expectations | What it checks |
 |---|---:|---|
 | `infra::reorder_window` | 9 | Slot reuse, ordered writes, cancellation and termination |
-| `decompress::parallel::priority_dispatch` | 6 | Priority order and exactly-once completion of queued tasks |
+| `infra::writer_wake` | 10 | Parking, notification and stale wake tokens |
+| `decompress::parallel::priority_dispatch` | 6 | Priority and exactly-once dispatch for queued tasks |
 | `decompress::parallel::window_handoff` | 6 | The writer sees the resolved window at the actual decode start |
+| `decompress::parallel::completion` | 8 | A waiter sees a result before returning and cannot miss publication |
 
-These checks explore each module in isolation. They do not verify the full
-codec, native memory ordering or file I/O. The [port guide](https://github.com/JackDanger/gzippy/blob/danger/danger/README.md)
-also covers the separate Linux Rattle and LLVM build scripts and their
-remaining library limitations.
+All 39 outcomes matched in the [tested implementation](https://github.com/JackDanger/gzippy/tree/eb3c6174f53f).
+The models explore bounded, sequentially consistent schedules in isolation.
+With these repositories checked out side by side, run `proofs/check.sh`
+in gzippy to check [57 declarations](https://github.com/JackDanger/gzippy/blob/danger/proofs/README.md)
+using Danger's own AnTT checkout. These include reuse across any positive
+ring width. Neither check covers the entire codec, I/O or native memory ordering.
+
+### What got faster
+
+On eight AMD EPYC 7282 cores, the same Silesia input compressed at level 6 in
+891.21 ms after the scheduling changes, down from 994.45 ms. It won all
+12 paired runs. Decode medians were 264.54 and 263.84 ms, respectively.
+The updated code built through Cargo and through `danger build` produced
+identical binaries. The [results and raw samples](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md)
+also include an Intel repeat and separate measurements of rustc, Rattle
+and Danger LLVM on a common portable source tree. The
+[port guide](https://github.com/JackDanger/gzippy/blob/danger/danger/README.md)
+documents the remaining limitations of the Linux compiler builds.
 
 ## Original port assessment
 
@@ -219,10 +246,10 @@ nothing in this repo plans the work yet.
 |---|---|---|---|---|
 | 1 | **`mir-llvm` drops declarations added after the module header is written.** gzippy's LLVM build references `@rattle_input_bounds`, from `std::env`, undeclared, and fails to link. | small | the whole LLVM build of any program that reads the environment | new; appending the missing `external global` lines was enough to measure |
 | 2 | **Release speed on `mir-llvm` for gzippy's hot loops:** inflate's fast loop, Huffman decode, match copy, the LZ77 match finders, the bit writer. Measure on `bench-quiet.sh`, profile, fix. | medium to large | the release-speed rule, for every milestone | in part: `inbounds` waits on the proof in [llvm-backend.md](llvm-backend.md), Next 1, planned in [proof-track.md](proof-track.md) |
-| 3 | **Verdicts on gzippy's `unsafe` kernels.** Unchecked indexing, unaligned reads and raw-pointer loops need loop invariants proved by hand ([BY_HAND](https://github.com/JackDanger/danger-rattle/blob/danger/rattle/docs/BY_HAND.md)). Where no proof keeps the speed, the build ships `--unproved`, with [power.md](power.md)'s caveat. | large | a verdict on any release build; until then, M1 to M5 ship unproved | new for gzippy; the mechanism is Rattle's |
+| 3 | **Verdicts on gzippy's `unsafe` kernels.** Unchecked indexing, unaligned reads and raw-pointer loops need loop invariants proved by hand ([BY_HAND](../rattle/rattle/docs/BY_HAND.md)). Where no proof keeps the speed, the build ships `--unproved`, with [power.md](power.md)'s caveat. | large | a verdict on any release build; until then, M1 to M5 ship unproved | new for gzippy; the mechanism is Rattle's |
 | 4 | **Tree Borrows conformance of that code.** The LLVM path emits `noalias`, which assumes it, and only differential tests check it ([llvm-backend.md](llvm-backend.md), "The price"). Run gzippy's kernels under Miri with `-Zmiri-tree-borrows` before porting them. Run each `--lib` test alone with a time cap, as the run on CT 222 does, so one slow test can't hide the rest. A test that calls an oracle (zlib-ng, libdeflate) stops at that FFI call, and Miri doesn't run `asm!` or file mappings, so a kernel is covered only by a test without them. | medium | soundness of every LLVM release build | in part: the proof-track item in [llvm-backend.md](llvm-backend.md) |
 | 5 | **Replacements for the crates gzippy calls:** `memchr`'s `memmem`, `memmap2`, `num_cpus`, `core_affinity`, `filetime`, `walkdir`, `libc`, `rpmalloc-sys` and `allocator-api2`. The [`danger` branch of gzippy](https://github.com/JackDanger/gzippy/tree/danger) holds them under `danger/crates`, as Danger crates covering only what gzippy calls. Its `danger/scripts/diff.sh` builds one driver against the real crate with rustc and against the replacement with Rattle, and compares the two outputs. Mapping and pinning wait on #6. | done for what gzippy calls; vendoring the rest is planned | 100% of the build graph; `flate2` stays a stub, reached only by `--analyze` | yes: rust-reach's Cargo dependencies (5 days) and `union` (4 days) |
-| 6 | **System calls missing from `std::os::linux`:** `mmap` and `madvise`, `sched_setaffinity`, `rt_sigaction` with a restorer, `kill` or `tgkill`, `writev`, `vmsplice` and a public `close`. A user crate can't add one, because `#[system_call]` is allowed only in the library. Each needs an entry in `generate-linux.sh`, the runtime's call table and `mir-llvm`'s `system_calls.rs`. | medium | Until then, the `danger` branch copies the input instead of mapping it, can't pin a thread, can't remove a partial output on SIGINT, and runs `writev` and `vmsplice` as a series of writes. `fchown`, `lseek`, `fcntl(F_GETPIPE_SZ)`, `sched_getaffinity` and `pipe` are already there. | new; rust-reach's std-gap row names none of them, and Rattle's [GUIDE](https://github.com/JackDanger/danger-rattle/blob/danger/rattle/docs/GUIDE.md#what-is-missing) lists `mmap` as missing |
+| 6 | **System calls missing from `std::os::linux`:** `mmap` and `madvise`, `sched_setaffinity`, `rt_sigaction` with a restorer, `kill` or `tgkill`, `writev`, `vmsplice` and a public `close`. A user crate can't add one, because `#[system_call]` is allowed only in the library. Each needs an entry in `generate-linux.sh`, the runtime's call table and `mir-llvm`'s `system_calls.rs`. | medium | Until then, the `danger` branch copies the input instead of mapping it, can't pin a thread, can't remove a partial output on SIGINT, and runs `writev` and `vmsplice` as a series of writes. `fchown`, `lseek`, `fcntl(F_GETPIPE_SZ)`, `sched_getaffinity` and `pipe` are already there. | new; rust-reach's std-gap row names none of them, and Rattle's [GUIDE](../rattle/rattle/docs/GUIDE.md#what-is-missing) lists `mmap` as missing |
 | 7 | **An allocator interface with thin pointers** (`allocate` returning `NonNull<u8>` and a length), and `GlobalAlloc` in `core::alloc`. The port rewrites gzippy's rpmalloc arena and slab in Danger. | medium | the decode buffer pool; 16 sites refused for unsized pointers | in part: `GlobalAlloc` is in rust-reach's std gap (10 days), and `NonNull<[T]>` in its unsized types (20 days), which a thin API avoids |
 | 8 | **`core::arch` intrinsics, `#[target_feature]` and runtime detection,** lowered only by LLVM | small | 710 lines: PCLMUL CRC32, AVX2 match copy, marker narrowing, `lz_extend` | yes: rust-reach's small tier, 5 days and 1 day |
 | 9 | **`Simd<T, N>` lowered to LLVM vectors,** not lane by lane | medium | a portable, provable route for the same kernels as #8, if they are rewritten on `std::simd` | new; [llvm-backend.md](llvm-backend.md) says vector operations "compile lane by lane as scalar code" |

@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh |
 
 Danger runs **1.4×–4× faster than `rustc`** on contended runtime coordination, and **20×–58× faster** where its model lets the compiler eliminate contention or fold work at compile time.
 
-Median **milliseconds per run** on my AMD EPYC 7282. Lower is faster. Rustc is the latest v1.100.1
+Median **milliseconds per run** on an Intel Core i9-14900K and an AMD EPYC 7282. Lower is faster. The Rust builds used rustc 1.100.1.
 
 | Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc |
 |---|---:|---:|---:|---:|---:|---:|
@@ -40,12 +40,22 @@ Median **milliseconds per run** on my AMD EPYC 7282. Lower is faster. Rustc is t
 | [Single-owner mutex](bench/native/ordinary_lock.dg) | _0.73_ | 24.83 | 25.07 | _1.12_ | 22.79 | 24.31 |
 | [Eight workers, runtime inputs](bench/agent/blocks/blocks.dg) | — | — | — | _24.20_ | 83.18 | 85.08 |
 
+The first seven workloads ran on two cores sharing an L3 cache. The last used eight physical cores across four L3 caches. [See the inputs and timings](bench/README.md#december-21-2026).
 
-The first seven workloads ran on two cores sharing L3 cache. The last used eight physical cores. On cores in **different L3 caches**.
+Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. These results cover the measured programs and machines.
 
-I spent months performance tuning [gzippy](https://github.com/JackDanger/gzippy)'s parallel compression and decompression logic and now `danger check` handles that for me.
+### What changed in a real application
 
-Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. These results cover the measured programs and machine.
+In [gzippy](docs/gzippy-port.md#run-the-current-port), a compressor worker can check whether its own ring slot is free. Previously all workers watched one shared counter. The [proof](https://github.com/JackDanger/gzippy/blob/danger/proofs/src/Ring.antt) shows that both checks grant the same reuse permissions.
+
+| Eight workers on AMD, median ms | Before | Updated |
+|---|---:|---:|
+| Compression, level 1 | 434.70 | 410.98 |
+| Compression, level 6 | 994.45 | 891.21 |
+| Decompression | 263.84 | 264.54 |
+
+The scheduling changes saved 103 ms at level 6 and left decode time nearly unchanged. Both builds used rustc. The [raw samples and compiler comparison](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md) include Intel results and cases where portable Rattle or Danger LLVM took longer than rustc.
+
 ## See a lost update
 
 Run `danger demo` to see two workers lose an increment. The [source](bench/agent/counter/counter.dg) uses Danger’s `invariant` declaration to name a rule. The author chose the name `nothing_lost`.
@@ -80,7 +90,7 @@ For a fresh Cargo app, run `danger new my-app`. You can use `danger +stable buil
 
 A single file works too. Try `danger run hello.rs`, `danger check lib.rs --json`, or `danger test hello.rs`. For both a Cargo workspace and a single file, an agent can read `outcome: "type_checked"` or the compiler diagnostics from one JSON result. Checking schedules requires a model or the optional MIR explorer.
 
-For a larger example, [build gzippy and check its scheduler](docs/gzippy-port.md#run-the-current-port). One command runs 21 checks on slot reuse, worker priority and handoff between the decoder and writer.
+For a larger example, [build gzippy and check its scheduler](docs/gzippy-port.md#run-the-current-port). `danger check` finds five models. `danger test` compares 39 results with their expectations. Run `danger check --variant skip_recheck` to see how a missed wakeup can deadlock the decoder.
 
 ## Give your agent a reproducible task
 
