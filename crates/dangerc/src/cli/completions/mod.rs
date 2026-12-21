@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fmt::Write;
 
-pub(super) const COMMANDS: &[&str] = &[
+const COMMANDS: &[&str] = &[
     "build",
     "run",
     "test",
@@ -15,7 +15,21 @@ pub(super) const COMMANDS: &[&str] = &[
     "help",
     "version",
     "completions",
+    "new",
+    "init",
+    "cargo",
 ];
+
+pub(super) fn commands() -> impl Iterator<Item = &'static str> {
+    COMMANDS
+        .iter()
+        .chain(super::projects::CARGO_COMMANDS)
+        .copied()
+}
+
+fn names() -> String {
+    commands().collect::<Vec<_>>().join(" ")
+}
 
 const SHELLS: &str = "bash zsh fish powershell";
 const EXAMPLES: &str = "counter alternating_bit epoch_reclamation gzippy_ring mpmc_queue paxos peterson termination unwind_linear unwind_worker";
@@ -34,6 +48,7 @@ fn flags(cmd: &str) -> String {
         "run" => format!("{CARGO} {BUILD} --on-host"),
         "check" => format!("{CARGO} {CHECK} --model --variant --spec"),
         "test" => format!("{CARGO} {CHECK} --quick --list --no-run --no-fail-fast"),
+        "new" | "init" => "--rattle --lib --bin --edition --name --vcs --offline".into(),
         "demo" => "--source --trace".into(),
         "emit" => "--model".into(),
         "doctor" => "--backend --probe --json".into(),
@@ -45,7 +60,11 @@ fn flags(cmd: &str) -> String {
 
 fn positional(cmd: &str) -> String {
     match cmd {
-        "help" => format!("{} backends", COMMANDS.join(" ")),
+        "help" => format!("{} backends", names()),
+        "cargo" => {
+            "build check test run fmt clippy doc bench clean tree new init add remove metadata"
+                .into()
+        }
         "example" => EXAMPLES.into(),
         "completions" => SHELLS.into(),
         _ => String::new(),
@@ -63,7 +82,7 @@ fn render(template: &str, powershell: bool) -> String {
             format!("      {key}) choices='{words}' ;;\n")
         }
     };
-    for command in COMMANDS {
+    for command in commands() {
         options.push_str(&item(command, &flags(command)));
         let words = positional(command);
         if !words.is_empty() {
@@ -74,7 +93,7 @@ fn render(template: &str, powershell: bool) -> String {
         values.push_str(&item(flag, words));
     }
     template
-        .replace("@COMMANDS@", &COMMANDS.join(" "))
+        .replace("@COMMANDS@", &names())
         .replace("@FLAGS@", options.trim_end())
         .replace("@ARGS@", args.trim_end())
         .replace("@VALUES@", values.trim_end())
@@ -85,10 +104,10 @@ fn fish() -> String {
     writeln!(
         out,
         "complete -c danger -n __fish_use_subcommand -f -a '{}'",
-        COMMANDS.join(" ")
+        names()
     )
     .unwrap();
-    for cmd in COMMANDS {
+    for cmd in commands() {
         let condition = format!("__fish_seen_subcommand_from {cmd}");
         let args = positional(cmd);
         if !args.is_empty() {

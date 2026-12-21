@@ -3,19 +3,24 @@
 
 const OVERVIEW: &str = "Compile Rust and Rattle programs and check concurrent Danger models.
 
-Usage: danger <COMMAND> [OPTIONS]
+Usage: danger [+TOOLCHAIN] <COMMAND> [OPTIONS]
 
 Start here
+  new        Create a Cargo project or a Rattle program with --rattle
   demo       See two workers lose an update, with the failing schedule
   example    Browse bundled models or save one to edit
   doctor     Inspect the project, Rust tools and optional Rattle setup
 
 Work on a project
-  build      Compile a Cargo project or a .rs, .rt or .dg file
-  run        Build and run a program, passing arguments after --
-  check      Type-check Rust or explore a concurrent model
-  test       Run Rust tests or compare model results with expect lines
+  build, b   Compile a Cargo project or a .rs, .rt or .dg file
+  run, r     Build and run a program, passing arguments after --
+  check, c   Type-check Rust or explore a concurrent model
+  test, t    Run Rust tests or compare model results with expect lines
   emit       Write the Rust generated from a .dg model
+  cargo      Pass commands and options directly to Cargo
+
+More tools
+  fmt, clippy, doc, tree, add, clean and other common Cargo commands
   completions  Generate tab completion for your shell
 
 Try it
@@ -58,6 +63,7 @@ Cargo projects
       --manifest-path PATH   Choose a Cargo.toml
   Ordinary Rust builds support all cargo build options, including
   --workspace, --locked, --offline, --target TRIPLE and --target-dir DIR.
+  Run danger cargo build --help for all options in your Cargo version.
 
 Rattle and LLVM
       --target ARCH          x86_64 (default) or aarch64 (LLVM)
@@ -68,7 +74,7 @@ Rattle and LLVM
   builds require --verdict to request one. See danger help backends.
 
 Examples
-  danger build --release --locked -p server
+  danger +stable build --release --locked -p server
   danger build tool.rs -o bin/tool
   danger build src/main.rt --backend rattle
   danger build --backend llvm --target aarch64 --release";
@@ -194,7 +200,8 @@ that accepts a Linux binary path followed by its program arguments.
 
 A .rt file or directory with src/main.rt selects Rattle automatically.
 Ordinary Cargo projects use rustc. The Rattle backends support a subset
-of Rust. Mixed .dg modules and MIR exploration need the Danger fork.
+of Rust. Upstream Rattle can run MIR checks on .rt and supported Rust.
+For .dg through MIR or mixed Cargo builds, use the Danger fork.
 LLVM also needs mir-llvm, clang and lld. Proofs require a matching kit.
 
 Use danger doctor for local paths or danger doctor --probe to contact
@@ -204,6 +211,43 @@ for proof flags.";
 pub(super) fn page(name: &str) -> Option<&'static str> {
     Some(match name {
         "" | "help" => OVERVIEW,
+        "new" => "Create a Rust or Rattle project.
+
+Usage: danger new [OPTIONS] PATH
+
+  --rattle    Create PATH/src/main.rt for Rattle on Linux
+  --lib       Create a Rust library with Cargo
+  --bin       Create a Rust application with Cargo (default)
+
+Rust projects accept all cargo new options. Use danger init for an
+existing directory. See danger help backends for Rattle setup.
+
+  danger new my-app
+  danger new --lib my-library
+  danger new --rattle my-worker",
+        "init" => "Start a project in an existing directory.
+
+Usage: danger init [OPTIONS] [PATH]
+
+The default is cargo init in the current directory. Add --rattle to
+create src/main.rt. Danger will not replace an existing entry point.
+
+  danger init --lib
+  danger init --rattle",
+        "cargo" => "Pass arguments directly to your installed Cargo.
+
+Usage: danger cargo <COMMAND> [OPTIONS]
+
+Use Cargo plugins, aliases and workspace commands with their usual
+arguments. This form skips model discovery and Danger option parsing.
+
+  danger cargo build --help
+  danger cargo test --workspace -- --ignored
+  danger +nightly cargo rustc -- --emit=mir
+
+Common Cargo commands also work directly, including add, bench,
+clean, clippy, doc, fetch, fix, fmt, init, metadata, new, remove,
+rustc, tree and update. Use danger help build for compiler selection.",
         "build" => BUILD,
         "run" => RUN,
         "check" => CHECK,

@@ -10,12 +10,14 @@ use std::time::Duration;
 /// JSON. Arguments after -- belong to the program, test runner or checker.
 pub(crate) fn error(message: &str) {
     let mut args = std::env::args_os().skip(1);
-    let command = args.next().unwrap_or_default();
-    let name = command.to_string_lossy();
-    if matches!(name.as_ref(), "check" | "test" | "doctor")
+    let command = args
+        .find(|a| !a.as_encoded_bytes().starts_with(b"+"))
+        .unwrap_or_default();
+    let name = super::projects::alias(command.to_str().unwrap_or(""));
+    if matches!(name, "check" | "test" | "doctor")
         && args.take_while(|v| v != "--").any(|v| v == "--json")
     {
-        println!("{{\"version\":1,\"command\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":2,\"error\":{}}}", quoted(&name), quoted(message));
+        println!("{{\"version\":1,\"command\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":2,\"error\":{}}}", quoted(name), quoted(message));
     }
     eprintln!("error: {message}");
 }

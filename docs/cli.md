@@ -14,6 +14,14 @@ Run `danger` to see commands for the nearest project. Use `danger help build` fo
 
 With no path, Danger looks for the nearest `Cargo.toml` or `src/main.rt`, starting at your working directory. Cargo takes precedence in a directory with both. You can always pass a source file, directory or manifest. A `.dg` extension alone doesn't make a Rust-compatible Cargo source a model.
 
+### Start a project
+
+Run `danger new my-app` to create a Cargo application or `danger init --lib` in an existing Rust library directory. Both use Cargo's normal options. For Rattle, run `danger new --rattle my-worker` or `danger init --rattle`. These write `src/main.rt` without overwriting a file. From that directory, `danger doctor --probe` checks the toolchain, `danger run` executes the program and `danger check` explores it.
+
+The short commands `b`, `c`, `r` and `t` mean build, check, run and test. You can select a Rust toolchain with `danger +stable build` or `danger +nightly test`. This uses rustup for that invocation only. Common Cargo commands such as `danger fmt --check`, `danger clippy --all-targets` and `danger tree` pass through to Cargo.
+
+Use `danger cargo COMMAND` for an exact Cargo invocation, including project-specific aliases and plugins. For example, `danger cargo build --help` prints the complete option list from your installed Cargo. `danger build --help` covers Danger's inputs and backend options.
+
 ### Rust projects
 
 Ordinary Cargo commands keep the original flags, environment, output, diagnostics and exit status. The `--` separator protects arguments meant for your program or test harness.

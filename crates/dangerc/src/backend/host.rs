@@ -173,7 +173,19 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
         // A bootstrapped checkout is also usable directly. Accept the repository
         // root or its rattle/ subdirectory, and allow the fast-loop compiler.
         let fork = configured("DANGER_FORK_ROOT");
-        let compiler = configured("RATTLE");
+        let compiler = configured("RATTLE").or_else(|| {
+            // Accept a normal Rattle installation on PATH when it resolves
+            // to the same checkout as its library. Never guess a library
+            // for a wrapper, execute a discovery command or search ".".
+            if fork.is_some() || configured("RATTLE_SOURCES").is_some() {
+                return None;
+            }
+            let paths = env::var_os("PATH")?;
+            env::split_paths(&paths)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("rattle"))
+                .find(|file| executable(file))
+        });
         let sources = configured("RATTLE_SOURCES")
             .or_else(|| fork.as_ref().map(|p| p.join("rattle/rattle")))
             .or_else(|| {

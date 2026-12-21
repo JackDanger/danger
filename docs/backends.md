@@ -13,7 +13,7 @@ For a standalone `.dg`, the CLI generates one native Rust file with its runtime 
 
 ## Use a Rattle checkout on Linux
 
-With a working [upstream Rattle](https://github.com/anthropics/rattle) build, point `RATTLE_SOURCES` at the directory containing `build/rattle` and `library/`. Danger also accepts the repository root containing `rattle/`. Set `RATTLE` explicitly if you built a different executable.
+If `rattle` on your `PATH` points into a built checkout, Danger can find its library automatically. With a working [upstream Rattle](https://github.com/anthropics/rattle) build, point `RATTLE_SOURCES` at the directory containing `build/rattle` and `library/`. Danger also accepts the repository root containing `rattle/`. Set `RATTLE` explicitly if you built a different executable.
 
 ```sh
 export RATTLE_SOURCES="$HOME/rattle/rattle"

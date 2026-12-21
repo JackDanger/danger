@@ -576,6 +576,9 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
 
 fn drive() -> Result<ExitCode, String> {
     let mut raw = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let Some(result) = cli::projects::route(&mut raw)? {
+        return Ok(result);
+    }
     if let Some(result) = cli::early(&raw)? {
         return Ok(result);
     }

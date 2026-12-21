@@ -3,7 +3,7 @@
 use crate::backend::Backend;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 fn looks_like_input(path: &Path) -> bool {
     path.file_name().is_some_and(|v| v == "Cargo.toml")
@@ -299,23 +299,6 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
         danger_options(args, project)?;
         return Ok(None);
     }
-    let mut cargo = Command::new("cargo");
-    cargo.arg(command).args(&forwarded);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(format!(
-            "cannot run cargo: {}. Install Rust from https://rustup.rs and put cargo on PATH.",
-            cargo.exec()
-        ))
-    }
-    #[cfg(not(unix))]
-    {
-        let status = cargo.status().map_err(|e| {
-            format!(
-                "cannot run cargo: {e}. Install Rust from https://rustup.rs and put cargo on PATH."
-            )
-        })?;
-        Ok(Some(ExitCode::from(status.code().unwrap_or(1) as u8)))
-    }
+    forwarded.insert(0, command);
+    crate::cli::projects::cargo(&forwarded).map(Some)
 }

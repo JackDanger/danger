@@ -54,9 +54,11 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     if probe && backend == Some(Backend::Rustc) {
         return Err("--probe tests the Rattle host. Omit --probe to inspect rustc locally.".into());
     }
-    let rust = backend.is_none_or(|b| b == Backend::Rustc);
-    let mut rows = Vec::new();
     let project = crate::cli::project()?;
+    let rattle_project = project.as_deref().is_some_and(|p| p.is_dir());
+    let rust = backend.map_or(!rattle_project, |b| b == Backend::Rustc);
+    let needs_cargo = rust || project.as_deref().is_some_and(|p| p.is_file());
+    let mut rows = Vec::new();
     rows.push(Row {
         name: "Project",
         state: "info",
@@ -68,7 +70,7 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     for tool in ["cargo", "rustc"] {
         let (state, detail) = match version(tool) {
             Ok(v) => ("ok", v),
-            Err(message) => (if rust { "error" } else { "optional" }, message),
+            Err(message) => (if needs_cargo { "error" } else { "optional" }, message),
         };
         rows.push(Row {
             name: tool,
@@ -151,7 +153,9 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 r.detail.replace('\n', "\n                        ")
             );
         }
-        if ok && rust {
+        if ok && rattle_project {
+            println!("\nTry `danger check` to explore src/main.rt or `danger run` to run it.");
+        } else if ok && rust {
             println!("\nTry `danger demo` to see a lost update and its failing schedule.");
         }
     }

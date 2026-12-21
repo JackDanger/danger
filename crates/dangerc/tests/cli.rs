@@ -70,6 +70,9 @@ fn every_help_page_works_without_a_project_or_toolchain() {
         "check",
         "test",
         "emit",
+        "new",
+        "init",
+        "cargo",
         "build",
         "demo",
         "example",
@@ -799,4 +802,95 @@ fn native_slot_transfers_zero_and_the_largest_encodable_byte() {
     let packed = stdout(p.run(&["run", "bytes.dg", "--release"]));
     assert_eq!(normal.trim(), "sum 32385");
     assert_eq!(packed, normal);
+}
+
+#[test]
+fn rattle_projects_start_without_a_toolchain_and_doctor_knows_what_is_missing() {
+    let p = Project::new("new-rt");
+    stdout(
+        p.cmd()
+            .env("PATH", "")
+            .args(["new", "my app", "--rattle"])
+            .output()
+            .unwrap(),
+    );
+    let entry = p.0.join("my app/src/main.rt");
+    assert!(fs::read_to_string(&entry).unwrap().contains("fn main()"));
+    let check = p
+        .cmd()
+        .current_dir(p.0.join("my app"))
+        .env("PATH", "")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(1));
+    let result = String::from_utf8(check.stdout).unwrap();
+    assert!(
+        result.contains(r#""name":"Rattle","status":"error""#),
+        "{result}"
+    );
+    assert!(result.contains(r#""name":"cargo","status":"optional""#));
+    fs::write(&entry, "my changes").unwrap();
+    assert!(error(p.run(&["new", "--rattle", "my app"])).contains("already exists"));
+    assert!(error(p.run(&["init", "--rattle", "my app"])).contains("cannot create"));
+    assert_eq!(fs::read_to_string(entry).unwrap(), "my changes");
+    p.file("Cargo.toml", APP);
+    assert!(error(p.run(&["init", "--rattle"])).contains("Rust project"));
+    assert!(!p.0.join("src/main.rt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn shortcuts_keep_cargo_arguments_and_custom_subcommands_are_explicit() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("forward");
+    p.file("Cargo.toml", APP);
+    for name in ["cargo", "rustup"] {
+        p.file(name, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+        fs::set_permissions(p.0.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |args: &[&str]| stdout(p.cmd().env("PATH", &p.0).args(args).output().unwrap());
+    for (short, command) in [("b", "build"), ("c", "check"), ("t", "test"), ("r", "run")] {
+        assert_eq!(
+            run(&[short, "--offline"]),
+            format!("{command}\n--offline\n")
+        );
+        assert_eq!(run(&[short, "--help"]), run(&[command, "--help"]));
+    }
+    assert_eq!(run(&["cargo", "build", "--help"]), "build\n--help\n");
+    assert_eq!(
+        run(&["cargo", "custom", "--backend", "--", "--help"]),
+        "custom\n--backend\n--\n--help\n"
+    );
+    assert!(error(p.run(&["custom"])).contains("unknown command"));
+    assert_eq!(
+        run(&["clippy", "--", "-D", "warnings"]),
+        "clippy\n--\n-D\nwarnings\n"
+    );
+    assert_eq!(run(&["new", "--lib", "a b"]), "new\n--lib\na b\n");
+    assert_eq!(run(&["+stable", "b", "--help"]), run(&["build", "--help"]));
+    let forwarded = run(&["+stable", "run", "--", "--help"]);
+    assert!(forwarded.starts_with("run\nstable\n") && forwarded.ends_with("\nrun\n--\n--help\n"));
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+#[test]
+fn doctor_finds_a_compiler_linked_from_a_checkout_on_path_without_running_it() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let p = Project::new("path-rattle");
+    p.file("src/main.rt", "fn main() {}");
+    p.file("rt/library/core/src/lib.rt", "");
+    p.file("rt/build/rattle", "#!/bin/sh\necho called > unexpected\n");
+    fs::set_permissions(
+        p.0.join("rt/build/rattle"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    symlink(p.0.join("rt/build/rattle"), p.0.join("rattle")).unwrap();
+    let report = stdout(p.cmd().env("PATH", &p.0).arg("doctor").output().unwrap());
+    assert!(
+        report.contains("configured") && report.contains("build/rattle"),
+        "{report}"
+    );
+    assert!(!p.0.join("unexpected").exists());
 }

@@ -1,0 +1,183 @@
+//! Preserve OS arguments through Cargo and rustup, including non-Unicode paths.
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+pub(super) const CARGO_COMMANDS: &[&str] = &[
+    "add", "bench", "clean", "clippy", "doc", "fetch", "fix", "fmt", "metadata", "remove", "rustc",
+    "tree", "update",
+];
+
+pub(super) fn alias(name: &str) -> &str {
+    match name {
+        "b" => "build",
+        "c" => "check",
+        "r" => "run",
+        "t" => "test",
+        "d" => "doc",
+        other => other,
+    }
+}
+
+pub(crate) fn cargo(args: &[OsString]) -> Result<ExitCode, String> {
+    launch(Command::new("cargo").args(args), "cargo")
+}
+
+// Only commands the caller explicitly selects are handed to Cargo. A typo
+// in a Danger command can never invoke an unrelated installed Cargo plugin.
+pub(crate) fn route(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
+    if let Some(choice) = args
+        .first()
+        .and_then(|a| a.to_str())
+        .and_then(|s| s.strip_prefix('+'))
+    {
+        if choice.is_empty()
+            || choice.starts_with('-')
+            || args
+                .get(1)
+                .is_some_and(|v| v.as_encoded_bytes().starts_with(b"+"))
+        {
+            return Err("choose one Rust toolchain, for example `danger +stable build`".into());
+        }
+        let help = !matches!(args.get(1).and_then(|a| a.to_str()), Some("cargo"))
+            && args[1..]
+                .iter()
+                .take_while(|v| *v != "--")
+                .any(|v| v == "-h" || v == "--help");
+        if !help
+            && !matches!(
+                args.get(1).and_then(|x| x.to_str()),
+                Some("help" | "version" | "-V" | "--version")
+            )
+        {
+            let exe = std::env::current_exe().map_err(|e| format!("cannot locate danger: {e}"))?;
+            return launch(
+                Command::new("rustup")
+                    .arg("run")
+                    .arg(choice)
+                    .arg(exe)
+                    .args(&args[1..]),
+                "rustup",
+            )
+            .map(Some);
+        }
+        args.remove(0);
+    }
+    let Some(first) = args.first().and_then(|v| v.to_str()) else {
+        return Ok(None);
+    };
+    if first != alias(first) {
+        args[0] = alias(first).into();
+    }
+    let cmd = args[0].to_str().unwrap_or_default();
+    let options = &args[1..];
+    let flags = || options.iter().take_while(|v| *v != "--");
+    let help = flags().any(|v| v == "-h" || v == "--help");
+    match cmd {
+        "cargo" if !options.is_empty() && !(options.len() == 1 && help) => cargo(options).map(Some),
+        "cargo" if options.is_empty() => {
+            println!("{}", super::help::page("cargo").unwrap());
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        "new" | "init" if !help => {
+            if flags().any(|v| v == "--rattle") {
+                create_rattle(cmd, options)?;
+                Ok(Some(ExitCode::SUCCESS))
+            } else {
+                cargo(args).map(Some)
+            }
+        }
+        "help"
+            if options.len() == 1
+                && options[0]
+                    .to_str()
+                    .is_some_and(|s| CARGO_COMMANDS.contains(&alias(s))) =>
+        {
+            cargo(args).map(Some)
+        }
+        _ if CARGO_COMMANDS.contains(&cmd) => cargo(args).map(Some),
+        _ => Ok(None),
+    }
+}
+
+// Keep exit codes, terminal control, Ctrl-C and pipes intact on Unix.
+fn launch(command: &mut Command, tool: &str) -> Result<ExitCode, String> {
+    let missing = |e: std::io::Error| {
+        format!(
+            "cannot run {tool}: {e}. Install Rust from https://rustup.rs and put {tool} on PATH."
+        )
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(missing(command.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status().map_err(missing)?;
+        Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+    }
+}
+
+fn create_rattle(cmd: &str, options: &[OsString]) -> Result<(), String> {
+    let mut dest = None;
+    let mut flags = true;
+    for v in options {
+        if flags && v == "--" {
+            flags = false;
+        } else if flags && v == "--rattle" {
+            continue;
+        } else if (flags && v.as_encoded_bytes().starts_with(b"-"))
+            || dest.replace(v.as_os_str()).is_some()
+        {
+            return Err(format!(
+                "choose a single directory. See `danger {cmd} --help`."
+            ));
+        }
+    }
+    let dir = Path::new(match (cmd, dest) {
+        (_, Some(v)) if !v.is_empty() => v,
+        ("init", None) => OsStr::new("."),
+        _ => return Err("pass a directory, for example `danger new --rattle my-app`".into()),
+    });
+    if cmd == "new" {
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        fs::create_dir(dir).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "{} already exists. Try `danger init --rattle` inside an empty directory.",
+                    dir.display()
+                )
+            } else {
+                format!("cannot create {}: {e}", dir.display())
+            }
+        })?;
+    }
+    if dir.join("Cargo.toml").exists() || dir.join("src/main.rs").exists() {
+        return Err(format!(
+            "{} already contains a Rust project. Choose a separate directory.",
+            dir.display()
+        ));
+    }
+    let src = dir.join("src");
+    if src.is_symlink() {
+        return Err(format!(
+            "{} is a symlink. Choose a fresh directory.",
+            src.display()
+        ));
+    }
+    fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
+    let file = src.join("main.rt");
+    fs::File::create_new(&file)
+        .and_then(|mut out| {
+            out.write_all(b"fn main() {\n    println!(\"Hello from Rattle!\");\n}\n")
+        })
+        .map_err(|e| format!("cannot create {}: {e}", file.display()))?;
+    eprintln!("Created {}\n\nFrom the project directory, run\n  danger doctor --probe\n  danger run\n  danger check",file.display());
+    Ok(())
+}

@@ -3,6 +3,7 @@ mod completions;
 mod doctor;
 pub(crate) mod examples;
 mod help;
+pub(crate) mod projects;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,7 +23,7 @@ pub(crate) fn project() -> Result<Option<PathBuf>, String> {
 
 pub(crate) fn unknown(name: &str) -> String {
     let mut suggestion = None;
-    for candidate in completions::COMMANDS.iter().copied().chain(["backends"]) {
+    for candidate in completions::commands().chain(["backends"]) {
         // Accept a single missing, added or changed character or a transposition.
         if !name.is_ascii() || name.len().abs_diff(candidate.len()) > 1 {
             continue;
@@ -72,6 +73,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
                 println!("  danger test      Run Rust tests or model expectations\n");
             }
             None => {
+                println!("  danger new my-app      Create a Rust project with Cargo");
                 println!("  danger run FILE.rs     Compile and run a single Rust file");
                 println!("  danger build FILE.rt   Compile a Rattle program for Linux\n");
             }
@@ -97,7 +99,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         None
     };
     if let Some(name) = page {
-        let text = help::page(name).ok_or_else(|| unknown(name))?;
+        let text = help::page(projects::alias(name)).ok_or_else(|| unknown(name))?;
         if name.is_empty() {
             println!("{}\n", crate::version())
         }
